@@ -3,6 +3,18 @@
 One line per release from 1.11.5. Earlier releases are described in their pull requests and squash commits
 (`git log -- dataverse hooks`).
 
+- **1.11.45** (2026-11-30: one managed choice may take a new option; three pooled fixes)
+  **Gift type option** (Dylan 11/30/26, Daian's 11/18 ask): F&E's global Gift type choice (`msnfp_paymenttypecode`) may
+  take a NEW option through the toolkit, so "Fundraise Up" can sit next to QGiv and Give Butter. Adding only: relabel,
+  reorder and delete on it stay refused, and every other managed choice is refused as before. The choice is matched by
+  its name AND its metadata id (the same in Donor App Dev and the Donor App) at plan, again at apply, and once more
+  after the approval (a choice swapped or added to while the prompt was open is refused, nothing sent). An option
+  request naming both a global choice and a column is refused. The plan says the option lands on a managed F&E choice
+  and that the toolkit never removes it (it is removed by hand in the maker portal); undo says the same.
+  **Pooled:** a plan dated more than 60 seconds in the future is refused like a stale one (#6j3P64WVG8X5pXMr). Power
+  Automate's connection-owner refusal names the act tried ("save a change to this flow", not "turn this flow on";
+  #6j3hfFph8GwX2Qjr). A new web resource or solution's Lasting line says it is removed in the maker portal, not "only an
+  admin delete can" (#6j3QMf4JmpwGWCgJ).
 - **1.11.44** (2026-11-23, what the first live uses of 1.11.43 taught)
   A hidden button needs no publish: in HGS 11/23/26 a fresh page showed neither Deactivate on the Waitlist and Meals
   lists and forms right after the apply. A browser that already had the list open kept the old bar for a few

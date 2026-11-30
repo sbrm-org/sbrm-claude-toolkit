@@ -826,6 +826,40 @@ function readOptions(dv, target) {
   };
 }
 
+// The ONE exception to "a managed choice's options are not changed here" (Dylan 11/30/26, Daian's 11/18 ask): F&E's
+// global Gift type choice may take a NEW option (Fundraise Up after QGiv and Give Butter). Adding only: relabel,
+// reorder and delete stay refused for everyone. Matched by name AND metadata id (the same id in Donor App Dev and
+// Donor App, read 11/30/26), so a different choice that happens to share the name is still refused.
+const MANAGED_OPTION_ADDS = Object.freeze([
+  Object.freeze({ global: 'msnfp_paymenttypecode', metadata_id: 'd27aee23-fc12-4b46-859f-5863bafe4ff8' }),
+]);
+function managedAddAllowed(target, info) {
+  if (!target || !info || !info.managed || !info.global) return false; // a table.column target has no .global: no match below
+  const id = String(info.metadata_id || '').toLowerCase();
+  return MANAGED_OPTION_ADDS.some((a) => a.global === target.global && a.metadata_id === id);
+}
+// One wording for the plan and for apply's re-render (they are compared): an add to a managed choice says so, and
+// says truly how it is removed (review 11/30 F2: never by the toolkit, which refuses that delete for everyone).
+const MANAGED_ADD_MARK = 'a choice F&E shipped (managed)';
+const MANAGED_ADD_REMOVED = 'the toolkit never removes an option from that choice; it is removed by hand in the maker portal';
+function optionAddLasting(labelText, where, managed) {
+  return managed
+    ? `adds the option '${labelText}' to ${where}, ${MANAGED_ADD_MARK}: the option is an SBRM customization on top of it`
+    : `adds the option '${labelText}' to ${where}`;
+}
+// A step's lasting phrase as severity.assess takes it: an add to a listed managed choice carries its own removal words.
+// Decided from the step's request (kind + choice name), never by searching the text (review 11/30 r2: a label could
+// carry the phrase); such a step exists only after the name + id rule passed.
+const listedManaged = (name) => MANAGED_OPTION_ADDS.some((a) => a.global === name);
+const MANAGED_ADD_TAIL = `${MANAGED_ADD_MARK}: the option is an SBRM customization on top of it`;
+function lastingItem(s, text = s.lasting) {
+  const t = stepKind(s) === 'option.create' ? optionTargetOf(s.body) : null;
+  // Both: a listed choice by name AND the phrase the renderer wrote only when name + id + managed held (r3: a same-named
+  // unmanaged choice keeps the admin-delete wording). The phrase ends the line, after the label, so a label cannot fake it.
+  return t && t.global && listedManaged(t.global) && typeof text === 'string' && text.endsWith(MANAGED_ADD_TAIL)
+    ? { text, removed: MANAGED_ADD_REMOVED } : text;
+}
+
 // Rows in a table, optionally filtered. null when they could not be counted. Dataverse counts to 5,000.
 function countRows(dv, ent, filter = null) {
   if (!ent || !ent.EntitySetName) return null;
@@ -1103,9 +1137,15 @@ function stepRuleProblems(dv, steps, sol) {
       if (now.IsAuditEnabled !== sent.IsAuditEnabled && live.IsAuditEnabled && live.IsAuditEnabled.CanBeChanged === false) out.push(`${s.name}: its auditing is locked`);
       if (typeof now.MaxLength === 'number' && typeof sent.MaxLength === 'number' && sent.MaxLength < now.MaxLength) out.push(`${s.name}: lowering max length from ${now.MaxLength} to ${sent.MaxLength} would cut off existing text; refused for everyone`);
     } else if (k.startsWith('option.')) {
+      // One target per request (review 11/30 F3): a body naming a global choice AND a column could be read one way
+      // here and another way by Dataverse.
+      if (b.OptionSetName !== undefined && (b.EntityLogicalName !== undefined || b.AttributeLogicalName !== undefined)) {
+        out.push(`${s.name}: names both a global choice and a column; an option change names one`);
+        continue;
+      }
       const target = optionTargetOf(b);
       const info = readOptions(dv, target);
-      if (info && info.managed) out.push(`${s.name}: the choice is managed (shipped by someone else); its options are not changed here`);
+      if (info && info.managed && !(k === 'option.create' && managedAddAllowed(target, info))) out.push(`${s.name}: the choice is managed (shipped by someone else); its options are not changed here`);
       if (info && !target.global && info.global) out.push(`${s.name}: that column uses the global choice ${info.name}; it is changed only as the global choice`);
     } else if (k.endsWith('.delete')) {
       const live = k === 'table.delete' ? readEntity(dv, table) : k === 'column.delete' ? readAttr(dv, table, column)
@@ -1400,7 +1440,7 @@ function renderSteps(dv, steps, { publisher }) {
       const where = whereOf(target, w.info);
       if (k === 'option.create') {
         w.options.push({ value: b.Value, label: text(b.Label) });
-        return { line: `add the option '${text(b.Label)}' (${b.Value}) to ${where}`, lasting: `adds the option '${text(b.Label)}' to ${where}` };
+        return { line: `add the option '${text(b.Label)}' (${b.Value}) to ${where}`, lasting: optionAddLasting(text(b.Label), where, managedAddAllowed(target, w.info)) };
       }
       if (k === 'option.update') {
         const cur = w.options.find((o) => o.value === b.Value);
@@ -1866,14 +1906,19 @@ async function planSchema(dv, job, { envs, access, warnRows, readEnv, now = new 
       let why = null;
       if (!info) why = x.target.global ? `there is no global choice ${x.target.global}` : `there is no column ${x.target.column} on ${x.target.table}`;
       else if (info.not_choice) why = `${x.target.table}.${x.target.column} is ${info.type}, not a choice; options are changed on choice columns only`;
-      else if (info.managed) forbidden.push(`the choice ${tkey} is managed (shipped by someone else); its options are not changed here`);
+      else if (info.managed && !managedAddAllowed(x.target, info)) forbidden.push(`the choice ${tkey} is managed (shipped by someone else); its options are not changed here`);
       else if (!x.target.global && info.global) why = `${x.target.table}.${x.target.column} uses the global choice ${info.name}; name it as {"global": "${info.name}"} so the plan says every column sharing it changes`;
       if (why) invalid.push(why);
-      working.set(tkey, info && !why && !info.managed ? { info, options: info.options.map((v) => ({ ...v })), first: true } : null);
+      const open = info && !why && (!info.managed || managedAddAllowed(x.target, info));
+      working.set(tkey, open ? { info, options: info.options.map((v) => ({ ...v })), first: true, managed_add: info.managed } : null);
     }
     const w = working.get(tkey);
     if (!w) continue;
     const info = w.info;
+    if (w.managed_add && x.action !== 'create') {
+      forbidden.push(`the choice ${tkey} is managed (shipped by someone else): a new option may be added to it, but its options are not ${x.action === 'update' ? 'relabelled' : x.action === 'reorder' ? 'reordered' : 'deleted'} here`);
+      continue;
+    }
     if (!x.target.global) toolkit(x.target.table, `options of ${tkey}`);
     const where = x.target.global
       ? `the global choice ${info.display} (${info.name}), shared by every column that uses it`
@@ -1899,7 +1944,7 @@ async function planSchema(dv, job, { envs, access, warnRows, readEnv, now = new 
         ...common, action: 'create', name: `option '${x.label}' of ${where}`, display: x.label, value,
         path: 'InsertOptionValue', body: { ...ref, Value: value, Label: label(x.label), SolutionUniqueName: sol },
         line: `add the option '${x.label}' (${value}) to ${where}`,
-        lasting: `adds the option '${x.label}' to ${where}`,
+        lasting: optionAddLasting(x.label, where, w.managed_add === true),
         expect_options: w.options.map((v) => ({ ...v })),
       });
     } else if (x.action === 'update') {
@@ -1999,7 +2044,7 @@ async function planSchema(dv, job, { envs, access, warnRows, readEnv, now = new 
   const drafts = draftLines(dv, [...touched].filter((t) => !createdTables.has(t)).sort());
   const sev = severity.assess({
     count: objectSteps.length, noun: 'objects',
-    lasting: objectSteps.filter((s) => s.action === 'create').map((s) => s.lasting),
+    lasting: objectSteps.filter((s) => s.action === 'create').map((s) => lastingItem(s)),
     irreversible: [...objectSteps.filter((s) => s.action === 'delete').map((s) => s.irreversible), ...drafts],
     unproven,
   }, { warnRows: warnRows || severity.DEFAULT_WARN_ROWS });
@@ -2092,7 +2137,7 @@ function schemaSummary(plan) {
     for (const x of plan.already.slice(0, 5)) out.push(`    ${x.name} (${x.why})`);
   }
   if ((plan.stays || []).length) {
-    out.push('', `  Stays as it is (${plan.stays.length}): undo does not delete; only an admin delete removes it.`);
+    out.push('', `  Stays as it is (${plan.stays.length}): undo does not delete${plan.stays.some((x) => x.portal) ? ' (each line says what removes it)' : '; only an admin delete removes it'}.`);
     for (const x of plan.stays.slice(0, 5)) out.push(`    ${x.name}`);
   }
   if (plan.refused.length) {
@@ -2179,6 +2224,22 @@ function landedOrAbsent(dv, plan, s) {
 }
 
 async function runStep(dv, plan, s, sleep) {
+  if (String(stepKind(s)).startsWith('option.')) {
+    // Re-ruled on a strong read right before the send (review 11/30 r2: a job that first creates tables sends its
+    // options minutes after the approval; the managed-choice exception matches name + id).
+    let why;
+    try {
+      const sdv = strongDv(dv);
+      why = stepRuleProblems(sdv, [s], plan.solution.uniquename);
+      // A step on a listed managed choice also needs it to BE that choice still (r3: a same-named UNMANAGED replacement
+      // passes the managed rule, so name + id + managed are checked here as well).
+      const t = optionTargetOf(s.body);
+      if (!why.length && t.global && listedManaged(t.global) && s.lasting && String(s.lasting).endsWith(MANAGED_ADD_TAIL) && !managedAddAllowed(t, readOptions(sdv, t))) {
+        why = [`${s.name}: the choice ${t.global} is no longer the one planned (name, id and managed are checked)`];
+      }
+    } catch (e) { why = [`the choice could not be re-read (${String(e && e.message).slice(0, 120)})`]; }
+    if (why.length) throw new Error(`${why.join('; ')}. Nothing was written to it. Make a new plan.`);
+  }
   if (stepKind(s) === 'table.update' || stepKind(s) === 'column.update') {
     // Metadata takes no If-Match, so this is the substitute (10/7 re-verify): re-read right before the PUT
     // and refuse if the definition moved since the person approved; the PUT replaces it whole.
@@ -2369,7 +2430,7 @@ function severityNow(dv, plan) {
   const pub = (plan.publish && plan.publish.entities) || [];
   const sev = severity.assess({
     count: objs.length, noun: 'objects',
-    lasting: objs.filter((s) => /\.create$/.test(stepKind(s))).map((s) => s.lasting || s.name),
+    lasting: objs.filter((s) => /\.create$/.test(stepKind(s))).map((s) => lastingItem(s, s.lasting || s.name)),
     irreversible: [...[...facts.values()].map((f) => f.phrase), ...draftLines(dv, pub.filter((t) => !created.has(t)))],
     unproven: plan.severity ? plan.severity.unproven : null,
   }, { warnRows: plan.severity ? plan.severity.warn_rows : severity.DEFAULT_WARN_ROWS });
@@ -2469,6 +2530,24 @@ async function applySchema(plan, deps, { id, file, fs }) {
   const answer = confirm({ summaryText: schemaSummary(view), detailText: schemaDetail(view, { id }), title: `SBRM: approve this app change in the ${plan.app}?` });
   const base = entryBase(plan, { time: now.toISOString(), id, me });
   if (!answer.approved) return { entry: { ...base, outcome: 'cancelled', note: answer.note || null, rows: [] }, outcome: 'cancelled', person: me, dv };
+  // After the approval, the option steps are re-read and re-ruled before anything is sent (review 11/30 F1: the
+  // managed-choice exception matches name + id, and the choice could be swapped while the prompt was open).
+  // Strong reads (r2: ordinary reads can lag); a read that fails says so, never "changed".
+  const optionSteps = plan.steps.filter((s) => String(stepKind(s)).startsWith('option.'));
+  if (optionSteps.length) {
+    const sdv = strongDv(dv);
+    const late = [];
+    try { late.push(...stepRuleProblems(sdv, optionSteps, plan.solution.uniquename)); } catch (e) { late.push(`a choice could not be re-read after the approval (${String(e && e.message).slice(0, 120)})`); }
+    for (const s of optionSteps) {
+      let fp;
+      try { fp = fingerprint(sdv, s.probes); } catch (e) { late.push(`${s.name}: could not be re-read after the approval (${String(e && e.message).slice(0, 120)})`); continue; }
+      if (fp !== s.expect) late.push(`${s.name}: changed while the approval was open`);
+    }
+    if (late.length) {
+      fs.rmSync(file, { force: true });
+      throw new ApplyRefused(['a choice changed, or could not be re-read, after the approval, so nothing was written. Make a new plan:', ...[...new Set(late)].map((m) => `  ${m}`)].join('\n'), 'snapshot_moved');
+    }
+  }
 
   // Write in order; STOP at the first failure (the pop-up listed the order), and start nothing new after
   // the run limit.
@@ -2616,7 +2695,14 @@ async function planSchemaRevert(dv, entry, { envs, access, warnRows, env = null 
   const refused = [];
   const adminWhy = [];
   for (const r of written) {
-    if (r.action === 'create' || r.action === 'adopt') { stays.push({ name: `${rowLabel(r)}: stays; only an admin delete removes it` }); continue; }
+    if (r.action === 'create' || r.action === 'adopt') {
+      // An option added to a listed managed choice: the toolkit refuses its delete for everyone (review 11/30 F2). Read
+      // from the logged request's choice name, never a live read (r2: a read that misses or fails said "admin delete").
+      const t = r.object === 'option' ? optionTargetOf(r.body) : null;
+      const managedAdd = Boolean(t && t.global && listedManaged(String(t.global)));
+      stays.push({ name: `${rowLabel(r)}: stays; ${managedAdd ? MANAGED_ADD_REMOVED : 'only an admin delete removes it'}`, portal: Boolean(managedAdd) });
+      continue;
+    }
     const shape = revertRowShape(r);
     if (shape) { refused.push({ name: rowLabel(r), id: GUID.test(String(r.id)) ? r.id : null, why: shape }); continue; }
     const path = r.path;
@@ -2730,4 +2816,5 @@ module.exports = {
   schemaHeadline, label, logical, textCol, memo, wholeNumber, decimal, money, yesNo, autonumber, alternateKey, dateOnly, dateTime,
   choice, multiChoice, globalChoice, optionValues, table, lookup, lookupRelName, manyToMany, columnBody, canonical, putBody,
   ORDER, OPTION_BASE, TOOLKIT_TABLES, PROVISION_POLL_MS, PROVISION_CEILING_MS, READBACK_RETRY_MS, OUTCOME_MAX, NOTE_MAX, entryProbe, attrTypeName, isNotFound, RUN_LIMIT_MS, renderInto, stepRuleProblems,
+  MANAGED_OPTION_ADDS, managedAddAllowed,
 };

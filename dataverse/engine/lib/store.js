@@ -111,10 +111,13 @@ function loadPlan(id, { env } = {}) {
 
 // The age test every apply path runs first. A missing or unreadable `created` counts as too old, never as
 // fresh: `now - new Date(undefined)` is NaN and NaN > max is false (duperule review F8, 11/16; every kind 1.11.39).
-const STALE_TEXT = 'this plan is more than 24 hours old, or says nothing about when it was made. Make a new plan.';
+// A plan dated more than 60 s AHEAD is refused too (pool card #6j3P64WVG8X5pXMr, 1.11.45): a negative age is finite and
+// under 24 hours, so it read as fresh. Same tolerance as lib/ticket.js.
+const STALE_TEXT = 'this plan is more than 24 hours old, dated in the future, or says nothing about when it was made. Make a new plan.';
+const FUTURE_TOLERANCE_MS = 60 * 1000;
 function planTooOld(plan, now, maxAgeMs) {
   const age = now - new Date(plan && plan.created);
-  return !Number.isFinite(age) || age > maxAgeMs;
+  return !Number.isFinite(age) || age < -FUTURE_TOLERANCE_MS || age > maxAgeMs;
 }
 
 module.exports = { home, dir, accountHome, canonical, planHash, planKey, savePlan, loadPlan, PLAN_ID, planTooOld, STALE_TEXT };

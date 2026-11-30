@@ -1876,8 +1876,13 @@ function severityFor(f, warnRows) {
   const irreversible = [];
   const lasting = [];
   const what = `the ${f.noun} '${f.name}'`;
-  if (f.mode === 'create') lasting.push(`creates ${what}${f.set === 'workflows' ? ' (Off)' : ''}`);
-  if (f.mode === 'create' && f.new_solution) lasting.push(`creates the solution ${solutionText(f.new_solution)}`);
+  // A web resource and a solution are removed in the maker portal, never by the toolkit (pool card #6j3QMf4JmpwGWCgJ).
+  const PORTAL = 'it is removed in the maker portal';
+  if (f.mode === 'create') {
+    const made = `creates ${what}${f.set === 'workflows' ? ' (Off)' : ''}`;
+    lasting.push(f.set === 'webresourceset' ? { text: made, removed: PORTAL } : made);
+  }
+  if (f.mode === 'create' && f.new_solution) lasting.push({ text: `creates the solution ${solutionText(f.new_solution)}`, removed: PORTAL });
   if (f.mode === 'delete') irreversible.push(`deletes ${what}${f.set === 'workflows' ? ' and its run history' : ''} (its full definition stays in the Write Log)`);
   if (f.set === 'workflows' && f.mode === 'update') {
     const live = ['trigger', 'concurrency', 'actions', 'connections'].filter((s) => f.sections.includes(s));
@@ -2445,7 +2450,9 @@ function connectionRefusalText(plan) {
     return `Power Automate refused the write sent on behalf of ${plan.act_as.name}, the owner of this flow's connections: it did not let the toolkit ${act} as them. Nothing changed. Read the flow before planning again, and tell Dylan (writing as a service account is a test slice).`;
   }
   const who = plan.flow ? plan.flow.runs_as_text : 'the owner of its connections';
-  const act = plan.mode === 'own' ? 'hand this flow over' : 'turn this flow on';
+  // The act the plan tried (pool card #6j3hfFph8GwX2Qjr, 1.11.45: a refused edit of an Off flow said "turn this flow on").
+  const ACTS = { own: 'hand this flow over', update: 'save a change to this flow', off: 'turn this flow off', create: 'save this flow', delete: 'delete this flow', on: 'turn this flow on' };
+  const act = Object.prototype.hasOwnProperty.call(ACTS, plan.mode) ? ACTS[plan.mode] : 'change this flow';
   return `Power Automate refused: only the owner of this flow's connections (${who}) can ${act}. Nothing changed. `
     + `${who} signs in to Power Automate and does it there (then read it back). Sharing their connection with you is never the fix: it would let you act as them in any flow.`;
 }
@@ -3132,6 +3139,6 @@ module.exports = {
   validateComponentJob, planComponent, componentSummary, componentDetail, componentHeadline, applyComponent, planComponentRevert, snapshot,
   readSnapshot, parseXml, formFields, diffFlow, diffView, diffForm, diffSitemap, diffComponent, carryConcurrency, flowConnections,
   needFor, severityFor, SETS, MAX_ENTRY, sameChange, sectionContent, createBody, TOOLKIT_TABLES,
-  flowSecrets, actionFacts, stepPower, triggerPower, viewHooks, formHooks, markupPower, planShapeProblems, bodyFor,
+  flowSecrets, actionFacts, stepPower, triggerPower, viewHooks, formHooks, markupPower, planShapeProblems, bodyFor, connectionRefusalText,
   actAsTarget, landedAs,
 };
