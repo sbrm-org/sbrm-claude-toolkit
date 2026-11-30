@@ -97,6 +97,8 @@ Describe the OBJECTS; the engine works out the steps, waits for a new table, pub
   same change, for an update to something live in the Donor App.
 - A re-plan of a finished job plans nothing. Managed objects, Microsoft's `msnfp_` columns, and solutions
   under another publisher are refused.
+  One exception (1.11.45): F&E's global Gift type choice `msnfp_paymenttypecode` may take a NEW option (`create`;
+  relabel, reorder and delete stay refused), matched by its name and metadata id. The toolkit never removes it.
 
 ## App changes: `kind: "component"` (develop)
 
