@@ -28,7 +28,7 @@
 
 const crypto = require('crypto');
 const { whoAmI, accessFor, PlanRefused } = require('./resolve');
-const { resolveAccess, serviceAccounts, flowWriters, TOOLKIT_SETS } = require('./access');
+const { resolveAccess, serviceAccounts, flowWriters, isDevCopy, flowWriterRoles, flowWriterRoleProblem, roleLabel, TOOLKIT_SETS } = require('./access');
 const { ApplyRefused } = require('./apply');
 const { canonical, planTooOld, STALE_TEXT } = require('./store');
 const { entryText } = require('./log');
@@ -43,12 +43,21 @@ const MAX_ENTRY = 1000000; // characters of the logged entry; sbrm_entry holds 1
 // Room the plan's size probe keeps for what only apply adds to the entry: row notes, the outcome's words, a read-back
 // failure's text (C2 review 11/30 round 4 F2: a probe at 999,950 became a 1,000,652 entry and was trimmed).
 const ENTRY_HEADROOM = 8000;
-// The caps that keep apply's words inside ENTRY_HEADROOM (round 5 F1): 6 x 600 + 2,000 = 5,600, under 8,000 with the
-// JSON quoting and the written_as block the probe already carries.
+// Caps for apply's own words, used ONLY when the entry does not fit one Write Log row (round 5 F1; build-out review
+// F8/F14). They are a first step, not a proof: the outcome is printed twice in an entry and JSON quoting can double
+// it, so the entry is MEASURED after every step (applyComponent, "the entry fits"). A text is cut from the MIDDLE
+// (build-out review F5/F8): an outcome's last words say what to do next ("it is NOT KNOWN whether the live trigger
+// changed", whose name the flow carries), so the head and the tail are both kept.
 const NOTE_CAP = 600;
 const NOTES_MAX = 6;
 const OUTCOME_CAP = 2000;
-const capText = (s, n) => (typeof s === 'string' && s.length > n ? `${s.slice(0, n - 30)} ... (cut to fit the log row)` : s);
+const capText = (s, n) => {
+  if (typeof s !== 'string' || s.length <= n) return s;
+  const mark = ' ... (cut to fit the log row) ... ';
+  const keep = Math.max(0, n - mark.length);
+  const head = Math.ceil(keep * 0.55);
+  return `${s.slice(0, head)}${mark}${s.slice(s.length - (keep - head))}`;
+};
 function capNotes(notes) {
   const list = (Array.isArray(notes) ? notes : []).map((x) => capText(String(x), NOTE_CAP));
   return list.length > NOTES_MAX ? [...list.slice(0, NOTES_MAX - 1), `${list.length - NOTES_MAX + 1} more notes cut to fit the log row`] : list;
@@ -1782,8 +1791,10 @@ function actAsTarget(dv, flow, service, me, appName, people = null) {
 // The FLOW WRITER (11/23/26): the environment's ONE Write Access row with level "flowwriter" names the app's client id;
 // the application user with that client id, read live, must be one enabled user who is not the person. `clientId` is
 // the client id THIS computer's flow writer settings name (null: none), which must be the same app. READS ONLY.
-// Returns { writer: { id, name, client_id } } or { why }.
-function flowWriterTarget(dv, accessList, env, me, appName, clientId) {
+// Its ROLES are read too (C2 review 11/30 round 3 F8, the code check): never System Administrator, System Customizer
+// only in a dev copy (`dev`), never no role at all (lib/access.js flowWriterRoleProblem).
+// Returns { writer: { id, name, client_id }, roles } or { why }.
+function flowWriterTarget(dv, accessList, env, me, appName, clientId, dev = false) {
   const ids = flowWriters(accessList, env);
   if (!ids.length) return { why: `the ${appName} has no flow writer listed (a Dataverse Write Access row with level "flowwriter" naming the SBRM Toolkit Flow Writer app's client id), so nothing can be sent as it. Ask Dylan.` };
   if (ids.length > 1) return { why: `the ${appName}'s Write Access list names more than one flow writer (${ids.join(', ')}); it names one or none. Ask Dylan.` };
@@ -1805,15 +1816,21 @@ function flowWriterTarget(dv, accessList, env, me, appName, clientId) {
   if (id === String(me.systemuserid || '').toLowerCase()) return { why: 'the flow writer\'s application user is you; it must be the app\'s own user' };
   const name = u.fullname || `the flow writer (${cid})`;
   if (u.isdisabled !== false) return { why: `${name}, the flow writer's application user in the ${appName}, ${u.isdisabled === true ? 'is disabled' : 'could not be read as enabled'}; nothing can be sent as it` };
-  return { writer: { id, name, client_id: cid } };
+  let roles;
+  try { roles = flowWriterRoles(dv, id); } catch (e) {
+    return { why: `the security roles of ${name}, the flow writer's application user in the ${appName}, could not be read (${String(e && e.message).slice(0, 120)}), so nothing is sent as it` };
+  }
+  const roleWhy = flowWriterRoleProblem(roles, { dev, appName });
+  if (roleWhy) return { why: roleWhy };
+  return { writer: { id, name, client_id: cid }, roles: roles.map(roleLabel) };
 }
 
 // Both identities a flow_writer write needs, worked out from live reads (plan, apply, and again after the approval).
 // Returns { act: { via, writer, runs_as } } or { why }.
-function flowWriterRoute(dv, flow, accessList, env, me, appName, clientId) {
+function flowWriterRoute(dv, flow, accessList, env, me, appName, clientId, dev = false) {
   const o = actAsTarget(dv, flow, serviceAccounts(accessList, env), me, appName, accessList && accessList.people);
   if (o.why) return o;
-  const w = flowWriterTarget(dv, accessList, env, me, appName, clientId);
+  const w = flowWriterTarget(dv, accessList, env, me, appName, clientId, dev);
   if (w.why) return w;
   return { act: { via: ACT_AS, writer: w.writer, runs_as: o.act } };
 }
@@ -2315,7 +2332,7 @@ async function planCore(dv, job, { envs, access, warnRows = severity.DEFAULT_WAR
       throw new PlanRefused([`only an existing cloud flow's update, on or off is sent as the flow writer${live && set === 'workflows' ? ` ('${live.name}' is category ${live.category})` : ''}`], 'invalid_job');
     }
     const cid = typeof flowWriterClientId === 'function' ? flowWriterClientId() : flowWriterClientId;
-    const t = flowWriterRoute(dv, flow, accessList, job.env, identity, envInfo.name, cid);
+    const t = flowWriterRoute(dv, flow, accessList, job.env, identity, envInfo.name, cid, isDevCopy(envs, job.env));
     if (t.why) throw new PlanRefused([t.why], 'not_permitted');
     actAs = t.act;
     facts.act_as = asText(actAs);
@@ -2823,13 +2840,15 @@ function landedAs(dv, mode, rid, actAs, me, row) {
 // listed service account, the environment's flow writer still the app this computer signs for, and both the ones the
 // plan named. Used at apply and AGAIN after the approval (review F8 of the 11/19 slice: the prompt can wait minutes, and
 // removing the service or flowwriter row is the off switch). `flow` carries runs_as as just read. Throws ApplyRefused.
-function actAsNow(dv, plan, flow, me, access, waited) {
+// `envs` (the toolkit's environment list) says whether this is a dev copy; without it the environment is NOT one
+// (fail closed: System Customizer on the app user is then refused).
+function actAsNow(dv, plan, flow, me, access, waited, envs = null) {
   const accessList = resolveAccess(access, dv, plan.env);
   const acc = accessFor(accessList, me.email, plan.env);
   const when = waited ? ' (changed while the approval was waiting)' : '';
   if (!atLeast(acc.level, 'admin')) throw new ApplyRefused(`sending a flow change as the flow writer takes admin access; you have ${acc.level}${when}. Nothing was written.`, 'access_revoked');
   const cid = typeof dv.flowWriterClientId === 'function' ? dv.flowWriterClientId() : null;
-  const t = flowWriterRoute(dv, flow, accessList, plan.env, me, plan.app, cid);
+  const t = flowWriterRoute(dv, flow, accessList, plan.env, me, plan.app, cid, isDevCopy(envs, plan.env));
   if (t.why) throw new ApplyRefused(`${t.why.replace(/\.$/, '')}${when}. Nothing was written.`, 'not_permitted');
   const p = plan.act_as;
   if (t.act.runs_as.id !== String(p.runs_as.id).toLowerCase() || t.act.runs_as.object_id !== String(p.runs_as.object_id).toLowerCase()) {
@@ -2842,7 +2861,7 @@ function actAsNow(dv, plan, flow, me, access, waited) {
 }
 
 async function applyComponent(plan, deps, { id, file, fs }) {
-  const { access, connect, confirm, now = new Date(), sleep = defaultSleep, clock = Date.now } = deps;
+  const { access, envs = null, connect, confirm, now = new Date(), sleep = defaultSleep, clock = Date.now } = deps;
   if (planTooOld(plan, now, MAX_AGE_MS)) throw new ApplyRefused(STALE_TEXT, 'stale_plan');
   const dv = connect(plan.host);
   const me = whoAmI(dv);
@@ -2927,7 +2946,7 @@ async function applyComponent(plan, deps, { id, file, fs }) {
   // plan's own `act_as` only has to agree with it.
   let actAs = null;
   if (plan.act_as) {
-    actAs = actAsNow(dv, plan, d.flow, me, access, false);
+    actAs = actAsNow(dv, plan, d.flow, me, access, false, envs);
     d.facts.act_as = asText(actAs);
   }
   const need = needFor(d.facts);
@@ -3009,7 +3028,7 @@ async function applyComponent(plan, deps, { id, file, fs }) {
     // Who owns the connection references is read from the definition this write leaves in place: the one it sends
     // (create, update) or the flow as just re-read (on, off).
     const cdNow = JSON.parse((written || nowLive.definition).clientdata || '{}');
-    actAs = actAsNow(dv, plan, { runs_as: runsAs(dv, cdNow) }, me, access, true);
+    actAs = actAsNow(dv, plan, { runs_as: runsAs(dv, cdNow) }, me, access, true, envs);
     // The token minted above (the one fixed WhoAmI read, sent as the app, after the approval) must read as the flow
     // writer's application user just re-read; a token for anyone else writes nothing.
     if (String((who && who.UserId) || '').toLowerCase() !== actAs.writer.id) {
@@ -3162,15 +3181,26 @@ async function applyComponent(plan, deps, { id, file, fs }) {
   // Words apply adds are bounded (C2 review 11/30 round 5 F1: a 12,000-character error kept whole in a note pushed an
   // admitted entry over one Write Log row, which then dropped its before-state). With these caps the plan's
   // ENTRY_HEADROOM always covers them: never more than NOTE_CAP characters a note, NOTES_MAX notes, OUTCOME_CAP an outcome.
-  row.notes = capNotes(row.notes);
-  row.outcome = capText(row.outcome, OUTCOME_CAP);
   const ok = row.outcome === 'written';
   const outcome = ok ? 'applied' : 'applied with problems';
-  // Then MEASURED, never trusted to arithmetic (round 5 review): if the entry still exceeds one Write Log row, apply's
-  // own words shrink further until it fits, so the before-state (the restore point) is never the part that is dropped.
+  // THE ENTRY FITS ONE WRITE LOG ROW, MEASURED at every step (round 5 review; build-out review F2/F6/F8/F15). An entry
+  // that fits is logged whole, words and all. One that does not gives up, in this order, only what undo does not need:
+  //   1. apply's own words, cut from the middle (notes, then the outcome);
+  //   2. the AFTER definition, replaced by its hash (`definition_hash`): undo needs the BEFORE definition to restore and
+  //      only the after-state's HASH to know the component still holds what this change left (planComponentRevert).
+  // The before-state, the restore point, is never what is dropped: the plan's probe admitted `before` with room to
+  // spare, and a read-back that came back larger than planned (another writer's save, a platform re-write) costs the
+  // after BODY, which is still in Dataverse itself.
   const entryFits = () => entryText({ ...base, outcome, rows: [row] }).length <= MAX_ENTRY;
-  if (!entryFits()) { row.notes = row.notes.map((n) => capText(n, 150)); row.outcome = capText(row.outcome, 400); }
-  if (!entryFits()) { row.notes = row.notes.length ? ['notes cut to fit the log row'] : []; row.outcome = capText(row.outcome, 120); }
+  if (!entryFits()) { row.notes = capNotes(row.notes); row.outcome = capText(row.outcome, OUTCOME_CAP); }
+  if (!entryFits()) { row.notes = row.notes.map((n) => capText(n, 200)); row.outcome = capText(row.outcome, 600); }
+  if (!entryFits() && row.after && row.after.definition && row.before && row.before.definition) {
+    let h = null;
+    try { h = hashDef(set, row.id, row.after.definition); } catch { h = null; }
+    const { definition: _cut, ...afterRest } = row.after;
+    row.after = { ...afterRest, definition_hash: h, definition_cut: 'the after definition did not fit one Write Log row beside the before definition; its hash is kept, and the definition itself is in Dataverse' };
+    row.notes = [...row.notes, 'the after definition was left out of this log entry (its hash is kept) so the before definition, the restore point, fits'];
+  }
   return { entry: { ...base, outcome, rows: [row] }, outcome, person: me, dv, written: ok ? 1 : 0, rows: [row], left_out: [] };
 
   // Publish (views, forms, sitemaps, web resources, dashboards), then the read-back. Hoisted; runs inside the try above.
@@ -3252,10 +3282,13 @@ async function planComponentRevert(dv, entry, ctx) {
     // overwrite someone's later change.
     job.mode = 'update';
     // An entry trimmed to fit one Write Log row keeps no before-state (round 4 F2): refused in words, never a crash.
-    if (!row.before || !row.before.definition || !row.after || !row.after.definition) {
+    // An entry whose AFTER definition gave way to its hash (applyComponent, "the entry fits") is undone from that hash.
+    const afterHash = row.after && row.after.definition ? hashDef(set, row.id, row.after.definition)
+      : (row.after && typeof row.after.definition_hash === 'string' && /^[0-9a-f]{64}$/.test(row.after.definition_hash) ? row.after.definition_hash : null);
+    if (!row.before || !row.before.definition || !afterHash) {
       throw new PlanRefused([`that log entry kept no ${!row.before || !row.before.definition ? 'before' : 'after'}-state (it was trimmed to fit one Write Log row), so there is nothing to restore from; nothing is undone`], 'nothing_to_undo');
     }
-    job.snapshot_hash = hashDef(set, row.id, row.after.definition);
+    job.snapshot_hash = afterHash;
     // Only the fields that plan SENT go back (1.11.31, the 1.11.30 review's F4 in general): `after` is the whole re-read
     // definition and may hold another writer's edit of an unsent field, read back in the same moment, which the
     // whole-definition hash above still matches. An entry logged before 1.11.31 has no `sent_fields` and restores every

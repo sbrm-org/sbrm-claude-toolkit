@@ -859,3 +859,25 @@ test('inline review G4: an untraceable write target on code naming the store or 
   // nor a block in a later command on the line
   assert.equal(next(sh(J(`python -c "import sys;open(sys.argv[1],'w');print('~/.sbrm-dataverse')" && echo x > ~/.sbrm-dataverse/plans/z.json`))).kind, 'block');
 });
+
+// ---------- flow writer build-out (11/30/26): a sign-in that is not the person's own ----------
+
+test('build-out: the deciding model refuses the machine-wide profile switch and an app or typed-credential sign-in, in Bash, PowerShell and code; the person\'s own sign-in passes', () => {
+  const SEL = J('dataverse auth sel', 'ect --name flowwriter');
+  const APP = J('dataverse auth cre', 'ate --applicationId eaa26ed7-a83f-4676-92ad-620a9c6081dc --certificateDiskPath C:/k.pfx --tenant 51209416');
+  const OWN = 'dataverse auth create --environment https://sbrmdonorapp.crm.dynamics.com';
+  const SHORT = J('dataverse auth cre', 'ate -id eaa26ed7 -cdp C:/k.pfx -t 51209416');
+  const SHORT2 = J('dataverse auth cre', 'ate -un someone@example.org -p x --environment https://x.crm.dynamics.com');
+  for (const line of [SEL, APP, SHORT, SHORT2, J('dataverse auth cre', 'ate -cs x -id eaa26ed7'), J('dataverse auth cre', 'ate -mi')]) {
+    for (const input of [sh(line), ps(line), sh(`cd /tmp && ${line}`), sh(`node -e "require('child_process').execSync('${line}')"`)]) {
+      const v = next(input);
+      assert.equal(v && v.kind, 'block', `blocked: ${input.tool_name}: ${input.tool_input.command.slice(0, 60)}`);
+    }
+  }
+  assert.match(next(sh(SEL)).why, /the Dataverse CLI's "auth select": the raw token, a switch of the saved sign-in for the whole machine/);
+  assert.match(next(sh(APP)).why, /the Dataverse CLI's "auth create"/);
+  assert.doesNotMatch(next(sh(SEL)).why, /writes to Dataverse/);
+  for (const input of [sh(OWN), ps(OWN), sh(`${OWN} --deviceCode`), sh('dataverse auth list'), sh('dataverse auth who')]) {
+    assert.equal(next(input).kind, 'allow', `allowed: ${input.tool_input.command}`);
+  }
+});

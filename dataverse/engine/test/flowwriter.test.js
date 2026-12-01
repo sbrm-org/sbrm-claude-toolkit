@@ -490,10 +490,17 @@ test('CLI: flowwriter setup stores the three values; show prints them; whoami --
 
   const REAL_HOST = 'https://sbrmfedev.crm.dynamics.com';
   const w = world({ host: REAL_HOST });
+  const ME = 'a0000000-0000-4000-8000-0000000000a1';
+  const ROLE = (name, template = null, ismanaged = false) => ({ roleid: 'f1000000-0000-4000-8000-00000000f0a1', name, ismanaged, _roletemplateid_value: template });
+  let heldRoles = [ROLE('System Customizer', '119f245c-3cc8-4b62-b31c-d1a046ced15d', true)];
   const readDv = {
     get(p) {
+      if (p === 'WhoAmI') return { UserId: ME };
+      if (p.startsWith(`systemusers(${ME})?`)) return { fullname: 'Admin Person', internalemailaddress: 'admin@example.org', domainname: 'admin@example.org' };
       if (p.startsWith('sbrm_dataversewriteaccesses')) return { value: [{ sbrm_name: '# SBRM Toolkit Flow Writer', sbrm_email: CLIENT, sbrm_level: 'flowwriter', sbrm_merge: false }] };
-      if (p.startsWith('systemusers?')) { assert.match(decodeURIComponent(p), new RegExp(`applicationid eq ${CLIENT}`)); return { value: [{ systemuserid: FLOWWRITER.user, fullname: FLOWWRITER.name, isdisabled: false }] }; }
+      if (p.startsWith('systemusers?')) { assert.match(decodeURIComponent(p), new RegExp(`applicationid eq ${CLIENT}`)); return { value: [{ systemuserid: FLOWWRITER.user, fullname: FLOWWRITER.name, isdisabled: false, applicationid: CLIENT }] }; }
+      if (p.startsWith(`systemusers(${FLOWWRITER.user})/systemuserroles_association`)) return { value: heldRoles };
+      if (p.startsWith(`systemusers(${FLOWWRITER.user})/teammembership_association`)) return { value: [] };
       throw new Error(`unexpected read ${p}`);
     },
   };
@@ -504,7 +511,18 @@ test('CLI: flowwriter setup stores the three values; show prints them; whoami --
   assert.match(out, new RegExp(`The flow writer \\(client id ${CLIENT}\\) in the Donor App Dev`));
   assert.match(out, new RegExp(`Dataverse user: ${FLOWWRITER.user}`));
   assert.match(out, /its application user is # SBRM Toolkit Flow Writer \([0-9a-f-]+\), the same user the token reads as/);
-  assert.deepEqual(dvRequests(w).map((r) => `${r.method} ${r.url}`), [`GET ${REAL_HOST}/api/data/v9.2/WhoAmI`]);
+  // its roles, judged by the SAME lookup plan and apply use (build-out; review F20). Donor App Dev is a dev copy in the
+  // real envs.json, so System Customizer is accepted there; System Administrator never is.
+  assert.match(out, /Security roles \(direct and through teams\): System Customizer; plan and apply accept them/);
+  heldRoles = [ROLE('System Administrator', '627090ff-40a3-4053-8790-584edc5be201', true)];
+  assert.equal(await quiet(() => cli.runCli(['whoami', 'fedev', '--as', 'flowwriter'], deps)), 0);
+  assert.match(cli.lastRun.output.join('\n'), /!! Plan and apply would refuse: the flow writer's application user holds System Administrator in the Donor App Dev/);
+  heldRoles = [{}];
+  assert.equal(await quiet(() => cli.runCli(['whoami', 'fedev', '--as', 'flowwriter'], deps)), 0);
+  assert.match(cli.lastRun.output.join('\n'), /!! Plan and apply would refuse: the security roles of .*could not be read/);
+  // three runs above, and the ONLY request ever sent as the app is the fixed WhoAmI read
+  assert.deepEqual([...new Set(dvRequests(w).map((r) => `${r.method} ${r.url}`))], [`GET ${REAL_HOST}/api/data/v9.2/WhoAmI`]);
+  assert.equal(dvRequests(w).length, 3);
   assert.equal(w.lastForm.scope, `${REAL_HOST}/.default`);
   assertNoSecret(w, out, 'the whoami output');
   // nothing under the test store holds a secret either (events, logs, settings)
@@ -609,4 +627,27 @@ test('end to end: an approval the write connection does not hold sends nothing (
   await assert.rejects(forged.send('PATCH', `workflows(${IDS.flow})`, { statecode: 1, statuscode: 2 }, ['If-Match: *']), /without an approval/);
   assert.deepEqual(w.requests, []);
   void flowCd;
+});
+
+// ---- build-out 11/30/26: this computer's flow writer for the health check ----
+
+test('build-out: status() reads the settings and the public certificate only; nothing is signed, nothing is sent', () => {
+  const w = world();
+  const now = Date.parse('2027-10-24T00:00:00Z');
+  const s = FW.status({ config: CFG, io: w.io, nowMs: now });
+  assert.deepEqual(s, { set_up: true, client: CLIENT, notAfter: '2027-11-23T00:00:00.000Z', days: 30 });
+  assert.equal(w.requests.length, 0, 'no request at all (no token, no Dataverse)');
+  assert.equal(w.signatures.length, 0, 'nothing was signed');
+  assert.equal(FW.status({ config: CFG, io: w.io, nowMs: Date.parse('2027-11-24T00:00:00Z') }).days, -1);
+  assert.equal(FW.status({ config: CFG, io: w.io, nowMs: Date.parse('2027-10-24T12:00:00Z') }).days, 29, 'part of a day is not a day left');
+  // not set up; damaged settings; a certificate Windows cannot hand back
+  assert.deepEqual(FW.status({ config: null, io: w.io }), { set_up: false });
+  const bad = FW.status({ config: { ...CFG, thumbprint: 'nope' }, io: w.io });
+  assert.equal(bad.set_up, true);
+  assert.equal(bad.client, null);
+  assert.match(bad.error, /settings are damaged/);
+  const gone = FW.status({ config: CFG, io: { ...w.io, run: () => ({ status: 1, stdout: '', stderr: 'Cannot find path' }) } });
+  assert.equal(gone.client, CLIENT);
+  assert.match(gone.error, /certificate .*could not be read/);
+  assertNoSecret(w, JSON.stringify([s, bad, gone]), 'the status');
 });

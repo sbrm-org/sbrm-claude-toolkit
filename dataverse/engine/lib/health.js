@@ -10,7 +10,7 @@
 
 const path = require('path');
 const { whoAmI, accessFor } = require('./resolve');
-const { resolveAccess } = require('./access');
+const { resolveAccess, flowWriters, isDevCopy } = require('./access');
 const { atLeast, PLAIN } = require('./levels');
 
 // What a person's OWN Dataverse role must hold for `develop` to work (DESIGN.md §10g): the toolkit level
@@ -102,6 +102,14 @@ function doctor(deps) {
   const add = (label, status, detail = '', fix = null) => checks.push({ label, status, detail, fix });
   let person = null;
   const reached = [];
+  // The flow writer on this computer, read once (settings + the public certificate; nothing signed or sent).
+  const fwListed = [];
+  let fwSt = null;
+  const fwStatus = () => {
+    if (fwSt) return fwSt;
+    try { fwSt = deps.flowWriter.status(); } catch (e) { fwSt = { set_up: true, client: null, error: String(e && e.message).slice(0, 200) }; }
+    return fwSt;
+  };
 
   // 1. the CLI (STARTED, not just found: ThreatLocker can block a found file)
   let cliOk = false;
@@ -149,6 +157,32 @@ function doctor(deps) {
       if (missing === null) add(`App development: ${info.name}`, 'info', 'could not read your role\'s privileges, so whether you can customize this app was not checked');
       else if (missing.length) add(`App development: ${info.name}`, 'fail', `${acc.level} is granted in the toolkit, but your Dataverse role cannot customize this app (missing ${missing.slice(0, 6).join(', ')}${missing.length > 6 ? `, and ${missing.length - 6} more` : ''})`, `ask Dylan: your security role in the ${info.name} needs System Customizer (or the toolkit grant lowered)`);
       else if (atLeast(acc.level, 'develop')) add(`App development: ${info.name}`, 'ok', 'your role can customize this app');
+      // The flow writer in this app (build-out 11/30/26; C2 review round 3 F8): for an ADMIN, where the app lists
+      // one. Its row, its application user and that user's ROLES are read as plan and apply read them.
+      if (deps.flowWriter && atLeast(acc.level, 'admin')) {
+        let list = null;
+        try { list = resolveAccess(deps.access, dv, env); } catch (e) {
+          list = null;
+          add(`Flow writer: ${info.name}`, 'info', `not checked: the Write Access list could not be read again (${String(e && e.message).slice(0, 120)})`);
+        }
+        const listed = list ? flowWriters(list, env) : [];
+        if (listed.length) {
+          fwListed.push(info.name);
+          const st = fwStatus();
+          if (!st.set_up) add(`Flow writer: ${info.name}`, 'info', 'this app lists a flow writer; this computer is not set up to send as it (fine unless you make flow changes as the app here)');
+          else if (!st.client) add(`Flow writer: ${info.name}`, 'fail', `this computer's flow writer: ${st.error}`, 'Dylan runs `flowwriter setup` again in his own terminal');
+          else {
+            // Guarded like every other live read here (build-out review F17): a read that throws is one failed line,
+            // never the end of the health check.
+            let t;
+            try { t = deps.flowWriter.target(dv, list, env, me, info.name, st.client, isDevCopy(deps.allEnvs || deps.envs, env)); } catch (e) {
+              t = { why: `the flow writer could not be checked in the ${info.name} (${String(e && e.message).slice(0, 160)})` };
+            }
+            if (t.why) add(`Flow writer: ${info.name}`, 'fail', t.why, 'tell Dylan; nothing is sent as the flow writer in this app until it is fixed');
+            else add(`Flow writer: ${info.name}`, 'ok', `${t.writer.name}; roles (direct and through teams): ${t.roles.join(', ')}`);
+          }
+        }
+      }
       for (const [set, label] of [['sbrm_dataversewritelogs', 'Write Log'], ['sbrm_dataverseevents', 'event table']]) {
         try {
           dv.get(`${set}?$top=1&$select=createdon`);
@@ -157,6 +191,18 @@ function doctor(deps) {
           add(`${label}: ${info.name}`, acc.level === 'read' ? 'info' : 'fail', e.message.slice(0, 160), acc.level === 'read' ? null : `ask Dylan: the ${label} table or your role's access to it in the ${info.name}`);
         }
       }
+    }
+    // The flow writer's certificate on this computer, once, where an app above lists a flow writer for this admin.
+    if (fwListed.length) {
+      const st = fwStatus();
+      const renew = 'Dylan makes a new certificate, uploads it to the app in Entra and runs `flowwriter setup` with its thumbprint';
+      if (st.set_up && st.client && st.error) add('Flow writer certificate', 'fail', st.error, 'Dylan checks the certificate in his own terminal and runs `flowwriter setup` again if it was replaced');
+      else if (st.set_up && st.client && st.days < 0) add('Flow writer certificate', 'fail', `it ended ${String(st.notAfter).slice(0, 10)}: every write sent as the flow writer is refused`, renew);
+      // A WARNING from 30 days (build-out review F10/F16): a note the run still passes with, so a month of red does not
+      // teach anyone to stop reading failures. It FAILS in the last week, and once it has ended.
+      else if (st.set_up && st.client && st.days <= 7) add('Flow writer certificate', 'fail', `it ends ${String(st.notAfter).slice(0, 10)} (${st.days} days left)`, `${renew}, before that date`);
+      else if (st.set_up && st.client && st.days <= 30) add('Flow writer certificate', 'info', `RENEW SOON: it ends ${String(st.notAfter).slice(0, 10)} (${st.days} days left). ${renew}, before that date`);
+      else if (st.set_up && st.client) add('Flow writer certificate', 'ok', `ends ${String(st.notAfter).slice(0, 10)} (${st.days} days left)`);
     }
     if (!reached.length) {
       const first = Object.values(deps.envs)[0];
