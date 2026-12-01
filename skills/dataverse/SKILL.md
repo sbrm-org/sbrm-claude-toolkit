@@ -248,10 +248,12 @@ on its own. Never ask the person to run or paste a command.
   included, and a role does not bring it back. After the apply, ask them to open the app and look. No publish is
   needed, but a page that already had the list open can show the old bar for a few minutes: look again before calling
   it a failure. Undo shows it again (the rows stay).
-- **Writing a flow as its connections' owner** (`"act_as": "connection_owner"` on a flow create, update, on or off;
-  admin; TEST SLICE, Donor App Dev only until Dylan says otherwise): Power Automate lets only the owner of a flow's
-  connections save or turn on such a flow. The write goes out on behalf of that account only when it is on the app's
-  Write Access list as a service account; the headline ends "written as <account>". Read that to the person.
+- **Sending a flow change as the flow writer** (`"act_as": "flow_writer"` on a flow update, on or off; admin; Donor
+  App Dev only until Dylan says the live tests passed): Power Automate lets only the owner of a flow's connections
+  save or turn on such a flow, so the one write goes with the "SBRM Toolkit Flow Writer" app's own sign-in, on SBRM
+  App Admin's connections. The headline ends "written as # SBRM Toolkit Flow Writer (runs as SBRM
+  App Admin)" and the flow will read modified by the app: read both to the person. Create and own are not built yet;
+  the old `"connection_owner"` is refused.
 - A column's type cannot be changed (that is delete and recreate). Managed components (Microsoft's own
   `msnfp_` tables, forms and views) are not changed; add your own beside them.
 

@@ -76,6 +76,7 @@ test('reads, and the parked Write Log row, need no approval', () => {
 
 test('the engine passes the approval it took into the write connection it opens', () => {
   const src = fs.readFileSync(path.join(__dirname, '..', 'dataverse-write.js'), 'utf8');
-  assert.ok(/deps\.writeConnection\(host, undefined, \{ approval: \(\) => run\.approval \}\)/.test(src), 'connect() hands the run\'s approval to the write connection');
+  // 11/23/26: the flow writer factory rides beside it (lib/write.js hands it the same approval)
+  assert.ok(/deps\.writeConnection\(host, undefined, \{ approval: \(\) => run\.approval, flowWriter: deps\.flowWriter \|\| null \}\)/.test(src), 'connect() hands the run\'s approval to the write connection');
   assert.ok(/run\.approval = r\.approval/.test(src), 'approvalFor() keeps the approval it took');
 });

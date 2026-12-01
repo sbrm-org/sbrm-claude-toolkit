@@ -456,7 +456,18 @@ test('own: an admin hands a flow to an active user only, and the pop-up says it 
 test('plan refuses when the log entry would not fit one Write Log row', async () => {
   const dv = dvAs('dev');
   const big = LAYOUT.replace('</row>', `${'<cell name="fullname" width="300" />'.repeat(30000)}</row>`);
-  await refused(C.planComponent(dv, valid(viewJob(dv, { layoutxml: big, changed: ['columns'] })), ctx()), /log entry .* would be \d+ characters, over the 1000000/, 'too_big');
+  await refused(C.planComponent(dv, valid(viewJob(dv, { layoutxml: big, changed: ['columns'] })), ctx()), /log entry .* would be \d+ characters, over the 992000 one Write Log row holds with room for the apply's notes/, 'too_big');
+  // C2 review 11/30 round 4 F2: a probe just UNDER the row (996,000) but inside the headroom apply needs is refused too
+  const cell = '<cell name="fullname" width="300" />';
+  const sizeAt = async (n) => {
+    try { await C.planComponent(dvAs('dev'), valid(viewJob(dvAs('dev'), { layoutxml: LAYOUT.replace('</row>', `${cell.repeat(n)}</row>`), changed: ['columns'] })), ctx()); return null; } catch (e) { const m = /would be (\d+) characters/.exec(e.message); return m ? Number(m[1]) : null; }
+  };
+  const s0 = await sizeAt(30000);
+  const s1 = await sizeAt(29000);
+  const per = (s0 - s1) / 1000;
+  const n = 29000 - Math.ceil((s1 - 996000) / per);
+  const s = await sizeAt(n);
+  assert.ok(s !== null && s > 992000 && s < 1000000, `a probe between the headroom line and the row limit is refused (got ${s})`);
 });
 
 // ---------- apply ----------
@@ -1561,6 +1572,10 @@ test('revert refuses a forged or foreign log entry cleanly: unknown set, bad id,
   await refused(C.planComponentRevert(dv, forged({}, { env: 'nowhere' }), ctx()), /names an environment the toolkit does not know/, 'invalid_job');
   const devCopy = fakeComponentDv({ email: 'dev@example.org', d: dv.data, host: ENVS.fedev.host });
   await refused(C.planComponentRevert(devCopy, entry, ctx()), /that change was made in the Donor App; this revert was planned against another environment/, 'invalid_job');
+  // C2 review 11/30 round 4 F2: an entry trimmed to fit one row (no before-state) is refused in words, never a crash
+  const { before: _b, ...noBefore } = entry.rows[0];
+  await refused(C.planComponentRevert(dv, { ...entry, rows: [noBefore] }, ctx()), /kept no before-state \(it was trimmed to fit one Write Log row\)/, 'nothing_to_undo');
+  await refused(C.planComponentRevert(dv, forged({ before: { ...entry.rows[0].before, definition: undefined } }), ctx()), /kept no before-state/, 'nothing_to_undo');
   assert.equal((await C.planComponentRevert(dv, entry, ctx())).mode, 'update', 'the genuine entry still reverts');
 });
 

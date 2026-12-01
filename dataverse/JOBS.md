@@ -155,16 +155,24 @@ It prints the `snapshot_hash` and saves the current definition to `~/.sbrm-datav
 - A flow plan prints who the flow RUNS AS (its connections' owner): say it to the person. Adding or
   swapping a connection, or changing the trigger of a flow that is On, is admin. Turning a flow On fails
   unless the person owns its connections; the engine says who must do it.
-- **TEST, admin only: `"act_as": "connection_owner"`** on a flow `create`, `update`, `on` or `off`. Power Automate
-  lets only the owner of a flow's connections save it or turn it on, so with this key the one write is sent on behalf
-  of that account. The job never names the account: the engine reads who owns the flow's connection references and
-  refuses unless it is ONE account, not the person, enabled, on that app's list of service accounts (a Dataverse Write
-  Access row with level `service`; until an admin adds one, the key is refused everywhere) and not also listed there
-  as a person. The plan's headline ends "written as <account>" and carries a "Can't be fully undone" line (undo writes
-  as the person, which Power Automate may refuse): say both. Dataverse keeps both names on the flow, and the Write Log
-  entry keeps who approved it. If the flow does not read back as written by that account on your behalf, the outcome
-  is a read-back mismatch: say so. A create goes in an existing solution. Under test in Donor App Dev since 11/19/26;
-  do not use it elsewhere until Dylan says the test passed.
+- **Admin only: `"act_as": "flow_writer"`** on a flow `update`, `on` or `off` (an existing cloud flow, category 5;
+  never a classic workflow, business rule or action). Power Automate lets only the owner of a flow's connections save
+  it or turn it on, so with this key the ONE write is sent with the "SBRM Toolkit Flow Writer" app's own sign-in, on
+  SBRM App Admin's connections (`flow_writer/PLAN.md`; whether Power Automate requires each one shared with the app is
+  what the live tests settle: never tell the person it does). The job never names anyone: the engine reads
+  who owns the flow's connection references (ONE account, not the person, enabled, on the app's Write Access list with
+  level `service` and not also as a person) and which app is the flow writer (ONE Write Access row with level
+  `flowwriter` naming the app's client id; its application user must be enabled), and refuses unless this computer is
+  set up to sign for that same app (`flowwriter setup`, Dylan's own terminal). The headline ends "written as # SBRM
+  Toolkit Flow Writer (runs as SBRM App Admin)" and the plan says Dataverse will show the flow modified by the app:
+  say both. Everything else (plan, the re-checks, the read-back, the Write Log row) stays on the person's own sign-in,
+  and the Write Log names the person as the approver. If the flow does not read back modified by the flow writer, the
+  outcome is a read-back mismatch, printed; if Power Automate refuses, its own words follow ours: say so. Undo (revert)
+  goes the same way only, from a computer with the flow writer set up and its certificate valid. `create` and `own` with `act_as` are
+  not built yet and are refused. The 11/19 value `"connection_owner"` (Dataverse's on-behalf-of header) is retired:
+  Power Automate judged the signed-in token, so a job carrying it is refused with a line naming `"flow_writer"`.
+  Donor App Dev only until Dylan says the live tests (PLAN.md T4-T6) passed. `whoami <env> --as flowwriter` checks
+  the setup (one fixed read as the app).
 
 ### A web resource (a form script or a page)
 

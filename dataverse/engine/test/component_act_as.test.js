@@ -1,9 +1,12 @@
 'use strict';
-// A flow written ON BEHALF OF the account that owns its connections (TEST SLICE, 11/19/26; Dylan: "do the test").
-// Power Automate lets only that account save or turn on such a flow (Recovery R-1324, 11/16; reproduced in Donor App
-// Dev 11/19, plan 20261119-154350-19b2345a). `"act_as": "connection_owner"` on a flow create, update, on or off sends
-// the one write with Dataverse's on-behalf-of header. Admin only; the account must be on the environment's own list
-// of service accounts (a Write Access row with level "service"); who it is comes from live reads at plan AND apply.
+// A flow change sent AS THE FLOW WRITER (11/23/26, flow_writer/PLAN.md T3; replaces the 11/19 on-behalf-of test slice,
+// whose route Power Automate refused: it judged the signed-in token, F-1572). `"act_as": "flow_writer"` on a flow
+// update, on or off sends the ONE write with the "SBRM Toolkit Flow Writer" app's own token, on the connections SBRM
+// App Admin shared with it. Admin only; cloud flows only; the connection owner must be ONE listed service account (a
+// Write Access row with level "service") and the app the environment's ONE listed flow writer (level "flowwriter",
+// naming its client id), which this computer's settings name too. Who both are comes from live reads at plan, at apply
+// and again after the approval. Plan, re-checks, read-back and the Write Log row stay on the person's own sign-in.
+// The transport itself (token, signing, allow-list, secrets) is tested in flowwriter.test.js.
 const test = require('node:test');
 const assert = require('node:assert/strict');
 const fs = require('fs');
@@ -16,12 +19,13 @@ process.env.SBRM_DV_HOME = path.join(HOME, 'store');
 const C = require('../lib/component');
 const A = require('../lib/access');
 const W = require('../lib/write');
-const { fakeComponentDv, IDS, OIDS, ENVS, flowCd, REF } = require('./fake_component');
+const { fakeComponentDv, IDS, OIDS, FLOWWRITER, ENVS, flowCd, REF } = require('./fake_component');
 
 const SERVICE = { fedev: ['appadmin@example.org'] };
+const WRITERS = { fedev: [FLOWWRITER.client] };
 const PEOPLE = { 'admin@example.org': { envs: { fedev: 'admin' } }, 'dev@example.org': { envs: { fedev: 'develop' } } };
-const ACCESS = { people: PEOPLE, service: SERVICE };
-const ctx = (over = {}) => ({ envs: ENVS, access: ACCESS, warnRows: 50, readEnv: () => { throw new Error('no dev read expected'); }, ...over });
+const ACCESS = { people: PEOPLE, service: SERVICE, flowwriter: WRITERS };
+const ctx = (over = {}) => ({ envs: ENVS, access: ACCESS, warnRows: 50, flowWriterClientId: FLOWWRITER.client, readEnv: () => { throw new Error('no dev read expected'); }, ...over });
 // The flow under test: 'Add Soft Credit', on SBRM App Admin's Dataverse connection, switched OFF first.
 function dvAs(who = 'admin', { off = true, ...over } = {}) {
   const dv = fakeComponentDv({ email: `${who}@example.org`, host: 'https://dev.invalid', ...over });
@@ -30,22 +34,22 @@ function dvAs(who = 'admin', { off = true, ...over } = {}) {
   return dv;
 }
 const NAME = 'Add Soft Credit';
-const base = (rest) => ({ contract: 'sbrm-dv-job/1', kind: 'component', env: 'fedev', source: 'claude-session', reason: 'Test the flow as its connection owner.', ...rest });
+const base = (rest) => ({ contract: 'sbrm-dv-job/1', kind: 'component', env: 'fedev', source: 'claude-session', reason: 'Test the flow writer.', ...rest });
 function editedCd() {
   const cd = flowCd();
   cd.properties.definition.actions.Compose_total.inputs = 'changed by the test';
   return cd;
 }
-function updateJob(dv, { act_as = 'connection_owner', cd = editedCd(), ...rest } = {}) {
+function updateJob(dv, { act_as = 'flow_writer', cd = editedCd(), ...rest } = {}) {
   const hash = C.snapshot('workflows', dv.data.workflows[IDS.flow]).hash;
   return base({ component: { set: 'workflows', id: IDS.flow, name: NAME }, mode: 'update', definition: { clientdata: cd }, snapshot_hash: hash,
     intent: { verb: 'update', component: 'flow', name: NAME, changed: ['actions'] }, ...(act_as ? { act_as } : {}), ...rest });
 }
-function stateJob(dv, mode, { act_as = 'connection_owner', id = IDS.flow, name = NAME } = {}) {
+function stateJob(dv, mode, { act_as = 'flow_writer', id = IDS.flow, name = NAME } = {}) {
   const hash = C.snapshot('workflows', dv.data.workflows[id]).hash;
   return base({ component: { set: 'workflows', id, name }, mode, snapshot_hash: hash, intent: { verb: mode, component: 'flow', name }, ...(act_as ? { act_as } : {}) });
 }
-function createJob({ act_as = 'connection_owner', name = 'New Flow As Owner', solution = 'SBRMAdHocChanges' } = {}) {
+function createJob({ act_as = 'flow_writer', name = 'New Flow As Writer', solution = 'SBRMAdHocChanges' } = {}) {
   const cd = flowCd();
   cd.properties.definition.actions.Compose_total.description = 'Holds the total.';
   return base({ component: { set: 'workflows', name }, mode: 'create', solution, definition: { clientdata: cd, description: 'Made by the test.' },
@@ -73,177 +77,147 @@ async function applied(plan, dv, over = {}) {
   const shown = [];
   const res = await C.applyComponent({ ...plan, created: new Date().toISOString() }, {
     access: ACCESS, connect: () => dv, confirm: (x) => { shown.push(x); return { approved: true }; }, sleep: () => {}, ...over,
-  }, { id: `20261119-1700${String(fileN).padStart(2, '0')}-abcdef01`, file, fs });
+  }, { id: `20261123-1700${String(fileN).padStart(2, '0')}-abcdef01`, file, fs });
   return { res, shown };
 }
-const TARGET = { id: IDS.appadmin, name: 'SBRM App Admin', email: 'appadmin@example.org', object_id: OIDS.appadmin };
+const RUNS_AS = { id: IDS.appadmin, name: 'SBRM App Admin', email: 'appadmin@example.org', object_id: OIDS.appadmin };
+const WRITER = { id: FLOWWRITER.user, name: FLOWWRITER.name, client_id: FLOWWRITER.client };
+const TARGET = { via: 'flow_writer', writer: WRITER, runs_as: RUNS_AS };
+const HEADLINE_AS = 'written as # SBRM Toolkit Flow Writer (runs as SBRM App Admin)';
 
-test('the job: act_as may only be "connection_owner", on a flow create, update, on or off, into an existing solution', () => {
+test('the job: act_as may only be "flow_writer", on a flow update, on or off; "connection_owner" is refused naming flow_writer', () => {
   const dv = dvAs();
-  assert.equal(valid(updateJob(dv)).act_as, 'connection_owner');
+  assert.equal(valid(updateJob(dv)).act_as, 'flow_writer');
   assert.equal(valid(updateJob(dv, { act_as: null })).act_as, null);
-  assert.equal(valid(stateJob(dv, 'on')).act_as, 'connection_owner');
-  assert.equal(valid(stateJob(dv, 'off')).act_as, 'connection_owner');
-  assert.equal(valid(createJob()).act_as, 'connection_owner');
-  assert.match(errs(updateJob(dv, { act_as: 'SBRM App Admin' })), /"act_as" may only be "connection_owner"/);
-  assert.match(errs(updateJob(dv, { act_as: OIDS.appadmin })), /"act_as" may only be "connection_owner"/);
-  assert.match(errs(updateJob(dv, { act_as: true })), /"act_as" may only be "connection_owner"/);
-  assert.match(errs({ ...stateJob(dv, 'own'), owner: IDS.dev2 }), /"act_as" is for a flow create, update, on or off, not "own"/);
-  assert.match(errs(stateJob(dv, 'delete')), /"act_as" is for a flow create, update, on or off, not "delete"/);
-  assert.match(errs(createJob({ solution: { uniquename: 'SBRMNew', friendlyname: 'New' } })), /goes in an existing solution/);
+  assert.equal(valid(stateJob(dv, 'on')).act_as, 'flow_writer');
+  assert.equal(valid(stateJob(dv, 'off')).act_as, 'flow_writer');
+  // the retired 11/19 value: refused, and the refusal names the new one
+  const old = errs(updateJob(dv, { act_as: 'connection_owner' }));
+  assert.match(old, /"act_as": "connection_owner" was retired on 11\/23\/26/);
+  assert.match(old, /use "act_as": "flow_writer"/);
+  assert.match(errs(stateJob(dv, 'on', { act_as: 'connection_owner' })), /retired[\s\S]*"flow_writer"/);
+  for (const v of ['SBRM App Admin', OIDS.appadmin, FLOWWRITER.client, true, 'flowwriter']) assert.match(errs(updateJob(dv, { act_as: v })), /"act_as" may only be "flow_writer"/);
+  // create and own come later: refused, saying so
+  assert.match(errs(createJob()), /"act_as": "flow_writer" on a flow create is not built yet/);
+  assert.match(errs({ ...stateJob(dv, 'own'), owner: IDS.dev2 }), /"act_as": "flow_writer" on a flow own is not built yet/);
+  assert.match(errs(stateJob(dv, 'delete')), /"act_as" is for a flow update, on or off, not "delete"/);
   const view = dv.data.savedqueries[IDS.view];
   assert.match(errs(base({ component: { set: 'savedqueries', id: IDS.view, name: view.name }, mode: 'update', definition: { layoutxml: view.layoutxml },
-    snapshot_hash: C.snapshot('savedqueries', view).hash, intent: { verb: 'update', component: 'view', name: view.name, changed: ['columns'] }, act_as: 'connection_owner' })), /"act_as" is for flows only/);
+    snapshot_hash: C.snapshot('savedqueries', view).hash, intent: { verb: 'update', component: 'view', name: view.name, changed: ['columns'] }, act_as: 'flow_writer' })), /"act_as" is for flows only/);
 });
 
-test('the access list: a "service" row is a service account, never a person with a level', () => {
+test('the access list: a "flowwriter" row names the app by client id and is never a person; "service" rows stay as they are', () => {
   const rows = [
     { sbrm_name: 'Admin', sbrm_email: 'Admin@Example.org', sbrm_level: 'admin', sbrm_merge: true },
     { sbrm_name: 'SBRM App Admin', sbrm_email: ' AppAdmin@Example.org ', sbrm_level: ' Service ', sbrm_merge: true },
-    { sbrm_name: 'Typo', sbrm_email: 'typo@example.org', sbrm_level: 'services', sbrm_merge: false },
+    { sbrm_name: '# SBRM Toolkit Flow Writer', sbrm_email: ` ${FLOWWRITER.client.toUpperCase()} `, sbrm_level: ' FlowWriter ', sbrm_merge: true },
+    { sbrm_name: 'Not a client id', sbrm_email: 'someone@example.org', sbrm_level: 'flowwriter', sbrm_merge: true },
+    { sbrm_name: 'Typo', sbrm_email: 'typo@example.org', sbrm_level: 'flow writer', sbrm_merge: false },
   ];
   const got = A.readAccess({ get: () => ({ value: rows }) }, 'fedev');
   assert.deepEqual(Object.keys(got.people).sort(), ['admin@example.org', 'typo@example.org']);
-  assert.equal(got.people['typo@example.org'].envs.fedev, 'read');
+  assert.equal(got.people['typo@example.org'].envs.fedev, 'read'); // an unknown word reads as read, as always
+  assert.equal(got.people['someone@example.org'], undefined, 'a flowwriter row is never a person, even with an email in it');
+  assert.equal(got.people[FLOWWRITER.client], undefined);
   assert.deepEqual(got.service, { fedev: ['appadmin@example.org'] });
+  assert.deepEqual(got.flowwriter, { fedev: [FLOWWRITER.client] });
+  assert.deepEqual(A.flowWriters(got, 'fedev'), [FLOWWRITER.client]);
+  assert.deepEqual(A.flowWriters(got, 'donorapp'), []);
+  assert.deepEqual(A.flowWriters(null, 'fedev'), []);
   assert.deepEqual([...A.serviceAccounts(got, 'fedev')], ['appadmin@example.org']);
-  assert.deepEqual([...A.serviceAccounts(got, 'donorapp')], []);
-  assert.deepEqual([...A.serviceAccounts({ people: {} }, 'fedev')], []);
-  assert.deepEqual([...A.serviceAccounts(null, 'fedev')], []);
-  const merged = A.mergeAccessLists([got, { people: {}, service: { donorapp: ['x@example.org'] } }]);
+  const merged = A.mergeAccessLists([got, { people: {}, service: { donorapp: ['x@example.org'] }, flowwriter: { donorapp: [FLOWWRITER.client] } }]);
   assert.deepEqual(merged.service, { fedev: ['appadmin@example.org'], donorapp: ['x@example.org'] });
-  assert.equal(merged.people['appadmin@example.org'], undefined);
+  assert.deepEqual(merged.flowwriter, { fedev: [FLOWWRITER.client], donorapp: [FLOWWRITER.client] });
+  assert.equal(A.FLOWWRITER_COLUMN, 'sbrm_email');
 });
 
-test('the write module: the on-behalf-of header is a GUID, on a flow only, and absent when nothing asks for it', () => {
-  assert.deepEqual(W.behalfHeader('workflows', undefined), []);
-  assert.deepEqual(W.behalfHeader('workflows', null), []);
-  assert.deepEqual(W.behalfHeader('contacts', null), []);
-  assert.deepEqual(W.behalfHeader('workflows', OIDS.appadmin.toUpperCase()), [`CallerObjectId: ${OIDS.appadmin}`]);
-  assert.throws(() => W.behalfHeader('contacts', OIDS.appadmin), /outside a cloud flow/);
-  assert.throws(() => W.behalfHeader('savedqueries', OIDS.appadmin), /outside a cloud flow/);
-  assert.throws(() => W.behalfHeader('workflows', `${OIDS.appadmin}\r\nX-Other: 1`), /not a GUID/);
-  assert.throws(() => W.behalfHeader('workflows', 'appadmin@example.org'), /not a GUID/);
-  assert.throws(() => W.behalfHeader('workflows', ''), /not a GUID/);
-});
-
-test('the real write connection hands the header to the CLI on a flow create and update, and on nothing else', () => {
-  // A stand-in CLI: Node itself, started in a folder whose `api.js` records the arguments it was given.
+test('the write module: no on-behalf-of header any more; `via` is refused for anything but the flow writer', () => {
+  assert.equal(W.behalfHeader, undefined);
   const T = require('../lib/ticket');
-  const stub = fs.mkdtempSync(path.join(os.tmpdir(), 'sbrmdv-actas-cli-'));
-  fs.writeFileSync(path.join(stub, 'api.js'), "require('fs').writeFileSync(require('path').join(__dirname, 'argv.json'), JSON.stringify(process.argv.slice(2))); console.log('{}');\n");
-  const sent = () => JSON.parse(fs.readFileSync(path.join(stub, 'argv.json'), 'utf8'));
-  const headers = (argv) => argv.flatMap((a, i) => (argv[i - 1] === '--header' ? [a] : []));
-  const PLAN = '20261119-170000-abcdef12';
-  T.mint(PLAN);
-  const { approval } = T.take(PLAN);
-  const was = process.cwd();
-  process.chdir(stub);
-  try {
-    const dv = W.writeConnection('https://example.invalid', { binary: process.execPath, version: 'stub' }, { approval });
-    dv.create('workflows', { name: 'x' }, { solution: 'SBRMAdHocChanges', behalf: OIDS.appadmin });
-    assert.deepEqual(headers(sent()), ['Prefer: return=representation', 'MSCRM.SolutionUniqueName: SBRMAdHocChanges', `CallerObjectId: ${OIDS.appadmin}`]);
-    dv.update('workflows', IDS.flow, { statecode: 1 }, '*', { behalf: OIDS.appadmin });
-    assert.deepEqual(headers(sent()), ['If-Match: *', `CallerObjectId: ${OIDS.appadmin}`]);
-    // nothing asks: no header
-    dv.create('workflows', { name: 'x' }, { solution: 'SBRMAdHocChanges' });
-    assert.deepEqual(headers(sent()), ['Prefer: return=representation', 'MSCRM.SolutionUniqueName: SBRMAdHocChanges']);
-    dv.update('workflows', IDS.flow, { statecode: 1 }, '*');
-    assert.deepEqual(headers(sent()), ['If-Match: *']);
-    // any other table: refused before anything is sent
-    fs.rmSync(path.join(stub, 'argv.json'));
-    assert.throws(() => dv.create('contacts', { lastname: 'x' }, { behalf: OIDS.appadmin }), /outside a cloud flow/);
-    assert.throws(() => dv.update('sbrm_dataversewriteaccesses', IDS.flow, { sbrm_level: 'admin' }, '*', { behalf: OIDS.appadmin }), /outside a cloud flow/);
-    assert.equal(fs.existsSync(path.join(stub, 'argv.json')), false);
-  } finally {
-    process.chdir(was);
-  }
+  T.mint('20261123-170000-abcdef12');
+  const { approval } = T.take('20261123-170000-abcdef12');
+  const dv = W.writeConnection('https://example.invalid', { binary: 'never-run', version: 'stub' }, { approval });
+  assert.throws(() => dv.update('workflows', IDS.flow, { statecode: 1, statuscode: 2 }, '*', { via: 'someone-else' }), /refusing to send via "someone-else"/);
+  // no flow writer handed in: refused before anything is spawned
+  assert.throws(() => dv.update('workflows', IDS.flow, { statecode: 1, statuscode: 2 }, '*', { via: 'flowwriter' }), /no flow writer set up/);
+  assert.equal(dv.flowWriterClientId(), null);
 });
 
-test('plan: a flow with a connection the person who runs it supplies has no single owner to write as', async () => {
-  const dv = dvAs('admin');
-  const cd = editedCd();
-  cd.properties.connectionReferences.shared_runner = { ...REF('sbrm_dataverse_appadmin'), runtimeSource: 'invoker' };
-  const j = updateJob(dv, { cd });
-  j.intent.changed = ['actions', 'connections'];
-  await refused(C.planComponent(dv, valid(j), ctx()), /has a connection with no single owner \(one the person who runs it supplies/);
-});
-
-test('apply: the one retry Dataverse sometimes needs (R-1309) is sent as the connection owner too', async () => {
-  const dv = dvAs('admin');
-  dv.refuseExactTag = true;
-  const { res } = await applied(await C.planComponent(dv, valid(updateJob(dv)), ctx()), dv);
-  assert.equal(res.outcome, 'applied', JSON.stringify(res.rows));
-  assert.deepEqual(nonGets(dv).map((c) => [c.method, c.etag === '*', c.behalf]), [['PATCH', false, OIDS.appadmin], ['PATCH', true, OIDS.appadmin]]);
-});
-
-test('plan: an admin, a flow on a listed service account\'s connections; the prompt names the account; reads only', async () => {
+test('plan: an admin, a flow on a listed service account\'s connections, the listed flow writer; the prompt names both; reads only', async () => {
   const dv = dvAs('admin');
   const plan = await C.planComponent(dv, valid(updateJob(dv)), ctx());
   assert.deepEqual(nonGets(dv), []);
   assert.deepEqual(plan.act_as, TARGET);
   assert.equal(plan.need, 'admin');
-  assert.ok(plan.need_why.includes('it is written as SBRM App Admin, not as you'), plan.need_why.join('; '));
-  assert.match(C.componentHeadline(plan), /^Change the flow 'Add Soft Credit' in the Donor App Dev, written as SBRM App Admin$/);
+  assert.ok(plan.need_why.includes(`it is ${HEADLINE_AS}, not as you`), plan.need_why.join('; '));
+  assert.equal(C.componentHeadline(plan), `Change the flow 'Add Soft Credit' in the Donor App Dev, ${HEADLINE_AS}`);
   const summary = C.componentSummary(plan);
-  assert.match(summary, /Before you approve:[\s\S]*Can't be fully undone: the flow 'Add Soft Credit' is written as SBRM App Admin, on your behalf; undo here writes as you/);
-  assert.match(summary, /Written as: SBRM App Admin, on your behalf\. Dataverse keeps both names on the flow\./);
-  assert.match(C.componentDetail(plan), /Written as: SBRM App Admin \(appadmin@example\.org\), on behalf of Test Person/);
+  assert.match(summary, /Written as: # SBRM Toolkit Flow Writer \(runs as SBRM App Admin\)\./);
+  assert.match(summary, /Dataverse will show the flow modified by # SBRM Toolkit Flow Writer, not by you\. The Write Log names you/);
+  assert.match(summary, /Can be undone with revert \(sent as # SBRM Toolkit Flow Writer again, from a computer with the flow writer set up and its certificate still valid; never as you\): the definition before this change is kept in full in the Write Log/);
+  assert.doesNotMatch(summary, /on your behalf|undo here writes as you/);
+  assert.match(C.componentDetail(plan), new RegExp(`Written as: # SBRM Toolkit Flow Writer \\(application user ${FLOWWRITER.user}, client id ${FLOWWRITER.client}\\), runs as SBRM App Admin \\(appadmin@example\\.org\\); approved by Test Person`));
   assert.deepEqual(C.planShapeProblems(plan), []);
-  // the same job without act_as plans as before: no account, no line, no header later
+  // the same job without act_as plans as before: no flow writer, no line
   const plain = await C.planComponent(dv, valid(updateJob(dv, { act_as: null })), ctx());
   assert.equal(plain.act_as, null);
   assert.doesNotMatch(C.componentSummary(plain), /Written as|written as/);
+  // on and off name it too
+  const on = await C.planComponent(dv, valid(stateJob(dv, 'on')), ctx());
+  assert.equal(C.componentHeadline(on), `Turn on the flow 'Add Soft Credit' in the Donor App Dev, ${HEADLINE_AS}`);
+  assert.match(C.componentSummary(on), /It is turned on by # SBRM Toolkit Flow Writer, on SBRM App Admin's connections\./);
+  assert.doesNotMatch(C.componentSummary(on), /Power Automate refuses/, 'no claim about what a share does until T4/T5 (round 4 F6)');
+  assert.doesNotMatch(C.componentSummary(on), /shared connections|shared with it/, 'no claim that a share was checked (round 3 F4)');
+  assert.doesNotMatch(C.componentSummary(on), /they turn it on themselves/);
 });
 
-test('plan: refused for anyone but an admin, and for any account that is not a listed service account', async () => {
+test('plan: refused for anyone but an admin, without a listed service account, or without the one listed flow writer', async () => {
   const dev = dvAs('dev');
-  await refused(C.planComponent(dev, valid(updateJob(dev)), ctx()), /takes admin access in the Donor App Dev; Test Person has develop/);
+  await refused(C.planComponent(dev, valid(updateJob(dev)), ctx()), /sending a flow change as the flow writer takes admin access in the Donor App Dev; Test Person has develop/);
   const dv = dvAs('admin');
-  // no service row in this environment
-  await refused(C.planComponent(dv, valid(updateJob(dv)), ctx({ access: { people: PEOPLE } })), /SBRM App Admin owns this flow's connection references but is not on the Donor App Dev's list of service accounts/);
-  await refused(C.planComponent(dv, valid(updateJob(dv)), ctx({ access: { people: PEOPLE, service: { donorapp: ['appadmin@example.org'] } } })), /is not on the Donor App Dev's list of service accounts/);
-  // a row for someone else does not cover this owner
-  await refused(C.planComponent(dv, valid(updateJob(dv)), ctx({ access: { people: PEOPLE, service: { fedev: ['dana@example.org'] } } })), /is not on the Donor App Dev's list of service accounts/);
-  // a PERSON who owns the connections is never written as, unless an admin listed them as a service account
+  // the connection owner is not a listed service account
+  await refused(C.planComponent(dv, valid(updateJob(dv)), ctx({ access: { people: PEOPLE, flowwriter: WRITERS } })), /SBRM App Admin owns this flow's connection references but is not on the Donor App Dev's list of service accounts/);
+  // no flowwriter row, two of them, or one for another environment
+  await refused(C.planComponent(dv, valid(updateJob(dv)), ctx({ access: { people: PEOPLE, service: SERVICE } })), /has no flow writer listed \(a Dataverse Write Access row with level "flowwriter"/);
+  await refused(C.planComponent(dv, valid(updateJob(dv)), ctx({ access: { ...ACCESS, flowwriter: { fedev: [FLOWWRITER.client, IDS.dev2] } } })), /names more than one flow writer/);
+  await refused(C.planComponent(dv, valid(updateJob(dv)), ctx({ access: { ...ACCESS, flowwriter: { donorapp: [FLOWWRITER.client] } } })), /has no flow writer listed/);
+  // this computer is not set up, or names another app
+  await refused(C.planComponent(dv, valid(updateJob(dv)), ctx({ flowWriterClientId: null })), /this computer has no flow writer set up/);
+  await refused(C.planComponent(dv, valid(updateJob(dv)), ctx({ flowWriterClientId: () => IDS.dev2 })), new RegExp(`this computer's flow writer settings name the app ${IDS.dev2}, but the Donor App Dev's flow writer is ${FLOWWRITER.client}`));
+  // the app has no application user here, or it is disabled
   const d2 = dvAs('admin');
-  d2.data.connectionreferences[0]._ownerid_value = IDS.dev2;
-  await refused(C.planComponent(d2, valid(updateJob(d2)), ctx()), /Dana Martin owns this flow's connection references but is not on the Donor App Dev's list[\s\S]*A flow is written as another account only when that account is a listed service account/);
-  // a disabled owner, and one with no Entra sign-in id
+  delete d2.data.systemusers[FLOWWRITER.user];
+  await refused(C.planComponent(d2, valid(updateJob(d2)), ctx()), /has no application user for the flow writer/);
   const d3 = dvAs('admin');
-  d3.data.systemusers[IDS.appadmin].isdisabled = true;
-  await refused(C.planComponent(d3, valid(updateJob(d3)), ctx()), /is a disabled user/);
+  d3.data.systemusers[FLOWWRITER.user].isdisabled = true;
+  await refused(C.planComponent(d3, valid(updateJob(d3)), ctx()), /the flow writer's application user in the Donor App Dev, is disabled/);
+  // a PERSON who owns the connections is never written for
   const d4 = dvAs('admin');
-  d4.data.systemusers[IDS.appadmin].azureactivedirectoryobjectid = null;
-  await refused(C.planComponent(d4, valid(updateJob(d4)), ctx()), /has no Entra sign-in id/);
-});
-
-test('plan: refused when the flow has no single connection owner, or the person already owns its connections', async () => {
-  // the person's own connections (Sync Letters runs on a connection the signed-in person owns)
-  const dv = dvAs('admin');
+  d4.data.connectionreferences[0]._ownerid_value = IDS.dev2;
+  await refused(C.planComponent(d4, valid(updateJob(d4)), ctx()), /Dana Martin owns this flow's connection references but is not on the Donor App Dev's list/);
+  // the person's own connections
   await refused(C.planComponent(dv, valid(stateJob(dv, 'on', { id: IDS.offflow, name: 'Sync Letters' })), ctx()), /you own this flow's connection references yourself; leave "act_as" out/);
-  // two owners
-  const d2 = dvAs('admin');
-  const cd = editedCd();
-  cd.properties.connectionReferences.shared_second = REF('sbrm_dataverse_owner2');
-  const two = updateJob(d2, { cd });
-  two.intent.changed = ['actions', 'connections'];
-  await refused(C.planComponent(d2, valid(two), ctx()), /belong to more than one account \(SBRM App Admin and Test Person\)/);
-  // no connections at all
-  const d3 = dvAs('admin');
-  const bare = flowCd({ refs: {}, actions: { Compose_total: { runAfter: {}, type: 'Compose', inputs: 'x' } } });
-  d3.data.workflows[IDS.flow].clientdata = JSON.stringify(bare);
-  await refused(C.planComponent(d3, valid(stateJob(d3, 'on')), ctx()), /uses no connection references, so there is no owner to write it as/);
 });
 
-test('apply: the save Power Automate refuses to the person lands when written as the connection owner', async () => {
+test('plan: only a cloud flow (category 5); a classic workflow, business rule or action is refused', async () => {
+  for (const category of [0, 2, 3]) {
+    const dv = dvAs('admin');
+    const job = valid(updateJob(dv));
+    dv.data.workflows[IDS.flow].category = category; // the definition (what the hash covers) is unchanged
+    await refused(C.planComponent(dv, job, ctx()), new RegExp(`is not a cloud flow \\(category ${category}\\)`));
+    assert.deepEqual(nonGets(dv), []);
+  }
+});
+
+test('apply: the save Power Automate refuses to the person lands when sent as the flow writer; WhoAmI is checked first', async () => {
   // control: as the person, the platform refuses the save (the 11/19 live finding)
   const c = dvAs('admin');
   c.connectionOwnerSaves = true;
   const plain = await applied(await C.planComponent(c, valid(updateJob(c, { act_as: null })), ctx()), c);
   assert.equal(plain.res.outcome, 'applied with problems');
   assert.match(plain.res.rows[0].outcome, /^refused: Power Automate refused: only the owner of this flow's connections \(SBRM App Admin\)/);
-  assert.equal(nonGets(c)[0].behalf, undefined);
+  assert.equal(nonGets(c)[0].via, undefined);
+  assert.equal(c.calls.some((x) => x.via), false, 'a job without act_as never touches the flow writer');
 
   const dv = dvAs('admin');
   dv.connectionOwnerSaves = true;
@@ -252,32 +226,37 @@ test('apply: the save Power Automate refuses to the person lands when written as
   assert.equal(res.outcome, 'applied', JSON.stringify(res.rows));
   const writes = nonGets(dv);
   assert.equal(writes.length, 1);
-  assert.equal(writes[0].method, 'PATCH');
-  assert.equal(writes[0].behalf, OIDS.appadmin);
-  assert.match(shown[0].summaryText, /Written as: SBRM App Admin, on your behalf/);
+  assert.deepEqual([writes[0].method, writes[0].via], ['PATCH', 'flowwriter']);
+  // the token was checked (WhoAmI as the app) after the approval and before the write
+  const whoAt = dv.calls.findIndex((x) => x.path === 'WhoAmI' && x.via === 'flowwriter');
+  assert.ok(whoAt >= 0 && whoAt < dv.calls.indexOf(writes[0]));
+  assert.match(shown[0].summaryText, /Written as: # SBRM Toolkit Flow Writer \(runs as SBRM App Admin\)/);
+  assert.match(shown[0].summaryText, /Dataverse will show the flow modified by # SBRM Toolkit Flow Writer/);
   const row = res.rows[0];
   assert.equal(row.outcome, 'written');
-  assert.deepEqual(row.written_as, { id: IDS.appadmin, name: 'SBRM App Admin', on_behalf_of: IDS.me, read_back: { by: IDS.appadmin, on_behalf_by: IDS.me, owner: IDS.appadmin } });
-  assert.ok(row.notes.includes('written as SBRM App Admin on behalf of Test Person (read back: modified by SBRM App Admin, on behalf of Test Person)'), row.notes.join(' | '));
-  assert.deepEqual(res.entry.requested_as, { id: IDS.appadmin, name: 'SBRM App Admin', email: 'appadmin@example.org' });
+  assert.deepEqual(row.written_as, { via: 'flow_writer', writer: WRITER, runs_as: { id: IDS.appadmin, name: 'SBRM App Admin' }, approved_by: IDS.me, read_back: { by: FLOWWRITER.user, on_behalf_by: null } });
+  assert.ok(row.notes.includes('written as # SBRM Toolkit Flow Writer, on SBRM App Admin\'s connections (read back: modified by # SBRM Toolkit Flow Writer)'), row.notes.join(' | '));
+  assert.deepEqual(res.entry.requested_as, { via: 'flow_writer', writer: WRITER, runs_as: { id: IDS.appadmin, name: 'SBRM App Admin', email: 'appadmin@example.org' } });
   assert.equal(res.entry.written_as, undefined, 'the entry carries the request; the read-back is on the row');
   assert.equal(res.entry.person.email, 'admin@example.org'); // who approved it is still the person
-  assert.match(res.entry.headline, /written as SBRM App Admin$/);
+  assert.ok(res.entry.headline.endsWith(HEADLINE_AS));
   assert.match(JSON.parse(dv.data.workflows[IDS.flow].clientdata).properties.definition.actions.Compose_total.inputs, /changed by the test/);
+  // the read-back ran on the person's own connection (plain GETs, no via)
+  assert.ok(dv.calls.some((x) => x.method === 'GET' && /_modifiedby_value/.test(x.path) && !x.via));
 });
 
-test('apply: turning the flow on and off as the connection owner', async () => {
+test('apply: turning the flow on and off as the flow writer', async () => {
   const dv = dvAs('admin');
   dv.connectionOwnerSaves = true;
   const on = await applied(await C.planComponent(dv, valid(stateJob(dv, 'on')), ctx()), dv);
   assert.equal(on.res.outcome, 'applied', JSON.stringify(on.res.rows));
   assert.equal(dv.data.workflows[IDS.flow].statecode, 1);
-  assert.deepEqual(nonGets(dv).map((c) => [c.method, c.behalf, c.etag]), [['PATCH', OIDS.appadmin, '*']]);
-  assert.match(on.shown[0].summaryText, /Turn on the flow 'Add Soft Credit' in the Donor App Dev, written as SBRM App Admin/);
+  assert.deepEqual(nonGets(dv).map((c) => [c.method, c.via, c.etag]), [['PATCH', 'flowwriter', '*']]);
+  assert.match(on.shown[0].summaryText, new RegExp(`Turn on the flow 'Add Soft Credit' in the Donor App Dev, ${HEADLINE_AS.replace(/[()]/g, '\\$&')}`));
   const off = await applied(await C.planComponent(dv, valid(stateJob(dv, 'off')), ctx()), dv);
   assert.equal(off.res.outcome, 'applied', JSON.stringify(off.res.rows));
   assert.equal(dv.data.workflows[IDS.flow].statecode, 0);
-  assert.equal(nonGets(dv)[1].behalf, OIDS.appadmin);
+  assert.equal(nonGets(dv)[1].via, 'flowwriter');
   // control: as the person, turning it on is refused
   const c = dvAs('admin');
   c.connectionOwnerSaves = true;
@@ -285,118 +264,175 @@ test('apply: turning the flow on and off as the connection owner', async () => {
   assert.match(plain.res.rows[0].outcome, /^refused: Power Automate refused/);
 });
 
-test('apply: a new flow is created as, and owned by, the connection owner; a platform that ignores the header is caught', async () => {
+test('apply: the one retry Dataverse sometimes needs (R-1309) is sent as the flow writer too', async () => {
   const dv = dvAs('admin');
-  const plan = await C.planComponent(dv, valid(createJob()), ctx());
-  assert.match(C.componentHeadline(plan), /^Create the flow 'New Flow As Owner' in the Donor App Dev, Off, in solution SBRM Ad-Hoc Changes, written as SBRM App Admin$/);
-  assert.match(C.componentSummary(plan), /the new flow belongs to SBRM App Admin/);
-  const { res } = await applied(plan, dv);
+  dv.refuseExactTag = true;
+  const { res } = await applied(await C.planComponent(dv, valid(updateJob(dv)), ctx()), dv);
   assert.equal(res.outcome, 'applied', JSON.stringify(res.rows));
-  const post = nonGets(dv)[0];
-  assert.deepEqual([post.method, post.path, post.behalf, post.solution], ['POST', 'workflows', OIDS.appadmin, 'SBRMAdHocChanges']);
-  const made = dv.data.workflows[res.rows[0].id];
-  assert.equal(made._ownerid_value, IDS.appadmin);
-  assert.deepEqual(res.rows[0].written_as.read_back, { by: IDS.appadmin, on_behalf_by: IDS.me, owner: IDS.appadmin });
-  assert.ok(res.rows[0].notes.some((n) => /read back: created by SBRM App Admin, on behalf of Test Person/.test(n)));
+  assert.deepEqual(nonGets(dv).map((c) => [c.method, c.etag === '*', c.via]), [['PATCH', false, 'flowwriter'], ['PATCH', true, 'flowwriter']]);
+});
 
-  const bad = dvAs('admin');
-  bad.ignoreBehalf = true;
-  const r2 = await applied(await C.planComponent(bad, valid(createJob()), ctx()), bad);
-  assert.equal(r2.res.outcome, 'applied with problems');
-  assert.match(r2.res.rows[0].outcome, /^read-back mismatch: the new flow's owner is 99999999-9999-9999-9999-999999999999, not SBRM App Admin/);
-  assert.ok(r2.res.rows[0].notes.some((n) => /asked to be written as SBRM App Admin on behalf of Test Person; the flow reads created by 99999999/.test(n)));
+test('apply: a refusal keeps Power Automate\'s own words, and names the share as the usual cause', async () => {
+  const dv = dvAs('admin');
+  dv.connectionOwnerSaves = true;
+  dv.sharedToFlowWriter = false; // App Admin's connection is not shared with the app (T4)
+  const { res } = await applied(await C.planComponent(dv, valid(stateJob(dv, 'on')), ctx()), dv);
+  assert.equal(res.outcome, 'applied with problems');
+  const o = res.rows[0].outcome;
+  assert.match(o, /^refused: Power Automate refused the write sent as # SBRM Toolkit Flow Writer \(the flow runs as SBRM App Admin\): it did not let the flow writer turn this flow on\. Nothing changed\./);
+  assert.match(o, /a connection of SBRM App Admin's that is not shared with the flow writer \("Can use"\)/);
+  assert.match(o, /Power Automate said: Flow client error returned with status code "Forbidden"[\s\S]*ConnectionAuthorizationFailed[\s\S]*The caller object id is/);
+  assert.doesNotMatch(o, /does it there|Sharing their connection/);
+  assert.equal(dv.data.workflows[IDS.flow].statecode, 0);
+});
+
+test('apply: a write that lands as the person (not the app) is a read-back mismatch, never "written"', async () => {
+  for (const make of [(dv) => updateJob(dv), (dv) => stateJob(dv, 'on')]) {
+    const dv = dvAs('admin');
+    dv.viaLandsAsPerson = true;
+    const { res } = await applied(await C.planComponent(dv, valid(make(dv)), ctx()), dv);
+    assert.equal(res.outcome, 'applied with problems', JSON.stringify(res.rows));
+    assert.match(res.rows[0].outcome, /^read-back mismatch: the flow reads modified by Test Person \(you\), not by # SBRM Toolkit Flow Writer/);
+    assert.equal(res.rows[0].written_as.read_back.by, IDS.me);
+  }
+  // on behalf of someone: not the app's own token either
+  const dv = dvAs('admin');
+  dv.stampOnBehalf = IDS.me;
+  const { res } = await applied(await C.planComponent(dv, valid(updateJob(dv)), ctx()), dv);
+  assert.match(res.rows[0].outcome, /^read-back mismatch: the flow reads modified by # SBRM Toolkit Flow Writer on behalf of Test Person \(you\), not by # SBRM Toolkit Flow Writer/);
+});
+
+test('apply: a flow writer that cannot sign in, or whose token reads as anyone else, writes nothing', async () => {
+  let dv = dvAs('admin');
+  let plan = await C.planComponent(dv, valid(updateJob(dv)), ctx());
+  dv.flowWriterSignInFails = 'Entra refused the flow writer\'s sign-in (invalid_client: AADSTS700027)';
+  await refused(applied(plan, dv), /the flow writer's sign-in check failed for this change \(signing in, then the one WhoAmI read\): Entra refused[\s\S]*Nothing was written\.$/, 'ApplyRefused');
+  assert.deepEqual(nonGets(dv), []);
+  dv = dvAs('admin');
+  plan = await C.planComponent(dv, valid(updateJob(dv)), ctx());
+  dv.flowWriterWhoAmIUser = IDS.me;
+  await refused(applied(plan, dv), new RegExp(`the flow writer's sign-in reads as Dataverse user ${IDS.me}, not # SBRM Toolkit Flow Writer`), 'ApplyRefused');
+  assert.deepEqual(nonGets(dv), []);
+  // this computer's settings were removed, or changed to another app, since the plan
+  dv = dvAs('admin');
+  plan = await C.planComponent(dv, valid(updateJob(dv)), ctx());
+  dv.flowWriterClient = null;
+  await refused(applied(plan, dv), /this computer has no flow writer set up[\s\S]*Nothing was written/, 'ApplyRefused');
+  dv.flowWriterClient = IDS.dev2;
+  await refused(applied(plan, dv), /settings name the app 88888888/, 'ApplyRefused');
+  assert.deepEqual(nonGets(dv), []);
+  assert.equal(dv.calls.some((x) => x.path === 'WhoAmI' && x.via), false, 'nothing was asked of the flow writer');
 });
 
 test('apply: everything is checked again from live reads; a change since the plan writes nothing', async () => {
   const fresh = async () => { const dv = dvAs('admin'); return { dv, plan: await C.planComponent(dv, valid(updateJob(dv)), ctx()) }; };
-  // the service row was removed
   let { dv, plan } = await fresh();
-  await refused(applied(plan, dv, { access: { people: PEOPLE } }), /is not on the Donor App Dev's list of service accounts[\s\S]*Nothing was written\.$/, 'ApplyRefused');
+  await refused(applied(plan, dv, { access: { people: PEOPLE, flowwriter: WRITERS } }), /is not on the Donor App Dev's list of service accounts[\s\S]*Nothing was written\.$/, 'ApplyRefused');
+  await refused(applied(plan, dv, { access: { people: PEOPLE, service: SERVICE } }), /has no flow writer listed[\s\S]*Nothing was written\.$/, 'ApplyRefused');
+  await refused(applied(plan, dv, { access: { ...ACCESS, people: { 'admin@example.org': { envs: { fedev: 'develop' } } } } }), /takes admin access; you have develop\. Nothing was written/, 'ApplyRefused');
   assert.deepEqual(nonGets(dv), []);
-  // the person is no longer an admin
+  // the plan file names another connection owner or another flow writer than the live ones
   ({ dv, plan } = await fresh());
-  await refused(applied(plan, dv, { access: { people: { 'admin@example.org': { envs: { fedev: 'develop' } } }, service: SERVICE } }), /takes admin access; you have develop\. Nothing was written/, 'ApplyRefused');
+  await refused(applied({ ...plan, act_as: { ...plan.act_as, runs_as: { ...plan.act_as.runs_as, object_id: OIDS.dev2 } } }, dv), /the account 'Add Soft Credit' runs as changed since the plan/, 'ApplyRefused');
+  await refused(applied({ ...plan, act_as: { ...plan.act_as, writer: { ...plan.act_as.writer, id: IDS.dev2 } } }, dv), /the flow writer changed since the plan/, 'ApplyRefused');
   assert.deepEqual(nonGets(dv), []);
-  // the plan file names another account than the live connection owner
+  // the flow writer's user was disabled since the plan
   ({ dv, plan } = await fresh());
-  await refused(applied({ ...plan, act_as: { ...plan.act_as, object_id: OIDS.dev2 } }, dv), /would be written as changed since the plan \(now: SBRM App Admin\)/, 'ApplyRefused');
-  await refused(applied({ ...plan, act_as: { ...plan.act_as, id: IDS.dev2 } }, dv), /would be written as changed since the plan/, 'ApplyRefused');
-  assert.deepEqual(nonGets(dv), []);
-  // the owner was disabled since the plan
-  ({ dv, plan } = await fresh());
-  dv.data.systemusers[IDS.appadmin].isdisabled = true;
-  await refused(applied(plan, dv), /is a disabled user; nothing can be written as them\. Nothing was written/, 'ApplyRefused');
+  dv.data.systemusers[FLOWWRITER.user].isdisabled = true;
+  await refused(applied(plan, dv), /is disabled; nothing can be sent as it\. Nothing was written/, 'ApplyRefused');
   assert.deepEqual(nonGets(dv), []);
 });
 
-test('apply: a plan file edited to carry act_as where none belongs is refused as tampered', async () => {
+test('apply: a plan file edited to carry act_as where none belongs, or in the old shape, is refused as tampered', async () => {
   const dv = dvAs('admin');
   const plan = await C.planComponent(dv, valid(updateJob(dv)), ctx());
-  assert.deepEqual(C.planShapeProblems({ ...plan, act_as: { id: IDS.appadmin, name: 'SBRM App Admin', email: 'a@example.org', object_id: 'not-a-guid' } }), ['a write on behalf of an account that is not named properly']);
-  assert.deepEqual(C.planShapeProblems({ ...plan, act_as: 'connection_owner' }), ['a write on behalf of an account that is not named properly']);
-  assert.deepEqual(C.planShapeProblems({ ...plan, mode: 'own', owner_to: { id: IDS.dev2, name: 'Dana Martin' } }), ['a write on behalf of another account on something that is not a flow create, update, on or off']);
-  await refused(applied({ ...plan, act_as: { ...plan.act_as, object_id: 'x' } }, dv), /It was changed after it was made/, 'ApplyRefused');
+  const bad = 'a write sent as the flow writer whose identities are not named properly';
+  assert.deepEqual(C.planShapeProblems({ ...plan, act_as: { ...TARGET, writer: { ...WRITER, client_id: 'x' } } }), [bad]);
+  assert.deepEqual(C.planShapeProblems({ ...plan, act_as: { ...TARGET, via: 'connection_owner' } }), [bad]);
+  assert.deepEqual(C.planShapeProblems({ ...plan, act_as: 'flow_writer' }), [bad]);
+  // the 11/19 shape (an account, no via): refused at apply, and `show` / the prompt text do not crash on it
+  assert.deepEqual(C.planShapeProblems({ ...plan, act_as: RUNS_AS }), [bad]);
+  for (const mode of ['update', 'on', 'off']) {
+    const old = { ...plan, mode, act_as: RUNS_AS };
+    assert.match(C.componentHeadline(old), /written as SBRM App Admin \(a plan of the retired on-behalf-of slice; apply refuses it\) \(runs as SBRM App Admin\)$/);
+    assert.match(C.componentSummary(old), /retired on-behalf-of slice/);
+    assert.match(C.componentDetail(old), /Written as: SBRM App Admin \(a plan of the retired on-behalf-of slice; apply refuses it\)/);
+  }
+  assert.deepEqual(C.planShapeProblems({ ...plan, mode: 'own', owner_to: { id: IDS.dev2, name: 'Dana Martin' } }), ['a write sent as the flow writer on something that is not a flow update, on or off']);
+  await refused(applied({ ...plan, act_as: RUNS_AS }, dv), /It was changed after it was made/, 'ApplyRefused');
   // a view plan made to carry it
   const view = dv.data.savedqueries[IDS.view];
   const vjob = base({ component: { set: 'savedqueries', id: IDS.view, name: view.name }, mode: 'update', definition: { description: 'New note.' },
     snapshot_hash: C.snapshot('savedqueries', view).hash, intent: { verb: 'update', component: 'view', name: view.name, changed: ['description'] } });
   const vplan = await C.planComponent(dv, valid(vjob), ctx());
-  await refused(applied({ ...vplan, act_as: TARGET }, dv), /a write on behalf of another account on something that is not a flow create, update, on or off/, 'ApplyRefused');
+  await refused(applied({ ...vplan, act_as: TARGET }, dv), /a write sent as the flow writer on something that is not a flow update, on or off/, 'ApplyRefused');
   assert.deepEqual(nonGets(dv), []);
-  // an unedited plan that never asked: the write carries no header even where a service account is listed
+  // an unedited plan that never asked: the write goes as the person, even where a flow writer is listed
   const plain = await C.planComponent(dv, valid(updateJob(dv, { act_as: null })), ctx());
   const { res } = await applied(plain, dv);
   assert.equal(res.outcome, 'applied', JSON.stringify(res.rows));
-  assert.equal(nonGets(dv)[0].behalf, undefined);
+  assert.equal(nonGets(dv)[0].via, undefined);
   assert.equal(res.rows[0].written_as, undefined);
-  assert.equal(res.entry.written_as, undefined);
   assert.equal(res.entry.requested_as, undefined);
 });
 
-// ---------- round 2 (blind review 11/19/26, receipt reviews\2026-11-19_act_as) ----------
-
-// A read of who the flow was stamped by that fails, for the F1 tests.
-function failStampRead(dv) {
-  const { DataverseError } = require('../lib/cli');
-  const get = dv.get;
-  dv.get = (p, o) => {
-    if (/_createdonbehalfby_value/.test(String(p))) throw new DataverseError('The request timed out', { code: 'timeout' });
-    return get(p, o);
-  };
-}
-
-test('review F1: a write whose name read-back fails is a read-back mismatch, never "written" (create and update)', async () => {
+test('a classic workflow switched in since the plan is refused at apply (category read again)', async () => {
   const dv = dvAs('admin');
-  const plan = await C.planComponent(dv, valid(createJob()), ctx());
-  failStampRead(dv);
-  const { res } = await applied(plan, dv);
-  assert.equal(res.outcome, 'applied with problems');
-  assert.match(res.rows[0].outcome, /^read-back mismatch: whose name the flow carries could not be read back, so it is not shown to be written as SBRM App Admin/);
-  assert.equal(res.rows[0].written_as.read_back, null);
+  const plan = await C.planComponent(dv, valid(updateJob(dv)), ctx());
+  dv.data.workflows[IDS.flow].category = 0;
+  await refused(applied(plan, dv), /is not a cloud flow \(category 0\), so nothing is sent as the flow writer/, 'ApplyRefused');
+  assert.deepEqual(nonGets(dv), []);
+});
+
+test('undo travels the same route: a flow writer change is reverted as the flow writer; an 11/19 entry as the person', async () => {
+  const dv = dvAs('admin');
+  dv.connectionOwnerSaves = true;
+  const { res } = await applied(await C.planComponent(dv, valid(updateJob(dv)), ctx()), dv);
+  assert.equal(res.outcome, 'applied', JSON.stringify(res.rows));
+  const back = await C.planComponentRevert(dv, res.entry, ctx());
+  assert.deepEqual(back.act_as, TARGET);
+  assert.equal(back.mode, 'update');
+  assert.ok(C.componentHeadline(back).endsWith(HEADLINE_AS));
+  const undone = await applied(back, dv);
+  assert.equal(undone.res.outcome, 'applied', JSON.stringify(undone.res.rows));
+  assert.deepEqual(nonGets(dv).map((c) => c.via), ['flowwriter', 'flowwriter']);
+  assert.doesNotMatch(dv.data.workflows[IDS.flow].clientdata, /changed by the test/);
+  // an on is undone with an off, as the flow writer
   const d2 = dvAs('admin');
-  const p2 = await C.planComponent(d2, valid(updateJob(d2)), ctx());
-  failStampRead(d2);
-  const r2 = await applied(p2, d2);
-  assert.equal(r2.res.outcome, 'applied with problems');
-  assert.match(r2.res.rows[0].outcome, /whose name the flow carries could not be read back/);
+  const on = await applied(await C.planComponent(d2, valid(stateJob(d2, 'on')), ctx()), d2);
+  const off = await C.planComponentRevert(d2, on.res.entry, ctx());
+  assert.equal(off.mode, 'off');
+  assert.deepEqual(off.act_as, TARGET);
+  // the undo needs the flow writer like any plan: not set up on this computer, it is refused (never sent as the person)
+  await refused(C.planComponentRevert(d2, on.res.entry, ctx({ flowWriterClientId: null })), /this computer has no flow writer set up/);
+  // an entry from the 11/19 on-behalf-of slice (requested_as with no via) is undone as the person
+  const d3 = dvAs('admin');
+  const p3 = await applied(await C.planComponent(d3, valid(updateJob(d3, { act_as: null })), ctx()), d3);
+  const old = { ...p3.res.entry, requested_as: { id: IDS.appadmin, name: 'SBRM App Admin', email: 'appadmin@example.org' } };
+  const asPerson = await C.planComponentRevert(d3, old, ctx());
+  assert.equal(asPerson.act_as, null);
 });
 
-test('review F6: update, on and off under the wrong name are a read-back mismatch, not a note', async () => {
-  for (const make of [(dv) => updateJob(dv), (dv) => stateJob(dv, 'on')]) {
-    const dv = dvAs('admin');
-    dv.ignoreBehalf = true; // the platform drops the header: the write lands as the person
-    const { res } = await applied(await C.planComponent(dv, valid(make(dv)), ctx()), dv);
-    assert.equal(res.outcome, 'applied with problems', JSON.stringify(res.rows));
-    assert.match(res.rows[0].outcome, /^read-back mismatch: the flow reads modified by 99999999-9999-9999-9999-999999999999 on behalf of nobody, not by SBRM App Admin on behalf of Test Person/);
-    assert.equal(res.rows[0].written_as.read_back.by, IDS.me);
-  }
-  const dv = dvAs('admin', { off: false });
-  dv.ignoreBehalf = true;
-  const off = await applied(await C.planComponent(dv, valid(stateJob(dv, 'off')), ctx()), dv);
-  assert.match(off.res.rows[0].outcome, /^read-back mismatch: the flow reads modified by 99999999/);
+test('review F11: a cancelled entry carries the request (requested_as) and no claim that anything was written as anyone', async () => {
+  const dv = dvAs('admin');
+  const { res } = await applied(await C.planComponent(dv, valid(updateJob(dv)), ctx()), dv, { confirm: () => ({ approved: false }) });
+  assert.equal(res.outcome, 'cancelled');
+  assert.deepEqual(nonGets(dv), []);
+  assert.equal(dv.calls.some((x) => x.via), false, 'a No never asks the flow writer for anything');
+  assert.deepEqual(res.entry.requested_as, { via: 'flow_writer', writer: WRITER, runs_as: { id: IDS.appadmin, name: 'SBRM App Admin', email: 'appadmin@example.org' } });
+  assert.equal(res.entry.written_as, undefined);
+  assert.deepEqual(res.entry.rows, []);
 });
 
-test('review F8: admin, the service list, the owner and the flow are read again after the approval; a change then writes nothing', async () => {
+test('review F15: an email listed as a person AND as a service account is never used; the flow writer id as a person neither', async () => {
+  const both = { ...ACCESS, people: { ...PEOPLE, 'appadmin@example.org': { envs: { fedev: 'write' } } } };
+  const dv = dvAs('admin');
+  await refused(C.planComponent(dv, valid(updateJob(dv)), ctx({ access: both })), /SBRM App Admin is on the Donor App Dev's Write Access list as a person as well as a service account/);
+  const fwPerson = { ...ACCESS, people: { ...PEOPLE, [FLOWWRITER.client]: { envs: { fedev: 'admin' } } } };
+  await refused(C.planComponent(dv, valid(updateJob(dv)), ctx({ access: fwPerson })), /the flow writer's client id is also on the Donor App Dev's Write Access list as a person/);
+});
+
+test('review F8: admin, the service and flowwriter rows, the owner and the flow are read again after the approval; a change then writes nothing', async () => {
   const waiting = /changed while the approval was waiting/;
   const run = async (job, during, over = {}) => {
     const dv = dvAs('admin');
@@ -405,96 +441,204 @@ test('review F8: admin, the service list, the owner and the flow are read again 
     const access = () => (after && over.access ? over.access : ACCESS);
     await refused(applied(plan, dv, { access, confirm: () => { after = true; if (during) during(dv); return { approved: true }; } }), over.re || waiting, 'ApplyRefused');
     assert.deepEqual(nonGets(dv), [], 'nothing was written');
+    // Review 11/30 F1/F9: the sign-in (WhoAmI) now comes FIRST after the approval, before the re-reads, so it may have
+    // run; nothing else was ever sent as the flow writer.
+    assert.ok(dv.calls.filter((x) => x.via).every((x) => x.method === 'GET' && x.path === 'WhoAmI'), 'only the WhoAmI sign-in went out as the flow writer');
   };
   const update = (dv) => updateJob(dv);
-  // the service row is taken away (the test's off switch)
-  await run(update, null, { access: { people: PEOPLE }, re: /is not on the Donor App Dev's list of service accounts[\s\S]*changed while the approval was waiting/ });
-  await run(() => createJob(), null, { access: { people: PEOPLE } });
-  // the person stops being an admin
-  await run(update, null, { access: { people: { 'admin@example.org': { envs: { fedev: 'develop' } } }, service: SERVICE }, re: /takes admin access; you have develop \(changed while the approval was waiting\)/ });
-  // the connection reference changes hands, or its owner is switched off
+  await run(update, null, { access: { people: PEOPLE, flowwriter: WRITERS }, re: /is not on the Donor App Dev's list of service accounts[\s\S]*changed while the approval was waiting/ });
+  await run(update, null, { access: { people: PEOPLE, service: SERVICE }, re: /has no flow writer listed[\s\S]*changed while the approval was waiting/ });
+  await run(update, null, { access: { ...ACCESS, people: { 'admin@example.org': { envs: { fedev: 'develop' } } } }, re: /takes admin access; you have develop \(changed while the approval was waiting\)/ });
   await run(update, (dv) => { dv.data.connectionreferences[0]._ownerid_value = IDS.dev2; }, { re: /Dana Martin owns this flow's connection references but is not on[\s\S]*changed while the approval was waiting/ });
-  await run(update, (dv) => { dv.data.systemusers[IDS.appadmin].isdisabled = true; }, { re: /is a disabled user[\s\S]*changed while the approval was waiting/ });
-  // the flow itself is switched on, or handed to someone else
-  await run(update, (dv) => { Object.assign(dv.data.workflows[IDS.flow], { statecode: 1, statuscode: 2 }); }, { re: /was turned on or off, changed owner, or is no longer a cloud flow \(changed while the approval was waiting\)/ });
+  await run(update, (dv) => { dv.data.systemusers[FLOWWRITER.user].isdisabled = true; }, { re: /is disabled[\s\S]*changed while the approval was waiting/ });
+  await run(update, (dv) => { Object.assign(dv.data.workflows[IDS.flow], { statecode: 1, statuscode: 2 }); }, { re: /was turned on or off, changed owner, or is no longer a cloud flow \(changed while the approval was waiting: it is on\)/ });
   await run((dv) => stateJob(dv, 'on'), (dv) => { dv.data.workflows[IDS.flow]._ownerid_value = IDS.dev2; });
 });
 
-test('review F10: the prompt never says both that undo cannot and can be done; turning on names who turns it on', async () => {
-  const dv = dvAs('admin');
-  for (const job of [updateJob(dv), stateJob(dv, 'on'), createJob()]) {
-    const s = C.componentSummary(await C.planComponent(dv, valid(job), ctx()));
-    assert.match(s, /Can't be fully undone/);
-    assert.doesNotMatch(s, /Can be undone with revert/);
-    assert.match(s, /Undo .*, but it is written as you, not as SBRM App Admin: Power Automate may refuse it/);
-  }
-  const live = dvAs('admin', { off: false });
-  const offS = C.componentSummary(await C.planComponent(live, valid(stateJob(live, 'off')), ctx()));
-  assert.match(offS, /Undo turns it back on, but it is written as you/);
-  const onS = C.componentSummary(await C.planComponent(dv, valid(stateJob(dv, 'on')), ctx()));
-  assert.match(onS, /It is turned on as SBRM App Admin, the owner of its connections\./);
-  assert.doesNotMatch(onS, /they turn it on themselves/);
-  assert.match(C.componentSummary(await C.planComponent(dv, valid(updateJob(dv)), ctx())), /The definition before this change is kept in full in the Write Log/);
-  // unchanged without act_as
-  assert.match(C.componentSummary(await C.planComponent(dv, valid(updateJob(dv, { act_as: null })), ctx())), /Can be undone with revert: the definition before this change/);
-  assert.match(C.componentSummary(await C.planComponent(dv, valid(stateJob(dv, 'on', { act_as: null })), ctx())), /they turn it on themselves/);
-});
-
-test('review F11: a cancelled entry carries the request (requested_as) and no claim that anything was written as anyone', async () => {
-  const dv = dvAs('admin');
-  const { res } = await applied(await C.planComponent(dv, valid(updateJob(dv)), ctx()), dv, { confirm: () => ({ approved: false }) });
-  assert.equal(res.outcome, 'cancelled');
-  assert.deepEqual(nonGets(dv), []);
-  assert.deepEqual(res.entry.requested_as, { id: IDS.appadmin, name: 'SBRM App Admin', email: 'appadmin@example.org' });
-  assert.equal(res.entry.written_as, undefined);
-  assert.deepEqual(res.entry.rows, []);
-});
-
-test('review F15: an email listed as a person AND as a service account is never written as', async () => {
-  const both = { people: { ...PEOPLE, 'appadmin@example.org': { envs: { fedev: 'write' } } }, service: SERVICE };
-  const dv = dvAs('admin');
-  await refused(C.planComponent(dv, valid(updateJob(dv)), ctx({ access: both })), /SBRM App Admin is on the Donor App Dev's Write Access list as a person as well as a service account/);
-  // listed properly at plan, a person row added before the apply
-  const plan = await C.planComponent(dv, valid(updateJob(dv)), ctx());
-  await refused(applied(plan, dv, { access: both }), /as a person as well as a service account[\s\S]*Nothing was written/, 'ApplyRefused');
-  assert.deepEqual(nonGets(dv), []);
-  // the list as read from the table: both rows for one email put it in both places
-  const got = A.readAccess({ get: () => ({ value: [
-    { sbrm_name: 'App Admin', sbrm_email: 'appadmin@example.org', sbrm_level: 'write', sbrm_merge: false },
-    { sbrm_name: 'App Admin', sbrm_email: 'appadmin@example.org', sbrm_level: 'service', sbrm_merge: false },
-  ] }) }, 'fedev');
-  assert.ok(got.people['appadmin@example.org'] && A.serviceAccounts(got, 'fedev').has('appadmin@example.org'));
-});
-
-test('review F2: an owner whose enabled state does not read as enabled is refused, not taken as fine', async () => {
-  for (const v of [undefined, null, 'false']) {
-    const dv = dvAs('admin');
-    if (v === undefined) delete dv.data.systemusers[IDS.appadmin].isdisabled; else dv.data.systemusers[IDS.appadmin].isdisabled = v;
-    await refused(C.planComponent(dv, valid(updateJob(dv)), ctx()), /could not be read as an enabled user; nothing can be written as them/);
+test('review 11/30 F1/F9: a definition saved DURING the sign-in (after the approval) is never turned on, off or saved', async () => {
+  const edit = (dv) => {
+    const cd = flowCd();
+    cd.properties.definition.actions.Compose_total.inputs = 'saved in the designer while the flow writer was signing in';
+    dv.data.workflows[IDS.flow].clientdata = JSON.stringify(cd);
+  };
+  for (const [make, off] of [[(dv) => stateJob(dv, 'on'), true], [(dv) => stateJob(dv, 'off'), false], [(dv) => updateJob(dv), true]]) {
+    const dv = dvAs('admin', { off });
+    const plan = await C.planComponent(dv, valid(make(dv)), ctx());
+    dv.duringSignIn = (d) => { d.duringSignIn = null; edit(d); };
+    await refused(applied(plan, dv), /was edited while the approval was waiting \(its definition no longer matches the snapshot\)\. Nothing was written; make a new plan\./, 'ApplyRefused');
+    assert.deepEqual(nonGets(dv), [], `nothing was written (${plan.mode})`);
+    const order = dv.calls.map((c) => `${c.method} ${c.path}`);
+    const signIn = order.findIndex((x) => x === 'GET WhoAmI');
+    assert.ok(signIn >= 0, 'the sign-in ran');
+    assert.ok(order.slice(signIn + 1).some((x) => /^GET workflows/.test(x)), 'the flow was re-read AFTER the sign-in');
   }
 });
 
-test('review F3 + F4: at apply the record must still be a cloud flow, in the state and hands the plan read', async () => {
-  let dv = dvAs('admin');
-  let plan = await C.planComponent(dv, valid(updateJob(dv)), ctx());
-  dv.data.workflows[IDS.flow].category = 0;
-  await refused(applied(plan, dv), /is not a cloud flow \(category 0\), so nothing is written as another account/, 'ApplyRefused');
-  assert.deepEqual(nonGets(dv), []);
-  // F4: a definition change normally survives its flow being switched on since the plan; written as another account it does not
-  dv = dvAs('admin');
-  plan = await C.planComponent(dv, valid(updateJob(dv)), ctx());
-  Object.assign(dv.data.workflows[IDS.flow], { statecode: 1, statuscode: 2 });
-  await refused(applied(plan, dv), /was turned on or off, or changed owner, since the plan/, 'ApplyRefused');
-  dv = dvAs('admin');
-  plan = await C.planComponent(dv, valid(updateJob(dv)), ctx());
-  dv.data.workflows[IDS.flow]._ownerid_value = IDS.dev2;
-  await refused(applied(plan, dv), /was turned on or off, or changed owner, since the plan/, 'ApplyRefused');
-  assert.deepEqual(nonGets(dv), []);
+test('review 11/30 round 2 F1/F8: a definition saved during the after-approval READS is refused; one saved around the write is noted', async () => {
+  const edit = (dv, words) => {
+    const cd = flowCd();
+    cd.properties.definition.actions.Compose_total.inputs = words;
+    dv.data.workflows[IDS.flow].clientdata = JSON.stringify(cd);
+  };
+  // (a) during actAsNow's reads (after the sign-in and the first re-read): refused, nothing written
+  for (const [make, off] of [[(dv) => stateJob(dv, 'on'), true], [(dv) => stateJob(dv, 'off'), false]]) {
+    const dv = dvAs('admin', { off });
+    const plan = await C.planComponent(dv, valid(make(dv)), ctx());
+    let signedIn = false;
+    dv.duringSignIn = () => { signedIn = true; };
+    const get = dv.get;
+    let done = false;
+    dv.get = (p, o) => { if (signedIn && !done && /connectionreferences/.test(String(p))) { done = true; edit(dv, 'saved during the reads'); } return get(p, o); };
+    await refused(applied(plan, dv), /was edited while the approval was waiting/, 'ApplyRefused');
+    assert.ok(done, 'the edit happened during the after-approval reads');
+    assert.deepEqual(nonGets(dv), [], `nothing was written (${plan.mode})`);
+  }
+  // (b) a definition that moved around the write itself: the turn-on lands, and the row is a READ-BACK MISMATCH the
+  // apply prints, never "written" (round 3 F2/F6)
+  const dv = dvAs('admin', { off: true });
+  const plan = await C.planComponent(dv, valid(stateJob(dv, 'on')), ctx());
+  const update = dv.update.bind(dv);
+  dv.update = async (...a) => { const r = await update(...a); edit(dv, 'saved right after the write'); return r; };
+  const { res } = await applied(plan, dv);
+  assert.match(res.rows[0].outcome, /^read-back mismatch: .*its definition read back different from the one approved/);
+  assert.notEqual(res.outcome, 'applied');
+  assert.equal(res.written, 0);
 });
 
-// ---------- round 3 (blind review 11/23/26, reviews\2026-11-19_act_as_r2) ----------
+test('review 11/30 round 3 F1: an owner change during the after-approval reads is caught by the LAST read too', async () => {
+  for (const [make, off] of [[(dv) => stateJob(dv, 'on'), true], [(dv) => stateJob(dv, 'off'), false]]) {
+    const dv = dvAs('admin', { off });
+    const plan = await C.planComponent(dv, valid(make(dv)), ctx());
+    let signedIn = false;
+    dv.duringSignIn = () => { signedIn = true; };
+    const get = dv.get;
+    let done = false;
+    // after the first re-read has passed: the owner moves, the definition does not
+    dv.get = (p, o) => { if (signedIn && !done && /connectionreferences/.test(String(p))) { done = true; dv.data.workflows[IDS.flow]._ownerid_value = IDS.dev2; } return get(p, o); };
+    await refused(applied(plan, dv), /changed owner/, 'ApplyRefused');
+    assert.ok(done, 'the owner moved during the after-approval reads');
+    assert.deepEqual(nonGets(dv), [], `nothing was written (${plan.mode})`);
+  }
+});
 
-test('round-2 F1: a definition saved while the prompt is open is never turned on, off or saved as the service account', async () => {
+test('review 11/30 round 4: one comparator; an owner change AROUND the write is a read-back mismatch, never "written"', async () => {
+  for (const [mode, off] of [['on', true], ['off', false]]) {
+    const dv = dvAs('admin', { off });
+    const plan = await C.planComponent(dv, valid(stateJob(dv, mode)), ctx());
+    const update = dv.update.bind(dv);
+    dv.update = async (...a) => { const r = await update(...a); dv.data.workflows[IDS.flow]._ownerid_value = IDS.dev2; return r; };
+    const { res } = await applied(plan, dv);
+    assert.match(res.rows[0].outcome, /^read-back mismatch: .*its owner is .*, not .*changed around the write, sent as the flow writer/, `${mode}: ${res.rows[0].outcome}`);
+    assert.doesNotMatch(res.rows[0].outcome, /definition read back different/, 'the definition did not move');
+    assert.notEqual(res.outcome, 'applied');
+  }
+  // the FIRST re-read runs the comparator too: an owner change during the sign-in, put back during the reads, is still
+  // refused (the reads in between ran on a flow in other hands)
+  for (const [mode, off] of [['on', true], ['off', false]]) {
+    const d2 = dvAs('admin', { off });
+    const p2 = await C.planComponent(d2, valid(stateJob(d2, mode)), ctx());
+    d2.duringSignIn = () => { d2.data.workflows[IDS.flow]._ownerid_value = IDS.dev2; };
+    const get = d2.get;
+    let back = false;
+    d2.get = (p, o) => { if (!back && /connectionreferences/.test(String(p)) && d2.data.workflows[IDS.flow]._ownerid_value === IDS.dev2) { back = true; d2.data.workflows[IDS.flow]._ownerid_value = IDS.appadmin; } return get(p, o); };
+    await refused(applied(p2, d2), /changed owner, or is no longer a cloud flow \(changed while the approval was waiting: its owner is/, 'ApplyRefused');
+    assert.deepEqual(nonGets(d2), [], `nothing was written (${mode})`);
+  }
+  // a flow that became managed (a solution import) while the approval was waiting is refused
+  const d3 = dvAs('admin', { off: true });
+  const p3 = await C.planComponent(d3, valid(stateJob(d3, 'on')), ctx());
+  d3.duringSignIn = () => { d3.data.workflows[IDS.flow].ismanaged = true; };
+  await refused(applied(p3, d3), /it is no longer an unmanaged cloud flow/, 'ApplyRefused');
+  assert.deepEqual(nonGets(d3), [], 'nothing was written (managed)');
+  // round 4 review F3/F5/F11: an UPDATE sent as the app whose owner changed around the write is a mismatch too
+  {
+    const d4 = dvAs('admin', { off: true });
+    const p4 = await C.planComponent(d4, valid(updateJob(d4)), ctx());
+    const update = d4.update.bind(d4);
+    d4.update = async (...a) => { const r = await update(...a); d4.data.workflows[IDS.flow]._ownerid_value = IDS.dev2; return r; };
+    const { res } = await applied(p4, d4);
+    assert.match(res.rows[0].outcome, /^read-back mismatch: .*its owner is .*changed around the write, sent as the flow writer/, res.rows[0].outcome);
+  }
+  // round 4 review F1: a WhoAmI answer whose UserId is not a GUID is never echoed into the refusal
+  {
+    const d5 = dvAs('admin', { off: true });
+    const p5 = await C.planComponent(d5, valid(stateJob(d5, 'on')), ctx());
+    d5.flowWriterWhoAmIUser = 'eyJhbGciOiJSUzI1NiJ9.SECRETLIKE.sig';
+    await refused(applied(p5, d5), /reads as Dataverse user not a user id, not/, 'ApplyRefused');
+    await assert.rejects(applied(await C.planComponent(d5, valid(stateJob(d5, 'on')), ctx()), d5), (e) => { assert.equal(e.message.includes('SECRETLIKE'), false); return true; });
+    // a GUID that is not the flow writer's is still named
+    d5.flowWriterWhoAmIUser = IDS.dev2;
+    await refused(applied(await C.planComponent(d5, valid(stateJob(d5, 'on')), ctx()), d5), new RegExp(`reads as Dataverse user ${IDS.dev2}, not`), 'ApplyRefused');
+  }
+  // round 4 review F10: an UPDATE refused by Power Automate (connection) compares the trigger subscription too
+  for (const moves of [false, true]) {
+    const d6 = dvAs('admin', { off: false });
+    const p6 = await C.planComponent(d6, valid(updateJob(d6)), ctx());
+    Object.assign(d6, { connectionOwnerSaves: true, sharedToFlowWriter: false });
+    const update = d6.update.bind(d6);
+    d6.update = async (...a) => {
+      try { return await update(...a); } catch (e) {
+        const cb = d6.data.callbackregistrations.find((c) => c.name === IDS.flow);
+        if (moves && cb) cb.modifiedon = '2026-12-01T00:00:00Z';
+        throw e;
+      }
+    };
+    const { res } = await applied(p6, d6);
+    if (moves) assert.match(res.rows[0].outcome, /^failed: PARTLY WRITTEN: Power Automate refused the write, but the live trigger changed/, res.rows[0].outcome);
+    else assert.match(res.rows[0].outcome, /^refused: Power Automate refused the write sent as # SBRM Toolkit Flow Writer[\s\S]*Nothing changed\./, res.rows[0].outcome);
+  }
+  // round 5 review F1: an unbounded error in a note is cut, so the entry the plan admitted is never trimmed in the log
+  {
+    const d7 = dvAs('admin', { off: true });
+    const p7 = await C.planComponent(d7, valid(updateJob(d7)), ctx());
+    const get = d7.get;
+    d7.get = (p, o) => { if (/_modifiedby_value,_modifiedonbehalfby_value/.test(String(p))) throw new Error('x'.repeat(12000)); return get(p, o); };
+    const { res } = await applied(p7, d7);
+    const r = res.rows[0];
+    assert.ok(r.notes.length >= 1 && r.notes.every((n) => n.length <= 600), `every note cut to 600: ${r.notes.map((n) => n.length)}`);
+    assert.ok(r.notes.some((n) => /cut to fit the log row/.test(n)));
+    assert.ok(r.outcome.length <= 2000, `outcome cut to 2,000: ${r.outcome.length}`);
+    assert.ok(r.before && r.before.definition, 'the before-state is still on the row');
+    // and an outcome carrying a huge refusal is cut too
+    const d8 = dvAs('admin', { off: true });
+    const p8 = await C.planComponent(d8, valid(updateJob(d8)), ctx());
+    d8.update = async () => { throw new Error(`refused: ${'y'.repeat(12000)}`); };
+    const { res: r8 } = await applied(p8, d8);
+    assert.match(r8.rows[0].outcome, /^failed: [\s\S]*cut to fit the log row\)$/);
+    assert.ok(r8.rows[0].outcome.length <= 2000, `outcome cut to 2,000: ${r8.rows[0].outcome.length}`);
+  }
+  // round 5 (measured): a flow update admitted just under the plan's line, then applied with a long, quote-heavy error
+  // in a note, still fits ONE Write Log row with its before-state
+  {
+    const { entryText } = require('../lib/log');
+    const big = (n) => { const cd = flowCd(); cd.properties.definition.actions.Compose_total.inputs = `"q"${'z'.repeat(n)}`; return cd; };
+    const sizeAt = async (n) => {
+      const d = dvAs('admin', { off: true });
+      try { await C.planComponent(d, valid(updateJob(d, { cd: big(n) })), ctx()); return null; } catch (e) { const m = /would be (\d+) characters/.exec(e.message); return m ? Number(m[1]) : null; }
+    };
+    const s0 = await sizeAt(1000000);
+    const s1 = await sizeAt(990000);
+    const per = (s0 - s1) / 10000;
+    const n = 990000 - Math.ceil((s1 - 991000) / per);
+    const d9 = dvAs('admin', { off: true });
+    const p9 = await C.planComponent(d9, valid(updateJob(d9, { cd: big(n) })), ctx());
+    const get = d9.get;
+    d9.get = (p, o) => { if (/_modifiedby_value,_modifiedonbehalfby_value/.test(String(p))) throw new Error('"x":"y",'.repeat(3000)); return get(p, o); };
+    const { res } = await applied(p9, d9);
+    const len = entryText(res.entry).length;
+    assert.ok(len <= C.MAX_ENTRY, `the applied entry fits one Write Log row (${len})`);
+    assert.ok(res.rows[0].before && res.rows[0].before.definition, 'the before-state is on the row');
+  }
+  // round 4 review F12: the undo line says the certificate must still be valid
+  assert.match(C.componentSummary(await C.planComponent(dvAs('admin', { off: true }), valid(stateJob(dvAs('admin', { off: true }), 'on')), ctx())), /its certificate still valid; never as you/);
+  // a clean on: written, no mismatch from the comparator (state, owner and definition all as approved)
+  const dv = dvAs('admin', { off: true });
+  const plan = await C.planComponent(dv, valid(stateJob(dv, 'on')), ctx());
+  const { res } = await applied(plan, dv);
+  assert.equal(res.rows[0].outcome, 'written');
+});
+
+test('round-2 F1: a definition saved while the prompt is open is never turned on, off or saved by the flow writer', async () => {
   const edit = (dv) => {
     const cd = flowCd();
     cd.properties.definition.actions.Compose_total.inputs = 'saved in the designer while the prompt was open';
@@ -507,52 +651,49 @@ test('round-2 F1: a definition saved while the prompt is open is never turned on
       /was edited while the approval was waiting \(its definition no longer matches the snapshot\)\. Nothing was written; make a new plan\./, 'ApplyRefused');
     assert.deepEqual(nonGets(dv), [], `nothing was written (${plan.mode})`);
   }
-  // control: nothing saved meanwhile, the turn-on goes through
-  const dv = dvAs('admin');
-  const ok = await applied(await C.planComponent(dv, valid(stateJob(dv, 'on')), ctx()), dv);
-  assert.equal(ok.res.outcome, 'applied', JSON.stringify(ok.res.rows));
 });
 
 test('round-2 F2: a read-back that fails after the write still reads whose name the flow carries', async () => {
+  const { DataverseError } = require('../lib/cli');
+  const breakAfterWrite = (dv) => {
+    let wrote = false;
+    const update = dv.update;
+    dv.update = (...a) => { const r = update(...a); wrote = true; return r; };
+    const get = dv.get;
+    dv.get = (p, o) => { if (wrote && !/_modifiedonbehalfby_value/.test(String(p))) throw new DataverseError('Service unavailable', { status: 503 }); return get(p, o); };
+  };
   const dv = dvAs('admin');
   const plan = await C.planComponent(dv, valid(updateJob(dv)), ctx());
-  const { DataverseError } = require('../lib/cli');
-  let wrote = false;
-  const update = dv.update;
-  dv.update = (...a) => { const r = update(...a); wrote = true; return r; };
-  const get = dv.get;
-  dv.get = (p, o) => {
-    if (wrote && !/_createdonbehalfby_value/.test(String(p))) throw new DataverseError('Service unavailable', { status: 503 });
-    return get(p, o);
-  };
+  breakAfterWrite(dv);
   const { res } = await applied(plan, dv);
   assert.equal(res.outcome, 'applied with problems');
-  assert.match(res.rows[0].outcome, /^read-back failed: the write went through but 'Add Soft Credit' could not be read back: Service unavailable; it did read back written as SBRM App Admin\. Read it before doing anything else$/);
-  assert.deepEqual(res.rows[0].written_as.read_back, { by: IDS.appadmin, on_behalf_by: IDS.me, owner: IDS.appadmin });
-  // the platform dropped the header: the failure line says so too
+  assert.match(res.rows[0].outcome, /^read-back failed: the write went through but 'Add Soft Credit' could not be read back: Service unavailable; it did read back written as # SBRM Toolkit Flow Writer\. Read it before doing anything else$/);
+  assert.deepEqual(res.rows[0].written_as.read_back, { by: FLOWWRITER.user, on_behalf_by: null });
   const d2 = dvAs('admin');
-  d2.ignoreBehalf = true;
+  d2.viaLandsAsPerson = true;
   const p2 = await C.planComponent(d2, valid(updateJob(d2)), ctx());
-  let w2 = false;
-  const u2 = d2.update;
-  d2.update = (...a) => { const r = u2(...a); w2 = true; return r; };
-  const g2 = d2.get;
-  d2.get = (p, o) => { if (w2 && !/_createdonbehalfby_value/.test(String(p))) throw new DataverseError('Service unavailable', { status: 503 }); return g2(p, o); };
+  breakAfterWrite(d2);
   const r2 = await applied(p2, d2);
-  assert.match(r2.res.rows[0].outcome, /^read-back failed: [\s\S]*; and the flow reads modified by 99999999-9999-9999-9999-999999999999 on behalf of nobody, not by SBRM App Admin on behalf of Test Person\. Read it/);
+  assert.match(r2.res.rows[0].outcome, /^read-back failed: [\s\S]*; and the flow reads modified by Test Person \(you\), not by # SBRM Toolkit Flow Writer\. Read it/);
 });
 
-test('round-2 F4: Power Automate refusing a write sent as the connection owner says so, never "they do it themselves"', async () => {
+test('review F1: a write whose name read-back fails is a read-back mismatch, never "written"', async () => {
   const { DataverseError } = require('../lib/cli');
-  for (const mode of ['update', 'on']) {
-    const dv = dvAs('admin');
-    const plan = await C.planComponent(dv, valid(mode === 'update' ? updateJob(dv) : stateJob(dv, 'on')), ctx());
-    dv.update = () => { throw new DataverseError('Flow client error returned with status code "Forbidden" and details "{"error":{"code":"ConnectionAuthorizationFailed"}}"', { status: 403, code: '0x80060467' }); };
-    const { res } = await applied(plan, dv);
-    assert.equal(res.outcome, 'applied with problems');
-    const want = mode === 'update' ? 'save this flow' : 'turn this flow on';
-    // Power Automate's own words follow ours (live test 11/23/26, F-1569): they name the caller object id it judged.
-    assert.equal(res.rows[0].outcome, `refused: Power Automate refused the write sent on behalf of SBRM App Admin, the owner of this flow's connections: it did not let the toolkit ${want} as them. Nothing changed. Read the flow before planning again, and tell Dylan (writing as a service account is a test slice). Power Automate said: Flow client error returned with status code "Forbidden" and details "{"error":{"code":"ConnectionAuthorizationFailed"}}"`);
-    assert.doesNotMatch(res.rows[0].outcome, /does it there|Sharing their connection/);
-  }
+  const dv = dvAs('admin');
+  const plan = await C.planComponent(dv, valid(updateJob(dv)), ctx());
+  const get = dv.get;
+  dv.get = (p, o) => { if (/_modifiedonbehalfby_value/.test(String(p))) throw new DataverseError('The request timed out', { code: 'timeout' }); return get(p, o); };
+  const { res } = await applied(plan, dv);
+  assert.equal(res.outcome, 'applied with problems');
+  assert.match(res.rows[0].outcome, /^read-back mismatch: whose name the flow carries could not be read back, so it is not shown to be written as # SBRM Toolkit Flow Writer/);
+  assert.equal(res.rows[0].written_as.read_back, null);
+});
+
+test('plan: a flow with a connection the person who runs it supplies has no single owner to send it for', async () => {
+  const dv = dvAs('admin');
+  const cd = editedCd();
+  cd.properties.connectionReferences.shared_runner = { ...REF('sbrm_dataverse_appadmin'), runtimeSource: 'invoker' };
+  const j = updateJob(dv, { cd });
+  j.intent.changed = ['actions', 'connections'];
+  await refused(C.planComponent(dv, valid(j), ctx()), /has a connection with no single owner \(one the person who runs it supplies/);
 });

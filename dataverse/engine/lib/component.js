@@ -28,7 +28,7 @@
 
 const crypto = require('crypto');
 const { whoAmI, accessFor, PlanRefused } = require('./resolve');
-const { resolveAccess, serviceAccounts, TOOLKIT_SETS } = require('./access');
+const { resolveAccess, serviceAccounts, flowWriters, TOOLKIT_SETS } = require('./access');
 const { ApplyRefused } = require('./apply');
 const { canonical, planTooOld, STALE_TEXT } = require('./store');
 const { entryText } = require('./log');
@@ -40,6 +40,19 @@ const { unprovenPhrase } = require('./proven');
 
 const CONTRACT = 'sbrm-dv-job/1';
 const MAX_ENTRY = 1000000; // characters of the logged entry; sbrm_entry holds 1,048,576 (DESIGN.md §10e)
+// Room the plan's size probe keeps for what only apply adds to the entry: row notes, the outcome's words, a read-back
+// failure's text (C2 review 11/30 round 4 F2: a probe at 999,950 became a 1,000,652 entry and was trimmed).
+const ENTRY_HEADROOM = 8000;
+// The caps that keep apply's words inside ENTRY_HEADROOM (round 5 F1): 6 x 600 + 2,000 = 5,600, under 8,000 with the
+// JSON quoting and the written_as block the probe already carries.
+const NOTE_CAP = 600;
+const NOTES_MAX = 6;
+const OUTCOME_CAP = 2000;
+const capText = (s, n) => (typeof s === 'string' && s.length > n ? `${s.slice(0, n - 30)} ... (cut to fit the log row)` : s);
+function capNotes(notes) {
+  const list = (Array.isArray(notes) ? notes : []).map((x) => capText(String(x), NOTE_CAP));
+  return list.length > NOTES_MAX ? [...list.slice(0, NOTES_MAX - 1), `${list.length - NOTES_MAX + 1} more notes cut to fit the log row`] : list;
+}
 const MAX_AGE_MS = 24 * 3600 * 1000;
 const HASH = /^[0-9a-f]{64}$/;
 const SOLUTION_NAME = /^[A-Za-z_][A-Za-z0-9_]*$/; // same rule as lib/write.js
@@ -87,13 +100,21 @@ const SETS = {
 };
 const MODES = ['update', 'create', 'on', 'off', 'own', 'delete'];
 const FLOW_ONLY = new Set(['on', 'off', 'own']);
-// TEST SLICE (11/19/26, Dylan: "do the test"; CONTRACT.md §3, §8): `"act_as": "connection_owner"` on a flow job asks
-// for the one write to go ON BEHALF OF the account that owns the flow's connections, because Power Automate lets
-// only that account save or turn on such a flow (R-1324, 11/16; reproduced in Donor App Dev 11/19, plan
-// 20261119-154350-19b2345a). Admin only; the account must be on the environment's own list of service accounts
-// (a Write Access row with level "service"); who it is comes from the live environment, never from the job.
-const ACT_AS = 'connection_owner';
-const ACT_AS_MODES = new Set(['create', 'update', 'on', 'off']);
+// THE FLOW WRITER (11/23/26, flow_writer/PLAN.md T3; CONTRACT.md §3, §8): `"act_as": "flow_writer"` on a flow job
+// sends its ONE write with the "SBRM Toolkit Flow Writer" app's own token (lib/flowwriter.js), because Power Automate
+// lets only the owner of a flow's connections save or turn on such a flow (R-1324, 11/16), and those connections
+// (SBRM App Admin's) are shared with the app. Admin only; cloud flows only (category 5); this slice: update, on and off
+// of an existing flow (create and own are later). The connection owner must be ONE listed service account (a Write
+// Access row with level "service"; actAsTarget, kept from the 11/19 slice), and the app must be the environment's ONE
+// listed flow writer (a row with level "flowwriter" naming its client id). Who both are comes from live reads at plan,
+// at apply and again after the approval, never from the job. Plan, re-checks, read-back and the Write Log row stay on
+// the person's own sign-in. The 11/19 value "connection_owner" (Dataverse's on-behalf-of header) is retired: Power
+// Automate judged the signed-in token, not the header's user (F-1572), so a job still carrying it is refused.
+const ACT_AS = 'flow_writer';
+const ACT_AS_RETIRED = 'connection_owner';
+const ACT_AS_MODES = new Set(['update', 'on', 'off']);
+const ACT_AS_LATER = new Set(['create', 'own']);
+const VIA = { via: 'flowwriter' };
 // webresourcetype values whose content is text the engine can show and compare (1 HTML, 2 CSS, 3 JavaScript, 4 XML).
 // Images, Silverlight, XSL, ICO, SVG and RESX are changed in the maker portal.
 const TEXT_WEB_RESOURCE = { 1: 'HTML', 2: 'CSS', 3: 'JavaScript', 4: 'XML' };
@@ -1429,14 +1450,15 @@ function validateComponentJob(raw, { envs }) {
     else if (typeof raw.proven_in !== 'string' || !raw.proven_in.trim()) err('"proven_in" must be the dev copy\'s plan id');
   }
   if (raw.publish !== undefined && raw.publish !== true) err('"publish" may only be true: a view, form or sitemap change is always published (an unpublished change reaches nobody)');
-  // Written on behalf of the flow's connection owner (test slice, 11/19/26). The job names no account: the engine
-  // reads who owns the flow's connections and refuses anyone not on the environment's service-account list.
+  // Sent as the flow writer (11/23/26). The job names no account: the engine reads who owns the flow's connections and
+  // which app is the environment's flow writer, and refuses anything not listed.
   let actAs = null;
   if (raw.act_as !== undefined && raw.act_as !== null) {
-    if (raw.act_as !== ACT_AS) err(`"act_as" may only be "${ACT_AS}": the flow is written on behalf of the account that owns its connection references (admin; the engine reads who that is)`);
+    if (raw.act_as === ACT_AS_RETIRED) err(`"act_as": "${ACT_AS_RETIRED}" was retired on 11/23/26 (Power Automate judges the signed-in token, so a write sent on behalf of the connection owner is still refused); use "act_as": "${ACT_AS}", which sends the write as the SBRM Toolkit Flow Writer app`);
+    else if (raw.act_as !== ACT_AS) err(`"act_as" may only be "${ACT_AS}": the flow write is sent as the SBRM Toolkit Flow Writer app, on the connections of the account that owns them (admin; the engine reads who both are)`);
     else if (set && set !== 'workflows') err('"act_as" is for flows only');
-    else if (MODES.includes(mode) && !ACT_AS_MODES.has(mode)) err(`"act_as" is for a flow create, update, on or off, not "${mode}"`);
-    else if (mode === 'create' && obj(raw.solution)) err('a flow written with "act_as" goes in an existing solution: name it by its unique name (make a new solution in a change of its own)');
+    else if (ACT_AS_LATER.has(mode)) err(`"act_as": "${ACT_AS}" on a flow ${mode} is not built yet (this release sends a flow update, on or off as the flow writer; a ${mode} comes later). Leave "act_as" out, or ask Dylan`);
+    else if (MODES.includes(mode) && !ACT_AS_MODES.has(mode)) err(`"act_as" is for a flow update, on or off, not "${mode}"`);
     else actAs = ACT_AS;
   }
 
@@ -1672,6 +1694,21 @@ function stateOf(c) {
   return c ? { name: c.name, definition: c.definition, statecode: c.statecode, statuscode: c.statuscode, owner: c.owner, table: c.table } : null;
 }
 
+// ONE comparator for a cloud flow sent as the flow writer (C2 review 11/30 round 4, consolidating rounds 1-3 F1/F2/F8):
+// is `r` still the flow the person approved? Used at both after-approval reads AND the on / off read-back, so no field
+// is checked at one point and missed at another. `wantState` is the statecode it must have (the approved one before the
+// write, the new one after it). Returns { moved: [what else changed], edited: the definition differs }.
+function flowDrift(r, { owner, hash, wantState, set }) {
+  if (!r) return { moved: ['it could not be read'], edited: false };
+  const moved = [];
+  if (r.category !== 5 || r.managed) moved.push('it is no longer an unmanaged cloud flow');
+  if (r.statecode !== wantState) moved.push(`it is ${r.statecode === 1 ? 'on' : r.statecode === 0 ? 'off' : `in state ${r.statecode}`}`);
+  if ((r.owner && r.owner.id) !== (owner && owner.id)) moved.push(`its owner is ${r.owner ? r.owner.name : 'nobody'}, not ${owner ? owner.name : 'nobody'}`);
+  let h = null;
+  try { h = hashDef(set, r.id, r.definition); } catch { h = null; }
+  return { moved, edited: h !== hash };
+}
+
 // Who a flow runs as: the owners of the connection references its definition names (the earlier Python component tool
 // 547-552). [{ key, logical, display, owner, owner_id, connected, active, missing, invoker }].
 function runsAs(dv, cd) {
@@ -1703,7 +1740,7 @@ function runsAsText(list) {
   return owners.join(' and ');
 }
 
-// The account a flow would be written ON BEHALF OF (test slice, 11/19/26): the ONE owner of every connection
+// The account whose connections a flow sent as the flow writer runs on (kept from the 11/19/26 slice): the ONE owner of every connection
 // REFERENCE the flow uses (what "Runs as" has read since 10/7; a connection's own owner is not read here, review F9),
 // and only when that account is on the environment's service-account list (`service`, a Set of emails from
 // lib/access.js) and is not also listed there as a person (`people`, review F15). Worked out from live reads at plan,
@@ -1741,6 +1778,60 @@ function actAsTarget(dv, flow, service, me, appName, people = null) {
   if (!GUID.test(oid)) return { why: `${name} has no Entra sign-in id in the ${appName}, so nothing can be written as them` };
   return { act: { id: owners[0], name, email, object_id: oid } };
 }
+
+// The FLOW WRITER (11/23/26): the environment's ONE Write Access row with level "flowwriter" names the app's client id;
+// the application user with that client id, read live, must be one enabled user who is not the person. `clientId` is
+// the client id THIS computer's flow writer settings name (null: none), which must be the same app. READS ONLY.
+// Returns { writer: { id, name, client_id } } or { why }.
+function flowWriterTarget(dv, accessList, env, me, appName, clientId) {
+  const ids = flowWriters(accessList, env);
+  if (!ids.length) return { why: `the ${appName} has no flow writer listed (a Dataverse Write Access row with level "flowwriter" naming the SBRM Toolkit Flow Writer app's client id), so nothing can be sent as it. Ask Dylan.` };
+  if (ids.length > 1) return { why: `the ${appName}'s Write Access list names more than one flow writer (${ids.join(', ')}); it names one or none. Ask Dylan.` };
+  const cid = ids[0];
+  if (accessList && accessList.people && has(accessList.people, cid)) return { why: `the flow writer's client id is also on the ${appName}'s Write Access list as a person; it is one or the other. Ask Dylan.` };
+  if (!clientId) return { why: 'this computer has no flow writer set up, or its settings could not be read (its tenant, client id and certificate thumbprint), so nothing can be sent as it. Dylan runs `flowwriter setup` (again) in his own terminal.' };
+  if (String(clientId).toLowerCase() !== cid) return { why: `this computer's flow writer settings name the app ${String(clientId).toLowerCase()}, but the ${appName}'s flow writer is ${cid}; nothing is sent as a different app. Ask Dylan.` };
+  let rows;
+  try {
+    rows = dv.get(filterPath('systemusers', 'systemuserid,fullname,applicationid,isdisabled', `applicationid eq ${cid}`)).value || [];
+  } catch (e) {
+    if (!(e instanceof DataverseError)) throw e;
+    return { why: `the flow writer's application user (client id ${cid}) could not be read in the ${appName}` };
+  }
+  if (rows.length !== 1) return { why: rows.length ? `more than one user in the ${appName} has the flow writer's client id ${cid}` : `the ${appName} has no application user for the flow writer (client id ${cid}); an admin adds one with an "appuser" job. Ask Dylan.` };
+  const u = rows[0];
+  const id = String(u.systemuserid || '').toLowerCase();
+  if (!GUID.test(id) || String(u.applicationid || '').toLowerCase() !== cid) return { why: `the flow writer's application user in the ${appName} did not read back properly` };
+  if (id === String(me.systemuserid || '').toLowerCase()) return { why: 'the flow writer\'s application user is you; it must be the app\'s own user' };
+  const name = u.fullname || `the flow writer (${cid})`;
+  if (u.isdisabled !== false) return { why: `${name}, the flow writer's application user in the ${appName}, ${u.isdisabled === true ? 'is disabled' : 'could not be read as enabled'}; nothing can be sent as it` };
+  return { writer: { id, name, client_id: cid } };
+}
+
+// Both identities a flow_writer write needs, worked out from live reads (plan, apply, and again after the approval).
+// Returns { act: { via, writer, runs_as } } or { why }.
+function flowWriterRoute(dv, flow, accessList, env, me, appName, clientId) {
+  const o = actAsTarget(dv, flow, serviceAccounts(accessList, env), me, appName, accessList && accessList.people);
+  if (o.why) return o;
+  const w = flowWriterTarget(dv, accessList, env, me, appName, clientId);
+  if (w.why) return w;
+  return { act: { via: ACT_AS, writer: w.writer, runs_as: o.act } };
+}
+
+// A plan's act_as for the TEXT functions (headline, summary, detail, undo line). A plan file saved by the retired 11/19
+// slice holds an account ({id, name, email, object_id}), not the two identities: it is shown, plainly marked, and never
+// crashes `show` or the prompt; apply refuses it (planShapeProblems).
+function actAsView(aa) {
+  if (!aa || (obj(aa.writer) && obj(aa.runs_as))) return aa;
+  const name = obj(aa) && typeof aa.name === 'string' ? aa.name : 'another account';
+  return { via: 'retired', writer: { id: '', client_id: '', name: `${name} (a plan of the retired on-behalf-of slice; apply refuses it)` }, runs_as: { id: '', name, email: obj(aa) && typeof aa.email === 'string' ? aa.email : '' } };
+}
+
+// The words the prompt, the headline and the log use for who a write goes as.
+const asText = (aa) => {
+  const v = actAsView(aa);
+  return `${v.writer.name} (runs as ${v.runs_as.name})`;
+};
 
 // Active flows whose definitions name this flow's id: they call it, so turning it off makes them fail.
 function callersOf(dv, id) {
@@ -1867,7 +1958,7 @@ function needFor(f) {
   if (f.set === 'webresourceset' && f.mode === 'create') why.push('it adds code that runs in the app (a new web resource)');
   // Round 3: what a step, script, control or page can REACH (lib: stepPower, markupPower).
   for (const p of f.power || []) why.push(p);
-  // Test slice (11/19/26): a write on behalf of another account is an admin's, whatever else it is.
+  // A write sent as the flow writer (11/23/26) is an admin's, whatever else it is.
   if (f.act_as) why.push(`it is written as ${f.act_as}, not as you`);
   return { level: why.length ? 'admin' : 'develop', why };
 }
@@ -1900,9 +1991,8 @@ function severityFor(f, warnRows) {
     irreversible.push(`publishes new code in ${what}, which runs at once for everyone who opens ${names(f.loaded_by)}; whatever it does stays done`);
   }
   if ((f.other_drafts || []).length) irreversible.push(`publishing ${f.table} also publishes unpublished edits to: ${names(f.other_drafts)}`);
-  // Test slice (11/19/26): undo writes as the person, which Power Automate refuses for a flow on another account's
-  // connections; so the person reads this before approving.
-  if (f.act_as) irreversible.push(`${what} is written as ${f.act_as}, on your behalf; undo here writes as you, which Power Automate may refuse for a flow on their connections`);
+  // Sent as the flow writer (11/23/26): undo travels the same route (planComponentRevert carries act_as), so there is
+  // no "undo writes as you" line any more; the flow is stamped by the app, which the summary says.
   return severity.assess({ count: 1, noun: 'components', lasting, irreversible, unproven: f.unproven || null }, { warnRows });
 }
 
@@ -2036,8 +2126,9 @@ function title(plan) {
   const c = plan.component;
   const on = c.table ? ` (${c.table})` : '';
   const what = `the ${c.noun} '${c.name}'${on}`;
-  // Test slice (11/19/26): the headline is what Claude Code's prompt shows, so it says whose name the write carries.
-  const as = plan.act_as ? `, written as ${plan.act_as.name}` : '';
+  // The headline is what Claude Code's prompt shows, so it says whose name the write carries (11/23/26: "written as
+  // # SBRM Toolkit Flow Writer (runs as SBRM App Admin)").
+  const as = plan.act_as ? `, written as ${asText(plan.act_as)}` : '';
   if (plan.mode === 'create') return `Create ${what} in the ${plan.app}${c.noun === 'flow' ? ', Off,' : ''} in solution ${plan.solution.name}${plan.solution.create ? ' (a new solution, made by this change)' : ''}${as}`;
   if (plan.mode === 'update') return `Change ${what} in the ${plan.app}${as}`;
   if (plan.mode === 'on') return `Turn on ${what} in the ${plan.app}${as}`;
@@ -2054,10 +2145,11 @@ function entryFor(plan, { time, planId, person, outcome, rows }) {
     // sections: what the change changed, so a later `proven_in` can be checked as the SAME change (lib/proven.js).
     mode: 'component', action: plan.mode, component: plan.component, sections: plan.diff.sections, source: plan.source, reason: plan.reason, approval: 'prompt',
     left_out: [], headline: title(plan), outcome, rows, reverts_plan_id: plan.reverts_plan_id || null,
-    // Test slice (11/19/26): whose name the write was ASKED to carry. It is the request, so it also stands on a
-    // cancelled or refused entry (review F11); what the flow read back as is on the row (`written_as`), and only
-    // when something was written. `person` above is always who approved it.
-    ...(plan.act_as ? { requested_as: { id: plan.act_as.id, name: plan.act_as.name, email: plan.act_as.email } } : {}),
+    // Whose name the write was ASKED to carry (review F11, 11/19): the request, so it also stands on a cancelled or
+    // refused entry; what the flow read back as is on the row (`written_as`), and only when something was written.
+    // `person` above is always who approved it. `via: "flow_writer"` (11/23/26) marks the route revert travels again;
+    // an entry from the 11/19 on-behalf-of slice has no `via` and is undone as the person.
+    ...(plan.act_as ? { requested_as: { via: ACT_AS, writer: { ...plan.act_as.writer }, runs_as: { id: plan.act_as.runs_as.id, name: plan.act_as.runs_as.name, email: plan.act_as.runs_as.email } } } : {}),
   };
 }
 
@@ -2069,7 +2161,7 @@ async function planComponent(dv, job, ctx) {
   return planCore(dv, job, ctx, {});
 }
 
-async function planCore(dv, job, { envs, access, warnRows = severity.DEFAULT_WARN_ROWS, readEnv }, { revertOf = null } = {}) {
+async function planCore(dv, job, { envs, access, warnRows = severity.DEFAULT_WARN_ROWS, readEnv, flowWriterClientId = null }, { revertOf = null } = {}) {
   const envInfo = envs[job.env];
   const spec = SETS[job.component.set];
   const set = job.component.set;
@@ -2211,18 +2303,22 @@ async function planCore(dv, job, { envs, access, warnRows = severity.DEFAULT_WAR
     }
   }
 
-  // Written on behalf of the flow's connection owner (test slice, 11/19/26): admin, and only a listed service
-  // account. Checked before the level so a non-admin is told plainly it is an admin's.
+  // Sent as the flow writer (11/23/26): admin, an existing cloud flow (update, on, off), on the connections of ONE
+  // listed service account, by the environment's ONE listed flow writer, which this computer is set up to sign for.
+  // Checked before the level so a non-admin is told plainly it is an admin's.
   let actAs = null;
   if (job.act_as) {
     if (!atLeast(acc.level, 'admin')) {
-      throw new PlanRefused([`writing a flow as the owner of its connection references takes admin access in the ${envInfo.name}; ${identity.fullname} has ${acc.level}. Ask Dylan.`], 'not_permitted');
+      throw new PlanRefused([`sending a flow change as the flow writer takes admin access in the ${envInfo.name}; ${identity.fullname} has ${acc.level}. Ask Dylan.`], 'not_permitted');
     }
-    if (solution && solution.create) throw new PlanRefused(['a flow written with "act_as" goes in an existing solution; make the new solution in a change of its own'], 'invalid_job');
-    const t = actAsTarget(dv, flow, serviceAccounts(accessList, job.env), identity, envInfo.name, accessList && accessList.people);
+    if (set !== 'workflows' || !ACT_AS_MODES.has(job.mode) || !live || live.category !== 5) {
+      throw new PlanRefused([`only an existing cloud flow's update, on or off is sent as the flow writer${live && set === 'workflows' ? ` ('${live.name}' is category ${live.category})` : ''}`], 'invalid_job');
+    }
+    const cid = typeof flowWriterClientId === 'function' ? flowWriterClientId() : flowWriterClientId;
+    const t = flowWriterRoute(dv, flow, accessList, job.env, identity, envInfo.name, cid);
     if (t.why) throw new PlanRefused([t.why], 'not_permitted');
     actAs = t.act;
-    facts.act_as = actAs.name;
+    facts.act_as = asText(actAs);
   }
 
   // Intent: the sections Claude said change, against the engine's own diff (the §6b.1 rule).
@@ -2265,11 +2361,15 @@ async function planCore(dv, job, { envs, access, warnRows = severity.DEFAULT_WAR
   // rather than log less (ruled 10/7, §8f).
   const probe = entryFor(plan, {
     time: new Date().toISOString(), planId: '00000000-000000-00000000', person: identity, outcome: 'applied with problems',
-    rows: [{ name: plan.component.name, id: plan.component.id || '00000000-0000-0000-0000-000000000000', outcome: 'written', changes: changesFor(plan), before: plan.before, after: { ...(plan.before || {}), definition: after || (plan.before || {}).definition } }],
+    // Round 4 review F2: the probe carries what apply adds to the row (sent_fields, written_as), and HEADROOM covers the
+    // notes and outcome words apply may add, so a change the probe admits is never trimmed in the real row.
+    rows: [{ name: plan.component.name, id: plan.component.id || '00000000-0000-0000-0000-000000000000', outcome: 'written', changes: changesFor(plan), before: plan.before, after: { ...(plan.before || {}), definition: after || (plan.before || {}).definition },
+      ...(Array.isArray(plan.sent_fields) ? { sent_fields: [...plan.sent_fields] } : {}),
+      ...(actAs ? { written_as: { via: ACT_AS, writer: { ...actAsView(actAs).writer }, runs_as: { ...actAsView(actAs).runs_as }, approved_by: '00000000-0000-0000-0000-000000000000', read_back: { by: '00000000-0000-0000-0000-000000000000', on_behalf_by: '00000000-0000-0000-0000-000000000000' } } } : {}) }],
   });
   const size = entryText(probe).length;
-  if (size > MAX_ENTRY) {
-    throw new PlanRefused([`this change's log entry (the full definition before and after) would be ${size} characters, over the ${MAX_ENTRY} one Write Log row holds. The log never keeps less (ruled 10/7); this change is made in the maker portal.`], 'too_big');
+  if (size + ENTRY_HEADROOM > MAX_ENTRY) {
+    throw new PlanRefused([`this change's log entry (the full definition before and after) would be ${size} characters, over the ${MAX_ENTRY - ENTRY_HEADROOM} one Write Log row holds with room for the apply's notes. The log never keeps less (ruled 10/7); this change is made in the maker portal.`], 'too_big');
   }
   return plan;
 }
@@ -2278,12 +2378,14 @@ async function planCore(dv, job, { envs, access, warnRows = severity.DEFAULT_WAR
 
 function undoLine(plan) {
   const n = plan.component.noun;
-  // Written as another account (test slice): undo here is planned and written as the person, which Power Automate
-  // may refuse, so the line never promises it (review F10: the prompt said both "can't" and "can" be undone).
+  // Sent as the flow writer (11/23/26): undo is planned with the same route, so it is sent as the flow writer too.
   if (plan.act_as) {
-    const kept = plan.mode === 'update' ? ' The definition before this change is kept in full in the Write Log.' : '';
-    const what = plan.mode === 'create' ? 'turns the flow off (it is not deleted)' : plan.mode === 'update' ? 'puts the definition back' : plan.mode === 'on' ? 'turns it back off' : 'turns it back on';
-    return `Undo ${what}, but it is written as you, not as ${plan.act_as.name}: Power Automate may refuse it for a flow on their connections.${kept}`;
+    // Review 11/30 F7/F11: the undo is sent as the flow writer again, never as the person, so it needs a computer whose
+    // flow writer is set up (and its certificate valid); say so at the Yes.
+    const by = ` (sent as ${actAsView(plan.act_as).writer.name} again, from a computer with the flow writer set up and its certificate still valid; never as you)`;
+    if (plan.mode === 'update') return `Can be undone with revert${by}: the definition before this change is kept in full in the Write Log. Anything the flow does before then stays done.`;
+    if (plan.mode === 'on') return `Can be undone with revert${by}: it turns it back off. Anything it does while on stays done.`;
+    return `Can be undone with revert${by}: it turns it back on.`;
   }
   if (plan.mode === 'update') return `Can be undone with revert: the definition before this change is kept in full in the Write Log.${plan.component.set === 'workflows' ? ' Anything the flow does before then stays done.' : ''}`;
   if (plan.mode === 'create' && plan.component.set === 'webresourceset') return `Undo cannot remove the new ${n}; it is removed in the maker portal.`;
@@ -2303,7 +2405,13 @@ function componentSummary(plan) {
   if (plan.mode === 'update' || plan.mode === 'create') for (const l of plan.diff.lines) out.push(`  ${l}`);
   if (plan.flow) {
     out.push(`  Runs as: ${plan.flow.runs_as_text}`);
-    if (plan.act_as) out.push(`  Written as: ${plan.act_as.name}, on your behalf. Dataverse keeps both names on the flow${plan.mode === 'create' ? `, and the new flow belongs to ${plan.act_as.name}` : ''}.`);
+    const aa = actAsView(plan.act_as);
+    if (aa) {
+      // Not checked at plan time whether each connection IS shared with the app (round 3 F4; PLAN.md "Not built"): the
+      // prompt says what is needed, and Power Automate refuses a flow whose connections are not shared.
+      out.push(`  Written as: ${asText(aa)}. The change is sent with the flow writer app's own sign-in, on ${aa.runs_as.name}'s connections;`);
+      out.push(`  Dataverse will show the flow modified by ${aa.writer.name}, not by you. The Write Log names you as the one who approved it.`);
+    }
     if (plan.flow.concurrency_carried) out.push(`  Trigger concurrency (${concText(plan.flow.concurrency_carried)}) is kept: the platform never lets it be removed.`);
     if (plan.mode === 'update') out.push(plan.flow.live_on ? '  The flow is ON: the change applies from its next run.' : '  The flow is off.');
     if (plan.mode === 'off') {
@@ -2312,8 +2420,9 @@ function componentSummary(plan) {
       else if (plan.flow.callers.length) out.push(`  Flows that call it will fail while it is off: ${names(plan.flow.callers)}`);
     }
     if (plan.mode === 'on') {
-      out.push(plan.act_as
-        ? `  It is turned on as ${plan.act_as.name}, the owner of its connections.`
+      out.push(aa
+        // Round 4 F6: no claim about what Power Automate requires of a share (T4/T5 settle it); only what is true.
+        ? `  It is turned on by ${aa.writer.name}, on ${aa.runs_as.name}'s connections.`
         : `  Only the owner of its connections (${plan.flow.runs_as_text}) can turn it on; if Power Automate refuses, they turn it on themselves.`);
     }
   }
@@ -2342,7 +2451,8 @@ function componentDetail(plan, { id } = {}) {
   for (const l of plan.diff.detail) out.push(l);
   if (plan.flow) {
     out.push('', `Runs as: ${plan.flow.runs_as_text}`);
-    if (plan.act_as) out.push(`Written as: ${plan.act_as.name} (${plan.act_as.email}), on behalf of ${plan.identity.fullname}`);
+    const aa = actAsView(plan.act_as);
+    if (aa) out.push(`Written as: ${aa.writer.name} (application user ${aa.writer.id}, client id ${aa.writer.client_id}), runs as ${aa.runs_as.name} (${aa.runs_as.email}); approved by ${plan.identity.fullname}`);
     for (const r of plan.flow.runs_as) out.push(`  ${r.key}: ${r.invoker ? 'the person who runs it' : r.missing ? `MISSING (${r.logical})` : `${r.display} (${r.logical}), owner ${r.owner}${r.connected ? '' : ', NO CONNECTION'}${r.active ? '' : ', INACTIVE'}`}`);
     for (const t of plan.flow.trigger) out.push(`Trigger ${t.name}: ${triggerText(t)}`);
     if (plan.flow.owner) out.push(`Flow owner: ${plan.flow.owner.name}`);
@@ -2391,14 +2501,14 @@ function planShapeProblems(plan) {
     if (typeof sol.name !== 'string' || !sol.name.trim() || /[\r\n]/.test(sol.name) || sol.name.length > 256) bad.push('a new solution with a bad friendly name');
     if (typeof sol.publisher !== 'string' || !GUID.test(sol.publisher)) bad.push('a new solution with no publisher GUID');
   }
-  // Written on behalf of another account (test slice, 11/19/26): a flow create, update, on or off only, never with a
-  // new solution, and the account as two GUIDs and a name. Who it really is gets read live again at apply.
+  // Sent as the flow writer (11/23/26): a flow update, on or off only, the flow writer and the connection owner each
+  // named by GUIDs and a name. Who they really are is read live again at apply.
   const aa = plan.act_as;
   if (aa !== null && aa !== undefined) {
-    if (set !== 'workflows' || !ACT_AS_MODES.has(plan.mode)) bad.push('a write on behalf of another account on something that is not a flow create, update, on or off');
-    else if (sol && sol.create) bad.push('a write on behalf of another account together with a new solution');
-    else if (!obj(aa) || typeof aa.id !== 'string' || !GUID.test(aa.id) || typeof aa.object_id !== 'string' || !GUID.test(aa.object_id) || typeof aa.name !== 'string' || !aa.name.trim() || typeof aa.email !== 'string') {
-      bad.push('a write on behalf of an account that is not named properly');
+    const named = (x, keys) => obj(x) && keys.every((k) => typeof x[k] === 'string' && GUID.test(x[k])) && typeof x.name === 'string' && x.name.trim().length > 0;
+    if (set !== 'workflows' || !ACT_AS_MODES.has(plan.mode)) bad.push('a write sent as the flow writer on something that is not a flow update, on or off');
+    else if (!obj(aa) || aa.via !== ACT_AS || !named(aa.writer, ['id', 'client_id']) || !named(aa.runs_as, ['id', 'object_id']) || typeof aa.runs_as.email !== 'string') {
+      bad.push('a write sent as the flow writer whose identities are not named properly');
     }
   }
   // A new web resource (1.11.40): the same rules the job file was held to, on what the plan file now says.
@@ -2443,11 +2553,11 @@ function isConnectionRefusal(e) {
 const paWords = (e) => String((e && e.message) || '').replace(/\s+/g, ' ').trim().slice(0, 600) || '(no message)';
 
 function connectionRefusalText(plan) {
-  // Sent on behalf of the connection owner (round-2 review F4): the refusal is NOT "do it as them by hand", since the
-  // write already went out under their name and was still refused.
-  if (plan.act_as && plan.act_as.name) {
-    const act = plan.mode === 'own' ? 'hand this flow over' : plan.mode === 'off' ? 'turn this flow off' : plan.mode === 'on' ? 'turn this flow on' : 'save this flow';
-    return `Power Automate refused the write sent on behalf of ${plan.act_as.name}, the owner of this flow's connections: it did not let the toolkit ${act} as them. Nothing changed. Read the flow before planning again, and tell Dylan (writing as a service account is a test slice).`;
+  // Sent as the flow writer (11/23/26; round-2 review F4 of the 11/19 slice): the refusal is NOT "do it as them by
+  // hand"; the likely cause is a connection of the owner's not shared with the app (flow_writer/SHARES.md).
+  if (plan.act_as && plan.act_as.writer) {
+    const act = plan.mode === 'off' ? 'turn this flow off' : plan.mode === 'on' ? 'turn this flow on' : 'save this flow';
+    return `Power Automate refused the write sent as ${plan.act_as.writer.name} (the flow runs as ${plan.act_as.runs_as.name}): it did not let the flow writer ${act}. Nothing changed. The usual cause is a connection of ${plan.act_as.runs_as.name}'s that is not shared with the flow writer ("Can use"). Read the flow before planning again, and tell Dylan.`;
   }
   const who = plan.flow ? plan.flow.runs_as_text : 'the owner of its connections';
   // The act the plan tried (pool card #6j3hfFph8GwX2Qjr, 1.11.45: a refused edit of an Off flow said "turn this flow on").
@@ -2550,6 +2660,21 @@ function readBack(dv, plan, rid, sleep) {
   }
   let now = readComponent(dv, set, rid);
   if (!now) return { after: null, bad: ['it could not be read back'], notes };
+  // An on / off sent as the flow writer (If-Match *): a definition that reads back different from the one approved moved
+  // in the last moment around the write (review 11/30 round 2 F1/F8). A READ-BACK MISMATCH, never "written" (round 3
+  // F2/F6: as a note it went only into the Write Log row and the apply printed OK): the flow may now run a definition
+  // nobody approved, so the apply prints it and exits non-zero. Whether the platform rewrites a definition on
+  // activation is unmeasured; live test T5 reads it (flow_writer\PLAN.md). Round 4: the same comparator as the
+  // after-approval reads (flowDrift), so the OWNER is checked here too; the state is checked below.
+  // Round 4 review (F3/F5/F11): an UPDATE sent as the app runs the comparator too (its R-1309 retry goes with If-Match *),
+  // for the owner and the kind of flow; its definition is checked against what was sent, below, and its state too.
+  if (plan.act_as && ['on', 'off', 'update'].includes(plan.mode) && plan.before_hash) {
+    const wantState = plan.mode === 'on' ? 1 : plan.mode === 'off' ? 0 : now.statecode;
+    const d = flowDrift({ ...now, id: rid }, { owner: plan.before && plan.before.owner, hash: plan.before_hash, wantState, set });
+    if (plan.mode !== 'update' && d.edited) bad.push(`its definition read back different from the one approved (someone saved it around the write, or the platform rewrote it when it was turned ${plan.mode}); open it in the designer and check what it now runs`);
+    const others = d.moved.filter((m) => !/^it is (on|off|in state)/.test(m)); // the state has its own line below
+    if (others.length) bad.push(`${others.join('; ')} (changed around the write, sent as the flow writer); check who holds it now`);
+  }
   if (plan.mode === 'update' || plan.mode === 'create') {
     const fields = plan.mode === 'update' ? plan.sent_fields : SETS[set].fields.filter((f) => !blank(plan.after_definition[f]));
     const offIn = (c) => fields.filter((f) => canonical(readBackField(set, f, c.definition[f], rid)) !== canonical(readBackField(set, f, plan.after_definition[f], rid)))
@@ -2667,52 +2792,51 @@ function landedAfterTimeout(dv, plan, rid, table, e, sleep, clock) {
   return { outcome: `failed: the request timed out on this computer and the change was not on '${plan.component.name}' after 2 minutes. It may still land: read it before planning again (${why})` };
 }
 
-// Whose name a flow written on behalf of another account actually carries (test slice, 11/19/26), read back from
-// the flow itself after the write: a create must be OWNED by that account (a flow acts as its owner), and in EVERY
-// mode the flow must read created/modified by that account on behalf of the person. Anything else is a read-back
-// mismatch, never "written" (review F6: a note left the outcome and the headline disagreeing with the flow; if the
-// platform stamps a state change differently, the live test shows it as a mismatch). A read that fails proves
-// nothing, so it is a mismatch too (review F1: it counted as success). Fills row.written_as and row.notes; returns
-// the problems.
+// Whose name a flow sent as the flow writer actually carries (11/23/26), read back on the PERSON's own connection
+// after the write: the flow must read modified BY the flow writer's application user (and on behalf of nobody).
+// Anything else is a read-back mismatch, never "written" (review F6 of the 11/19 slice), and a read that fails proves
+// nothing, so it is a mismatch too (F1). Fills row.written_as and row.notes; returns the problems.
 function landedAs(dv, mode, rid, actAs, me, row) {
   const lc = (v) => (v ? String(v).toLowerCase() : null);
+  const w0 = actAs.writer;
+  const base = { via: ACT_AS, writer: { ...w0 }, runs_as: { id: actAs.runs_as.id, name: actAs.runs_as.name }, approved_by: lc(me.systemuserid) };
   let w;
   try {
-    w = dv.get(`workflows(${rid})?$select=_ownerid_value,_createdby_value,_createdonbehalfby_value,_modifiedby_value,_modifiedonbehalfby_value`, { strong: true });
+    w = dv.get(`workflows(${rid})?$select=_modifiedby_value,_modifiedonbehalfby_value`, { strong: true });
   } catch (e) {
-    row.written_as = { id: actAs.id, name: actAs.name, on_behalf_of: lc(me.systemuserid), read_back: null };
-    row.notes.push(`asked to be written as ${actAs.name} on behalf of ${me.fullname}; whose name the flow carries could not be read back (${e.message})`);
-    return [`whose name the flow carries could not be read back, so it is not shown to be written as ${actAs.name}`];
+    row.written_as = { ...base, read_back: null };
+    row.notes.push(`sent as ${w0.name}; whose name the flow carries could not be read back (${e.message})`);
+    return [`whose name the flow carries could not be read back, so it is not shown to be written as ${w0.name}`];
   }
-  const created = mode === 'create';
-  const by = lc(created ? w._createdby_value : w._modifiedby_value);
-  const onBehalf = lc(created ? w._createdonbehalfby_value : w._modifiedonbehalfby_value);
-  const owner = lc(w._ownerid_value);
-  row.written_as = { id: actAs.id, name: actAs.name, on_behalf_of: lc(me.systemuserid), read_back: { by, on_behalf_by: onBehalf, owner } };
-  const verb = created ? 'created' : 'modified';
-  const asAsked = by === actAs.id && onBehalf === lc(me.systemuserid);
+  const by = lc(w._modifiedby_value);
+  const onBehalf = lc(w._modifiedonbehalfby_value);
+  row.written_as = { ...base, read_back: { by, on_behalf_by: onBehalf } };
+  const asAsked = by === w0.id && !onBehalf;
+  const who = (id) => (id === w0.id ? w0.name : id === lc(me.systemuserid) ? `${me.fullname} (you)` : id || 'nobody');
   row.notes.push(asAsked
-    ? `written as ${actAs.name} on behalf of ${me.fullname} (read back: ${verb} by ${actAs.name}, on behalf of ${me.fullname})`
-    : `asked to be written as ${actAs.name} on behalf of ${me.fullname}; the flow reads ${verb} by ${by || 'nobody'}, on behalf of ${onBehalf || 'nobody'}`);
-  return [
-    ...(created && owner !== actAs.id ? [`the new flow's owner is ${owner || 'unknown'}, not ${actAs.name}`] : []),
-    ...(asAsked ? [] : [`the flow reads ${verb} by ${by || 'nobody'} on behalf of ${onBehalf || 'nobody'}, not by ${actAs.name} on behalf of ${me.fullname}`]),
-  ];
+    ? `written as ${w0.name}, on ${actAs.runs_as.name}'s connections (read back: modified by ${w0.name})`
+    : `sent as ${w0.name}; the flow reads modified by ${who(by)}${onBehalf ? `, on behalf of ${who(onBehalf)}` : ''}`);
+  return asAsked ? [] : [`the flow reads modified by ${who(by)}${onBehalf ? ` on behalf of ${who(onBehalf)}` : ''}, not by ${w0.name}`];
 }
 
-// The account a write is carried out as, worked out from live reads (test slice): admin still, the flow's connection
-// references still owned by ONE listed service account, and that account the one the plan named. Used at apply and
-// AGAIN after the approval (review F8: the prompt can wait minutes, and removing the service row is the off switch).
-// `flow` carries runs_as as just read. Returns the account; throws ApplyRefused.
+// Who a write is sent as, worked out from live reads: admin still, the flow's connection references still owned by ONE
+// listed service account, the environment's flow writer still the app this computer signs for, and both the ones the
+// plan named. Used at apply and AGAIN after the approval (review F8 of the 11/19 slice: the prompt can wait minutes, and
+// removing the service or flowwriter row is the off switch). `flow` carries runs_as as just read. Throws ApplyRefused.
 function actAsNow(dv, plan, flow, me, access, waited) {
   const accessList = resolveAccess(access, dv, plan.env);
   const acc = accessFor(accessList, me.email, plan.env);
   const when = waited ? ' (changed while the approval was waiting)' : '';
-  if (!atLeast(acc.level, 'admin')) throw new ApplyRefused(`writing a flow as the owner of its connection references takes admin access; you have ${acc.level}${when}. Nothing was written.`, 'access_revoked');
-  const t = actAsTarget(dv, flow, serviceAccounts(accessList, plan.env), me, plan.app, accessList && accessList.people);
+  if (!atLeast(acc.level, 'admin')) throw new ApplyRefused(`sending a flow change as the flow writer takes admin access; you have ${acc.level}${when}. Nothing was written.`, 'access_revoked');
+  const cid = typeof dv.flowWriterClientId === 'function' ? dv.flowWriterClientId() : null;
+  const t = flowWriterRoute(dv, flow, accessList, plan.env, me, plan.app, cid);
   if (t.why) throw new ApplyRefused(`${t.why.replace(/\.$/, '')}${when}. Nothing was written.`, 'not_permitted');
-  if (t.act.id !== String(plan.act_as.id).toLowerCase() || t.act.object_id !== String(plan.act_as.object_id).toLowerCase()) {
-    throw new ApplyRefused(`the account '${plan.component.name}' would be written as changed since the plan (now: ${t.act.name})${when}. Nothing was written; make a new plan.`, 'snapshot_moved');
+  const p = plan.act_as;
+  if (t.act.runs_as.id !== String(p.runs_as.id).toLowerCase() || t.act.runs_as.object_id !== String(p.runs_as.object_id).toLowerCase()) {
+    throw new ApplyRefused(`the account '${plan.component.name}' runs as changed since the plan (now: ${t.act.runs_as.name})${when}. Nothing was written; make a new plan.`, 'snapshot_moved');
+  }
+  if (t.act.writer.id !== String(p.writer.id).toLowerCase() || t.act.writer.client_id !== String(p.writer.client_id).toLowerCase()) {
+    throw new ApplyRefused(`the flow writer changed since the plan (now: ${t.act.writer.name}, client id ${t.act.writer.client_id})${when}. Nothing was written; make a new plan.`, 'snapshot_moved');
   }
   return t.act;
 }
@@ -2743,8 +2867,8 @@ async function applyComponent(plan, deps, { id, file, fs }) {
     live = readComponent(dv, set, plan.component.id);
     if (!live) throw new ApplyRefused(`'${plan.component.name}' no longer exists. Nothing was written.`, 'snapshot_moved');
     if (live.managed) throw new ApplyRefused(`'${plan.component.name}' is now managed; managed components are never changed.`, 'not_permitted');
-    // Written as another account: it must STILL be a cloud flow, read now (review F3: only the plan checked).
-    if (plan.act_as && (set !== 'workflows' || live.category !== 5)) throw new ApplyRefused(`'${plan.component.name}' is not a cloud flow (category ${live.category}), so nothing is written as another account. Nothing was written.`, 'not_permitted');
+    // Sent as the flow writer: it must STILL be a cloud flow, read now (review F3: only the plan checked).
+    if (plan.act_as && (set !== 'workflows' || live.category !== 5)) throw new ApplyRefused(`'${plan.component.name}' is not a cloud flow (category ${live.category}), so nothing is sent as the flow writer. Nothing was written.`, 'not_permitted');
     let h = null;
     try { h = hashDef(set, live.id, live.definition); } catch { h = null; }
     if (h !== plan.before_hash) throw new ApplyRefused(`'${plan.component.name}' has changed since the plan (its definition no longer matches the snapshot). Nothing was written; make a new plan.`, 'snapshot_moved');
@@ -2798,13 +2922,13 @@ async function applyComponent(plan, deps, { id, file, fs }) {
     const owners = (list) => canonical((list || []).map((r) => [r.key, r.owner_id || null, Boolean(r.missing)]));
     if (owners(d.flow.runs_as) !== owners(plan.flow.runs_as)) throw new ApplyRefused(`the connections '${plan.component.name}' runs on changed since the plan (now: ${d.flow.runs_as_text}). Nothing was written; make a new plan.`, 'snapshot_moved');
   }
-  // Written on behalf of the flow's connection owner (test slice, 11/19/26): who that is, whether they are still a
-  // listed service account and whether the person is still an admin are all worked out AGAIN here from live reads;
-  // the plan's own `act_as` only has to agree with it.
+  // Sent as the flow writer (11/23/26): who owns the flow's connections, which app is the flow writer, whether this
+  // computer signs for it and whether the person is still an admin are all worked out AGAIN here from live reads; the
+  // plan's own `act_as` only has to agree with it.
   let actAs = null;
   if (plan.act_as) {
     actAs = actAsNow(dv, plan, d.flow, me, access, false);
-    d.facts.act_as = actAs.name;
+    d.facts.act_as = asText(actAs);
   }
   const need = needFor(d.facts);
   if (!atLeast(acc.level, need.level)) {
@@ -2858,30 +2982,49 @@ async function applyComponent(plan, deps, { id, file, fs }) {
     const clash = nameClash(set, plan.rename.to, live, nameTaken(dv, set, plan.rename.to, live));
     if (clash) throw new ApplyRefused(`${clash} (taken while the approval was waiting). Nothing was written.`, 'snapshot_moved');
   }
-  // Written as another account: admin, the service list and who owns the flow's connection references are read AGAIN
-  // after the approval (review F8), and for a flow that exists, that it is still the flow, in the state and hands, the
-  // prompt showed. The header below is built only from this last read.
+  // Sent as the flow writer: admin, the service and flowwriter rows and who owns the flow's connection references are
+  // read AGAIN after the approval (review F8), and that it is still the flow, in the state and hands, the prompt showed.
   if (plan.act_as) {
-    let nowLive = null;
-    if (live) {
-      nowLive = readComponent(dv, set, plan.component.id);
-      if (!nowLive || nowLive.category !== 5 || nowLive.managed || nowLive.statecode !== live.statecode || (nowLive.owner && nowLive.owner.id) !== (live.owner && live.owner.id)) {
-        throw new ApplyRefused(`'${plan.component.name}' was turned on or off, changed owner, or is no longer a cloud flow (changed while the approval was waiting). Nothing was written; make a new plan.`, 'snapshot_moved');
+    // The token FIRST (review 11/30 F1/F9): signing in can take minutes (two Windows signings, the Entra call), so the
+    // flow is re-read and its definition hash checked AFTER the sign-in, right before the one write, never before it.
+    let who;
+    try { who = await dv.flowWriterWhoAmI(); } catch (e) {
+      // Either step can fail (round 3 F10): the sign-in itself, or the WhoAmI read after a good sign-in; the cause says which.
+      throw new ApplyRefused(`the flow writer's sign-in check failed for this change (signing in, then the one WhoAmI read): ${e.message}. Nothing was written.`, 'flowwriter_unavailable');
+    }
+    // Still the flow, in the state, hands AND definition the prompt showed: the one comparator (flowDrift), run on BOTH
+    // reads below (round 3 F1: the last read had checked only the definition; round 4: one check, every field, both reads).
+    const sameFlow = (r) => {
+      const d = flowDrift(r, { owner: live.owner, hash: plan.before_hash, wantState: live.statecode, set });
+      if (d.moved.length) {
+        throw new ApplyRefused(`'${plan.component.name}' was turned on or off, changed owner, or is no longer a cloud flow (changed while the approval was waiting: ${d.moved.join('; ')}). Nothing was written; make a new plan.`, 'snapshot_moved');
       }
-      // Its definition too (round-2 review F1): an on / off goes with If-Match *, so a definition saved while the prompt
-      // was open would otherwise be turned on as the service account without the person having seen it.
-      let hNow = null;
-      try { hNow = hashDef(set, nowLive.id, nowLive.definition); } catch { hNow = null; }
-      if (hNow !== plan.before_hash) {
+      if (d.edited) {
         throw new ApplyRefused(`'${plan.component.name}' was edited while the approval was waiting (its definition no longer matches the snapshot). Nothing was written; make a new plan.`, 'snapshot_moved');
       }
-    }
+      return r;
+    };
+    let nowLive = null;
+    if (live) nowLive = sameFlow(readComponent(dv, set, plan.component.id));
     // Who owns the connection references is read from the definition this write leaves in place: the one it sends
     // (create, update) or the flow as just re-read (on, off).
     const cdNow = JSON.parse((written || nowLive.definition).clientdata || '{}');
     actAs = actAsNow(dv, plan, { runs_as: runsAs(dv, cdNow) }, me, access, true);
+    // The token minted above (the one fixed WhoAmI read, sent as the app, after the approval) must read as the flow
+    // writer's application user just re-read; a token for anyone else writes nothing.
+    if (String((who && who.UserId) || '').toLowerCase() !== actAs.writer.id) {
+      // The answer's UserId is printed only when it is GUID-shaped (round 4 F1): whatever else came back stays out of the
+      // refusal, its event and stdout.
+      const said = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(String((who && who.UserId) || '')) ? who.UserId : 'not a user id';
+      throw new ApplyRefused(`the flow writer's sign-in reads as Dataverse user ${said}, not ${actAs.writer.name} (${actAs.writer.id}). Nothing was written.`, 'flowwriter_unavailable');
+    }
+    // Its definition LAST, re-read right before the write (round-2 review F1; 11/30 rounds 1-2 F1/F8/F9): an on / off
+    // goes with If-Match *, so a definition saved while the prompt was open, during the sign-in or during the reads
+    // above would otherwise be turned on by the flow writer without the person having seen it. What is left is the
+    // moment between this read and the PATCH; the read-back below runs the same comparator around it.
+    if (live) sameFlow(readComponent(dv, set, plan.component.id));
   }
-  const behalf = actAs ? { behalf: actAs.object_id } : {};
+  const via = actAs ? VIA : {};
 
   // The one write, then publish (views, forms, sitemaps), then the read-back.
   // `sent_fields` (1.11.31, the 1.11.30 review's F4 in general): the fields this update actually sent, so a later revert
@@ -2917,7 +3060,7 @@ async function applyComponent(plan, deps, { id, file, fs }) {
           row.new_solution = plan.solution.uniquename;
           row.notes.push(`created the solution ${solutionText(plan.solution)}`);
         }
-        const res = dv.create(set, body, { solution: plan.solution.uniquename, ...behalf });
+        const res = dv.create(set, body, { solution: plan.solution.uniquename });
         rid = String(res[SETS[set].id] || '').toLowerCase();
         if (!rid) throw new Error('the new component id did not come back');
         row.id = rid;
@@ -2927,10 +3070,12 @@ async function applyComponent(plan, deps, { id, file, fs }) {
         // R-1253 (11/11/26): the platform's own turn-off re-registers the trigger subscription and moves the flow's
         // version before the If-Match check, so every off of an ON flow was refused and the flow stayed on. A state
         // change (on / off) is idempotent and its definition, state and owner were checked before the prompt (and,
-        // for a write as another account, again after it), so it goes
+        // for a write sent as the flow writer, again after it), so it goes
         // with If-Match: * (the row must still exist, any version). Every other write keeps the exact tag.
+        // Sent as the flow writer, the write is an HTTPS request (a Promise), so it is awaited; awaiting a CLI write
+        // (a plain value) changes nothing.
         try {
-          dv.update(set, rid, body, plan.mode === 'on' || plan.mode === 'off' ? '*' : etag, behalf);
+          await dv.update(set, rid, body, plan.mode === 'on' || plan.mode === 'off' ? '*' : etag, via);
         } catch (e1) {
           // R-1309 (11/16/26): Dataverse refused the exact tag on a flow update though nothing had moved (version,
           // definition and modifiedon all unchanged; F-1032 on 10/22 the same). Only when a fresh read proves nothing
@@ -2940,7 +3085,7 @@ async function applyComponent(plan, deps, { id, file, fs }) {
           // The note goes on only once the retry's outcome is known (review F2, 11/16): never "written" ahead of a
           // retry that is then refused or times out.
           try {
-            dv.update(set, rid, body, '*', behalf);
+            await dv.update(set, rid, body, '*', via);
           } catch (e2) {
             if (e2 && typeof e2 === 'object' && !isTimeout(e2)) e2.retryRefused = true;
             else row.notes.push('Dataverse refused the version check although nothing had moved, so the same change was sent once more without it; that second request timed out on this computer (the outcome says whether it landed).');
@@ -2968,8 +3113,17 @@ async function applyComponent(plan, deps, { id, file, fs }) {
     }
   } catch (e) {
     // Power Automate's own words are kept after ours (act-as live test 11/23/26, F-1569): its message names the caller
-    // object id it judged, the one fact that says whether an on-behalf-of write reached its check as the account.
-    if (!wrote && isConnectionRefusal(e)) row.outcome = `refused: ${connectionRefusalText(view)} Power Automate said: ${paWords(e)}`;
+    // object id it judged, the one fact that says whose token reached its check (the flow writer's, or the person's).
+    if (!wrote && isConnectionRefusal(e)) {
+      row.outcome = `refused: ${connectionRefusalText(view)} Power Automate said: ${paWords(e)}`;
+      // A flow UPDATE: the trigger subscription is compared as on the version-conflict path below (round 4 F10): the
+      // platform may re-register a trigger and then refuse. Whether it does before a connection refusal is unmeasured.
+      if (flowUpdate) {
+        const subAfter = subscriptionStamp(dv, rid);
+        if (subBefore === null || subAfter === null) row.outcome = `${row.outcome.replace('Nothing changed. ', 'Nothing was saved to its definition. ')} The trigger subscription could not be read, so it is NOT KNOWN whether the live trigger changed: check it in the designer.`;
+        else if (subAfter !== subBefore) row.outcome = `failed: PARTLY WRITTEN: Power Automate refused the write, but the live trigger changed (the platform re-registered it first). Turn the flow off, re-plan the update on the off flow, then turn it on. Power Automate said: ${paWords(e)}`;
+      }
+    }
     else if (!wrote && e && e.retryRefused) {
       // R-1309: the retry without the version check was refused too. Never "the component changed" (it had not).
       const subAfter = subscriptionStamp(dv, rid);
@@ -2988,16 +3142,16 @@ async function applyComponent(plan, deps, { id, file, fs }) {
     } else if (!wrote && e && e.code === '0x80060882') row.outcome = 'failed: the component changed between the check and the write; nothing was written to it';
     // The write went through and only what came after it failed (1.11.30 review F5): never "failed", as for records.
     else if (wrote) {
-      // Written as another account: whose name the flow carries is still read (round-2 review F2), so the outcome says
-      // whether the write landed as that account even when the rest of the read-back failed.
-      let asText = '';
+      // Sent as the flow writer: whose name the flow carries is still read (round-2 review F2), so the outcome says
+      // whether the write landed as the app even when the rest of the read-back failed.
+      let asLine = '';
       if (actAs && !row.written_as) {
         try {
           const p = landedAs(dv, plan.mode, rid, actAs, me, row);
-          asText = p.length ? `; and ${p.join('; ')}` : `; it did read back written as ${actAs.name}`;
-        } catch { asText = ''; }
+          asLine = p.length ? `; and ${p.join('; ')}` : `; it did read back written as ${actAs.writer.name}`;
+        } catch { asLine = ''; }
       }
-      row.outcome = `read-back failed: the write went through but '${view.component.name}' could not be read back: ${e.message}${asText}. Read it before doing anything else`;
+      row.outcome = `read-back failed: the write went through but '${view.component.name}' could not be read back: ${e.message}${asLine}. Read it before doing anything else`;
     }
     else row.outcome = `failed: ${e.message}`;
     if (!wrote && row.new_solution) row.notes.push(`the solution '${plan.solution.name}' (${plan.solution.uniquename}) was created and stays (empty); plan again into it, or remove it in the maker portal`);
@@ -3005,8 +3159,18 @@ async function applyComponent(plan, deps, { id, file, fs }) {
     try { row.after = wrote ? stateOf(readComponent(dv, set, rid)) : stateOf(live); } catch { row.after = null; }
   }
   fs.rmSync(file, { force: true });
+  // Words apply adds are bounded (C2 review 11/30 round 5 F1: a 12,000-character error kept whole in a note pushed an
+  // admitted entry over one Write Log row, which then dropped its before-state). With these caps the plan's
+  // ENTRY_HEADROOM always covers them: never more than NOTE_CAP characters a note, NOTES_MAX notes, OUTCOME_CAP an outcome.
+  row.notes = capNotes(row.notes);
+  row.outcome = capText(row.outcome, OUTCOME_CAP);
   const ok = row.outcome === 'written';
   const outcome = ok ? 'applied' : 'applied with problems';
+  // Then MEASURED, never trusted to arithmetic (round 5 review): if the entry still exceeds one Write Log row, apply's
+  // own words shrink further until it fits, so the before-state (the restore point) is never the part that is dropped.
+  const entryFits = () => entryText({ ...base, outcome, rows: [row] }).length <= MAX_ENTRY;
+  if (!entryFits()) { row.notes = row.notes.map((n) => capText(n, 150)); row.outcome = capText(row.outcome, 400); }
+  if (!entryFits()) { row.notes = row.notes.length ? ['notes cut to fit the log row'] : []; row.outcome = capText(row.outcome, 120); }
   return { entry: { ...base, outcome, rows: [row] }, outcome, person: me, dv, written: ok ? 1 : 0, rows: [row], left_out: [] };
 
   // Publish (views, forms, sitemaps, web resources, dashboards), then the read-back. Hoisted; runs inside the try above.
@@ -3087,6 +3251,10 @@ async function planComponentRevert(dv, entry, ctx) {
     // Only if the component still holds exactly what that plan wrote; else it moved and a revert would
     // overwrite someone's later change.
     job.mode = 'update';
+    // An entry trimmed to fit one Write Log row keeps no before-state (round 4 F2): refused in words, never a crash.
+    if (!row.before || !row.before.definition || !row.after || !row.after.definition) {
+      throw new PlanRefused([`that log entry kept no ${!row.before || !row.before.definition ? 'before' : 'after'}-state (it was trimmed to fit one Write Log row), so there is nothing to restore from; nothing is undone`], 'nothing_to_undo');
+    }
     job.snapshot_hash = hashDef(set, row.id, row.after.definition);
     // Only the fields that plan SENT go back (1.11.31, the 1.11.30 review's F4 in general): `after` is the whole re-read
     // definition and may hold another writer's edit of an unsent field, read back in the same moment, which the
@@ -3132,6 +3300,12 @@ async function planComponentRevert(dv, entry, ctx) {
     throw new PlanRefused([`unknown component action "${entry.action}"`], 'engine_bug');
   }
   job.intent = { verb: job.mode, component: noun, name: live.name };
+  // Undo travels the route the change went (11/23/26): a flow change sent as the flow writer is undone as the flow
+  // writer, with every check of a new plan (admin, the service and flowwriter rows, this computer's settings). Only an
+  // entry that says so (`requested_as.via`) does; one from the 11/19 on-behalf-of slice has no `via` and is undone as
+  // the person, as that slice's prompt said.
+  const ra = entry.requested_as;
+  if (set === 'workflows' && obj(ra) && ra.via === ACT_AS && ACT_AS_MODES.has(job.mode)) job.act_as = ACT_AS;
   return planCore(dv, job, ctx, { revertOf: entry.plan_id });
 }
 
@@ -3140,5 +3314,5 @@ module.exports = {
   readSnapshot, parseXml, formFields, diffFlow, diffView, diffForm, diffSitemap, diffComponent, carryConcurrency, flowConnections,
   needFor, severityFor, SETS, MAX_ENTRY, sameChange, sectionContent, createBody, TOOLKIT_TABLES,
   flowSecrets, actionFacts, stepPower, triggerPower, viewHooks, formHooks, markupPower, planShapeProblems, bodyFor, connectionRefusalText,
-  actAsTarget, landedAs,
+  actAsTarget, flowWriterTarget, flowWriterRoute, landedAs, ACT_AS,
 };
