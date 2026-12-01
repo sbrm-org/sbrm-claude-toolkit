@@ -1,7 +1,8 @@
 'use strict';
 // The closed-year guard inside plan and apply (DESIGN.md §8d). The fake's contacts stand in for gifts:
 // envs.json-style config guards `contacts` on `sbrm_bookdate` (date only, user local, as the real book date).
-// Dates are computed from TODAY so the tests never go stale across a Dec 1.
+// Since 12/1/26 the lock is DECLARED (the fake's sbrm_ClosedFiscalYears: FY25 closed, FY26 open by default), so the
+// dates are fixed; a test that sets dv.fyLock between plan and apply is "Dylan declared the lock in between".
 const test = require('node:test');
 const assert = require('node:assert/strict');
 const fs = require('fs');
@@ -15,17 +16,18 @@ const { validateJob } = require('../lib/contract');
 const { planJob, PlanRefused } = require('../lib/resolve');
 const { savePlan } = require('../lib/store');
 const { applyPlan } = require('../lib/apply');
-const { closedThrough } = require('../lib/closedyear');
 const { fakeDv, IDS, ACCESS } = require('./fake');
 
 const ENVS = { donorapp: { host: 'https://example.invalid', name: 'Donor App', closed_year: { contacts: 'sbrm_bookdate' } } };
 
-// A date in the last CLOSED fiscal year, and one in the current OPEN year, both as stored (07:00Z).
-const closedThru = closedThrough(new Date());           // e.g. 2025-09-30
+// A date in the last CLOSED fiscal year (FY25), and one in the OPEN year (FY26), both as stored (07:00Z).
+const closedThru = '2025-09-30';
 const CLOSED = `${closedThru}T07:00:00Z`;
-const openYear = Number(closedThru.slice(0, 4));
+const openYear = 2025;
 const OPEN = `${openYear}-10-02T07:00:00Z`;             // the day after open-from
 const OPEN2 = `${openYear}-10-03T07:00:00Z`;
+// A declared FY26 lock (day-only form, still accepted when read; a NEW lock is written as an exact instant).
+const DECLARE_FY26 = '{"closed_through": "2026-09-30", "locked_on": {"FY26": "2026-12-14"}}';
 
 function job(raw) {
   const fields = [...new Set(raw.rows.flatMap((r) => Object.keys(r.body)))].sort();
@@ -86,29 +88,73 @@ test('a table that is not guarded is untouched by the rule', () => {
   assert.equal(p.closed_year_column, null);
 });
 
-test('APPLY re-checks: a plan made Nov 30 and applied Dec 1 is caught when the year closes overnight', () => {
+test('the date alone never closes a year: a plan applied after Dec 1 still goes ahead (Dylan 12/1/26)', () => {
   const dv = fakeDv();
   dv.touch('contacts', IDS.bob, { sbrm_bookdate: OPEN });
   const p = plan(dv, { mode: 'update', rows: [{ name: 'Bob Sample', id: IDS.bob, body: { sbrm_bookdate: OPEN2 } }] });
-  // OPEN is in the fiscal year ending 9/30/(openYear+1); it locks Dec 1 of openYear+1.
-  const nov30 = new Date(openYear + 1, 10, 30, 20, 0);
-  const dec1 = new Date(openYear + 1, 11, 1, 10, 0);
-  const { id } = savePlan(p, { now: nov30 });
+  const { id } = savePlan(p, { now: new Date(2026, 11, 2, 9, 0) });
+  const res = applyPlan(id, { access: ACCESS, connect: () => dv, confirm: () => ({ approved: true }), now: new Date(2026, 11, 2, 9, 5) });
+  assert.equal(res.outcome, 'applied');
+  assert.equal(dv.data.contacts[IDS.bob].sbrm_bookdate, OPEN2);
+});
+
+test('APPLY re-checks: a lock Dylan declares between plan and apply is caught', () => {
+  const dv = fakeDv();
+  dv.touch('contacts', IDS.bob, { sbrm_bookdate: OPEN });
+  const p = plan(dv, { mode: 'update', rows: [{ name: 'Bob Sample', id: IDS.bob, body: { sbrm_bookdate: OPEN2 } }] });
+  const { id } = savePlan(p);
+  dv.fyLock = DECLARE_FY26;
   const asked = () => { throw new Error('no pop-up: every row left out'); };
-  assert.throws(() => applyPlan(id, { access: ACCESS, connect: () => dv, confirm: asked, now: dec1 }), /every row changed since the plan[\s\S]*closed fiscal year/);
+  assert.throws(() => applyPlan(id, { access: ACCESS, connect: () => dv, confirm: asked }), /every row changed since the plan[\s\S]*closed fiscal year/);
   assert.equal(dv.data.contacts[IDS.bob].sbrm_bookdate, OPEN, 'nothing written');
 });
 
-test('APPLY re-checks the NEW date too: a move into the year that closed overnight is caught', () => {
+test('APPLY re-checks the NEW date too: a move into the year just declared locked is caught', () => {
   const dv = fakeDv();
   const nextYearDate = `${openYear + 1}-10-02T07:00:00Z`; // in the fiscal year AFTER the one that locks
   dv.touch('contacts', IDS.bob, { sbrm_bookdate: nextYearDate });
   const p = plan(dv, { mode: 'update', rows: [{ name: 'Bob Sample', id: IDS.bob, body: { sbrm_bookdate: OPEN2 } }] });
-  const { id } = savePlan(p, { now: new Date(openYear + 1, 10, 30, 20, 0) });
+  const { id } = savePlan(p);
+  dv.fyLock = DECLARE_FY26;
   const asked = () => { throw new Error('no pop-up: every row left out'); };
-  assert.throws(() => applyPlan(id, { access: ACCESS, connect: () => dv, confirm: asked, now: new Date(openYear + 1, 11, 1, 10, 0) }),
-    /the new book date is in a closed fiscal year/);
+  assert.throws(() => applyPlan(id, { access: ACCESS, connect: () => dv, confirm: asked }), /the new book date is in a closed fiscal year/);
   assert.equal(dv.data.contacts[IDS.bob].sbrm_bookdate, nextYearDate, 'nothing written');
+});
+
+test('a lock declared WHILE the approval prompt is open stops the apply before any write (review F8)', () => {
+  const dv = fakeDv();
+  dv.touch('contacts', IDS.bob, { sbrm_bookdate: OPEN, address1_city: 'Before' });
+  const p = plan(dv, { mode: 'update', rows: [{ name: 'Bob Sample', id: IDS.bob, body: { address1_city: 'X' } }] });
+  const { id } = savePlan(p);
+  const declaresDuringPrompt = () => { dv.fyLock = DECLARE_FY26; return { approved: true }; };
+  assert.throws(() => applyPlan(id, { access: ACCESS, connect: () => dv, confirm: declaresDuringPrompt }),
+    (e) => e.code === 'closed_year_changed' && /changed while this was waiting for approval/.test(e.message));
+  assert.equal(dv.data.contacts[IDS.bob].address1_city, 'Before', 'nothing written');
+});
+
+test('FAIL CLOSED: no readable lock refuses the plan, and the apply', () => {
+  const dv = fakeDv();
+  dv.touch('contacts', IDS.bob, { sbrm_bookdate: OPEN, address1_city: 'Before' });
+  dv.fyLockMissing = true;
+  assert.throws(() => plan(dv, { mode: 'update', rows: [{ name: 'Bob Sample', id: IDS.bob, body: { address1_city: 'X' } }] }),
+    (e) => e instanceof PlanRefused && e.code === 'closed_year_unavailable' && /sbrm_ClosedFiscalYears/.test(e.message));
+  dv.fyLockMissing = false;
+  const p = plan(dv, { mode: 'update', rows: [{ name: 'Bob Sample', id: IDS.bob, body: { address1_city: 'X' } }] });
+  const { id } = savePlan(p);
+  dv.fyLock = 'not json';
+  assert.throws(() => applyPlan(id, { access: ACCESS, connect: () => dv, confirm: () => { throw new Error('no prompt'); } }),
+    (e) => e.code === 'closed_year_unavailable');
+  assert.equal(dv.data.contacts[IDS.bob].address1_city, 'Before', 'nothing written');
+});
+
+test('an unguarded table never reads the lock', () => {
+  const dv = fakeDv();
+  dv.fyLockUnreadable = true;
+  const env = { donorapp: { host: 'h', name: 'Donor App' } };
+  const res = validateJob({ contract: 'sbrm-dv-job/1', kind: 'rows', env: 'donorapp', table: 'contacts', mode: 'update', source: 't', reason: 'T.',
+    intent: { verb: 'update', count: 1, table: 'contacts', fields: ['address1_city'] },
+    rows: [{ name: 'Jane Example', id: IDS.jane, body: { address1_city: 'X' } }] }, { envs: env });
+  assert.equal(planJob(dv, res.job, { envs: env, access: ACCESS }).rows.length, 1);
 });
 
 // The late-entry exception (Dylan 10/8/26): a gift CREATED after its book date's fiscal year locked was never
@@ -143,13 +189,14 @@ test('late entry is NARROW: created before the lock, another column, a closed ne
   assert.throws(() => plan(dv, { mode: 'update', rows: [{ name: 'Jane Example', id: IDS.jane, body: { sbrm_bookdate: OPEN } }] }), /closed fiscal year/);
 });
 
-test('late entry at APPLY: the recheck honours it, and still refuses a new date that closed overnight', () => {
+test('late entry at APPLY: the recheck honours it, and still refuses a new date in a year declared locked since', () => {
   const dv = fakeDv();
   dv.touch('contacts', IDS.jane, { sbrm_bookdate: CLOSED, createdon: LOCKED_AT });
   const p = plan(dv, { mode: 'update', rows: [{ name: 'Jane Example', id: IDS.jane, body: { sbrm_bookdate: OPEN } }] });
-  // OPEN's own year locks Dec 1 of openYear+1: a plan made Nov 30 and applied Dec 1 is caught.
-  const { id } = savePlan(p, { now: new Date(openYear + 1, 10, 30, 20, 0) });
-  assert.throws(() => applyPlan(id, { access: ACCESS, connect: () => dv, confirm: () => { throw new Error('no prompt'); }, now: new Date(openYear + 1, 11, 1, 10, 0) }),
+  // OPEN's own year (FY26) is declared locked between plan and apply: the move lands in a closed year, caught.
+  const { id } = savePlan(p);
+  dv.fyLock = DECLARE_FY26;
+  assert.throws(() => applyPlan(id, { access: ACCESS, connect: () => dv, confirm: () => { throw new Error('no prompt'); } }),
     /closed fiscal year/);
   assert.equal(dv.data.contacts[IDS.jane].sbrm_bookdate, CLOSED, 'nothing written');
 });

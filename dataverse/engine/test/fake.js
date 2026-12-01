@@ -297,6 +297,16 @@ function fakeDv({ email = 'dgross@example.org', dupHits = [], userId = IDS.me, i
       if ((m = /^EntityDefinitions\(LogicalName='([^']+)'\)\/OneToManyRelationships/.exec(p))) return { value: ONE_TO_MANY[m[1]] || [] };
       if ((m = /^EntityDefinitions\(LogicalName='([^']+)'\)\/ManyToManyRelationships/.exec(p))) return { value: MANY_TO_MANY[m[1]] || [] };
       if ((m = /^EntityDefinitions\(LogicalName='([^']+)'\)/.exec(p))) return ENTITIES[m[1]];
+      // The declared closed-year lock (lib/closedyear.js, Dylan 12/1/26): dv.fyLock is the raw value (default: FY25
+      // closed, FY26 open); dv.fyLockMissing = no definition; dv.fyLockUnreadable = the read fails.
+      if (/^environmentvariabledefinitions\?\$select=defaultvalue&\$filter=/.test(p)) {
+        // Only the lock's own schemaname is answered (review F30: the fake answered any filter).
+        if (!decodeURIComponent(p).includes("schemaname eq 'sbrm_ClosedFiscalYears'")) return { value: [] };
+        if (dv.fyLockUnreadable) throw new DataverseError('Principal user is missing prvReadEnvironmentVariableDefinition privilege');
+        if (dv.fyLockMissing) return { value: [] };
+        const raw = dv.fyLock === undefined ? '{"closed_through": "2025-09-30", "locked_on": {}}' : dv.fyLock;
+        return { value: [{ defaultvalue: null, environmentvariabledefinition_environmentvariablevalue: [{ value: raw }] }] };
+      }
       // The Write Access table (lib/access.js): every active row, or unreadable on request.
       if ((m = /^sbrm_dataversewriteaccesses\?\$select=[^&]+&\$filter=(.*)$/.exec(p))) {
         if (dv.accessUnreadable) throw new DataverseError("Principal user is missing prvReadsbrm_dataversewriteaccess privilege");

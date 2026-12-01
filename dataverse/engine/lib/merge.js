@@ -211,11 +211,20 @@ function childCount(inv) {
 }
 
 // Closed-year gifts among the children (they change donor; amount, date and GL do not).
-function closedYearChildren(dv, envInfo, inv, today = new Date()) {
+function closedYearChildren(dv, envInfo, inv) {
   let n = 0;
+  let today = null; // the declared lock (lib/closedyear.js), read once, only when a guarded child set is present
   for (const c of Object.values(inv)) {
     const col = closedYear.guardFor(envInfo, c.set);
     if (!col) continue;
+    if (!today) {
+      // Refused like any plan (review F15): the merge carve-out moves closed-year gifts, but the count shown in the
+      // approval needs the lock. Apply does not re-read it: the move is allowed whatever the lock says (review F5).
+      try { today = closedYear.load(dv); } catch (e) {
+        if (e instanceof closedYear.ClosedYearUnavailable) throw new PlanRefused([e.message], e.reason);
+        throw e;
+      }
+    }
     for (let i = 0; i < c.ids.length; i += 50) {
       const chunk = c.ids.slice(i, i + 50);
       const f = encodeURIComponent(chunk.map((x) => `${c.pk} eq ${x}`).join(' or '));
@@ -312,7 +321,7 @@ async function planMerge(dv, job, { envs, access, warnRows, now = new Date() }) 
       keep_before: keepBefore, duplicate_before: dupRec,
       inventory: inv.found, unreadable: inv.unreadable,
       children: childCount(inv.found),
-      closed_year_children: closedYearChildren(dv, envInfo, inv.found, now),
+      closed_year_children: closedYearChildren(dv, envInfo, inv.found),
       content,
       fill_labels: Object.keys(content).filter((c) => c !== 'description').map((c) => table.attrs.get(c).label),
     });
