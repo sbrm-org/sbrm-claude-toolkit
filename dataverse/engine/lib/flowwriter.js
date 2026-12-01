@@ -415,4 +415,21 @@ function client(host, { config, approval = null, io = IO, env } = {}) {
   };
 }
 
-module.exports = { client, checkRoute, checkClaims, tokenClaims, loadConfig, saveConfig, validConfig, configFile, scrubber, IO, NAME, PWSH, GUID, THUMBPRINT };
+// This computer's flow writer, for the health check (build-out 11/30/26): whether it is set up and when its
+// certificate ends. Reads the stored settings and the PUBLIC certificate only: nothing is signed, no token is asked
+// for, nothing is sent. Returns { set_up: false } | { set_up: true, client, notAfter, days } | { set_up: true, client, error }.
+function status({ config, io = IO, env, nowMs = Date.now() } = {}) {
+  let cfg;
+  try { cfg = config === undefined ? loadConfig({ env }) : config; } catch (e) { return { set_up: true, client: null, error: `its settings could not be read (${String(e && e.message).slice(0, 160)})` }; }
+  if (!cfg) return { set_up: false };
+  const bad = validConfig(cfg);
+  if (bad.length) return { set_up: true, client: null, error: `its settings are damaged (${bad.join('; ')})` };
+  const client = String(cfg.client).toLowerCase();
+  let c;
+  try { c = readCertificate(io, String(cfg.thumbprint).toUpperCase()); } catch (e) { return { set_up: true, client, error: String(e && e.message).slice(0, 300) }; }
+  const t = Date.parse(c.notAfter);
+  if (!Number.isFinite(t)) return { set_up: true, client, error: "its certificate's end date could not be read" };
+  return { set_up: true, client, notAfter: new Date(t).toISOString(), days: Math.floor((t - nowMs) / 86400000) };
+}
+
+module.exports = { client, checkRoute, checkClaims, tokenClaims, loadConfig, saveConfig, validConfig, configFile, scrubber, status, IO, NAME, PWSH, GUID, THUMBPRINT };

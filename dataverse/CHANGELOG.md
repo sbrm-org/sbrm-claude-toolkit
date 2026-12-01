@@ -3,6 +3,30 @@
 One line per release from 1.11.5. Earlier releases are described in their pull requests and squash commits
 (`git log -- dataverse hooks`).
 
+- **1.11.47** (2026-12-01: the flow writer build-out, piece 1: its roles are checked, doctor readiness, the log entry keeps its before-state, two guard sign-in rules)
+  **The flow writer's own roles are checked** (C2 review 11/30 round 3 F8, the code check): the application user's
+  security roles, held directly AND through every team it is in, are read where its row and user are read (plan,
+  before the prompt, after the approval). Never System Administrator (by role template id or name) anywhere. In a dev
+  copy (an environment ANOTHER one names as `dev` in envs.json) anything else passes. Everywhere else every role must
+  be SBRM's own (unmanaged and named "#_ ..."), so Microsoft's System Customizer, any other Microsoft role and a role
+  copied under another name are refused, naming the role and the team. No role at all, a list that cannot be read or
+  runs past one page, and a row without its id, name or managed flag all refuse. Apply is handed `envs`; without it an
+  environment is not a dev copy (fail closed). `whoami <env> --as flowwriter` prints the verdict from the SAME lookup.
+  **`doctor`:** for an admin, one "Flow writer: <app>" line per app that lists a flow writer (that lookup; a read that
+  throws is one failed line) and one "Flow writer certificate" line: a note from 30 days left (the run still passes),
+  a failure in the last 7 days and once ended. A computer not set up is a note. New `flowwriter.status()` reads the
+  settings and the public certificate only.
+  **The log entry always keeps its before-state** (all component changes; replaces 1.11.46's fixed caps): an entry
+  that fits one Write Log row is logged whole. One that does not gives up apply's own words first, cut from the middle
+  so an outcome's last words survive, and then the AFTER definition, replaced by its hash (`definition_hash`); the
+  before definition, the restore point, is never what is dropped. A revert accepts that hash.
+  **Guard:** `dataverse auth select` (it switches the saved sign-in for the whole machine, in shell or list form) and
+  `dataverse auth create` with an app's or a typed credential are refused, options judged word by word; the person's
+  own browser or device-code sign-in passes. A blocked `auth` call is no longer described as "which writes to
+  Dataverse". The list form also knows the Windows `.cmd` shim. 18 self-test cases; `replay_shadow.js --allowed` 573 rows, 0 newly stopped.
+  Tests in `component_act_as.test.js`, `health.test.js`, `flowwriter.test.js`, `guard_next.test.js`; C2 review
+  (`reviews/2026-11-30_flowwriter_buildout`, 22 findings) + a narrow round 2; `mutate_2026_11_30_flowwriter_buildout.js`
+  42 of 42, `mutate_2026_11_30_flowwriter_r4.js` 37 of 37, `mutate_flowwriter_t3.js` 14 of 14.
 - **1.11.46** (2026-11-30: the SBRM Toolkit Flow Writer, Donor App Dev only until its live tests pass)
   **The on-behalf-of act-as slice comes out** (`#6j4fhFCPRFRMRPrr`): Power Automate judged the signed-in token, not the
   `CallerObjectId` user (F-1572), so `write.js` `behalfHeader` and the `CallerObjectId` header are gone and a job still

@@ -200,6 +200,16 @@ function scanAnywhere(text) {
   return null;
 }
 
+// `auth create` options that sign in as something other than the person in their browser (CLI 1.0.x `auth create
+// --help`, read 11/30/26): an app (service principal) by secret or certificate, a managed or federated identity, or a
+// username and password typed on the line. Long and short forms, any case, with a space or "=" after.
+// Judged WORD BY WORD (build-out review F11): a quoted value such as a profile named "donor -p" is one word and is
+// never read as an option.
+const AUTH_NOT_THE_PERSON = /^(?:--applicationid|-id|--clientsecret|-cs|--certificatediskpath|-cdp|--certificatepassword|-cp|--managedidentity|-mi|--githubfederated|-ghf|--azuredevopsfederated|-adof|--username|-un|--password|-p)(?:=.*)?$/i;
+
+// The words after a CLI verdict (build-out 11/30/26): an `auth` verdict is a sign-in or the raw token, not a write.
+const cliWhy = (v) => (/"auth[ "]/.test(String(v)) ? `${v}: the raw token, a switch of the saved sign-in for the whole machine, or a sign-in that is not the person's own in their browser` : `${v}, which writes to Dataverse`);
+
 // The verdict on the CLI's own arguments (past the CLI word): null = a read, else what it would write.
 function judgeCli(words) {
   {
@@ -218,7 +228,12 @@ function judgeCli(words) {
     let ok;
     if (['org', 'env', 'help'].includes(sub)) ok = true;
     // A session never needs the raw bearer token: with it any HTTP tool writes around the approval.
-    else if (sub === 'auth') ok = !['token', 'get-token', 'access-token'].includes(sub2);
+    // Nor a sign-in that is not the person's own (flow writer build-out, 11/30/26; flow_writer/PLAN.md "Guard"):
+    // `auth select` switches the saved sign-in for the WHOLE machine (every later CLI call, in every session and the
+    // read connections, would go as that profile), and `auth create` with an app's or a typed credential would make
+    // such a profile (a service principal, a certificate, a managed or federated identity, a password on the line).
+    // The person's own browser or device-code sign-in (`auth create --environment <url>`) stays as it was.
+    else if (sub === 'auth') ok = !['token', 'get-token', 'access-token', 'select'].includes(sub2) && !(sub2 === 'create' && words.slice(i + 2).some((w) => AUTH_NOT_THE_PERSON.test(w)));
     else if (sub === 'data') ok = ['query', 'get', 'count', 'describe', '--help', '-h', ''].includes(sub2); // describe: a read, new in 1.0.81
     else if (sub === 'api' && sub2 === 'request') {
       const method = after.match(/(?:--method|-X)(?:\s+|=)["']?([A-Za-z]+)/);
@@ -287,8 +302,12 @@ const OTHER_DV_WRITERS = /\b(?:Set|New|Remove|Update|Add|Import|Publish|Merge|In
 // The Dataverse CLI called with its arguments as a LIST (Python subprocess, Node execFile/spawn), where the
 // words are quoted and comma-separated, so the shell-shaped CLI rule never matches (10/7 review). Any
 // list-form call naming the CLI with a write method, a body or a data write verb is blocked.
-const CLI_LIST = /['"`]dataverse(?:cli)?(?:\.exe)?['"`]\s*,/i;
-const LIST_WRITE = /['"`](?:--method|-X)['"`]\s*,\s*['"`](?:POST|PATCH|PUT|DELETE|MERGE)['"`]|['"`]--body(?:-file)?['"`]|['"`](?:create|update|upsert|delete|upload|associate|disassociate)['"`]/i;
+// `.cmd` too (build-out review round 2 F1): the npm shim's name on Windows. A full PATH to the CLI is not matched on
+// purpose: any quoted path ending in the word (this toolkit's own folder is one) would then read as the CLI.
+const CLI_LIST = /['"`]dataverse(?:cli)?(?:\.exe|\.cmd)?['"`]\s*,/i;
+// `'auth', 'select'` (build-out review F1/F18): the machine-wide profile switch in list form. A list-form `auth create`
+// was already stopped by 'create'.
+const LIST_WRITE = /['"`](?:--method|-X)['"`]\s*,\s*['"`](?:POST|PATCH|PUT|DELETE|MERGE)['"`]|['"`]--body(?:-file)?['"`]|['"`](?:create|update|upsert|delete|upload|associate|disassociate)['"`]|['"`]auth['"`]\s*,\s*['"`](?:select|token|get-token|access-token)['"`]/i;
 
 // ---------- 4. keystroke / click injection (the QBO guard's rule D, same spelling trick) ----------
 //
@@ -1001,7 +1020,7 @@ function shellVerdict(text, cwd = null) {
   const sp = storeOrPluginVerdict(segs);
   if (sp) return sp;
   const cli = cliVerdict(text.replace(HARMLESS_REDIRECT, ' ')); // raw: its heredoc bodies are found by line
-  if (cli) return `${cli}, which writes to Dataverse`;
+  if (cli) return cliWhy(cli);
   if (CLI_LIST.test(rest) && LIST_WRITE.test(rest)) return "the Dataverse CLI's write side, called with a list of arguments";
   if (ENGINE_INTERNALS.test(rest)) return "code that reaches the engine's write side directly (it would skip the approval)";
   if (targetsDataverse(text.replace(HARMLESS_REDIRECT, ' '), { shell: true })) return 'a raw writing HTTP call at Dataverse';
@@ -1330,6 +1349,26 @@ function selftestCases() {
     ['CLI: through npx', B(J('npx @microsoft/dataverse data cre', 'ate contact x')), true],
     ['CLI: the raw bearer token', B(J('dataverse auth to', 'ken --environment https://x.crm.dynamics.com')), true],
     ['CLI: sign-in and profiles are fine (setup)', B('dataverse auth create --environment https://sbrmdonorapp.crm.dynamics.com && dataverse auth list'), false],
+    // Flow writer build-out (11/30/26): a sign-in that is not the person's own, and the machine-wide profile switch.
+    ['CLI: switching the saved sign-in for the whole machine', B(J('dataverse auth sel', 'ect --name flowwriter')), true],
+    ['CLI: a sign-in as an app by client secret', B(J('dataverse auth cre', 'ate --applicationId eaa26ed7-a83f-4676-92ad-620a9c6081dc --clientSecret x --tenant 51209416-b22d-4366-87a3-9d852170b10f')), true],
+    ['CLI: a sign-in as an app, "=" form', B(J('dataverse auth cre', 'ate --environment https://x.crm.dynamics.com --applicationId=eaa26ed7')), true],
+    ['CLI: a sign-in with a certificate file, short flags', B(J('dataverse auth cre', 'ate -id eaa26ed7 -cdp C:/k.pfx -t 51209416')), true],
+    ['CLI: a sign-in with a password typed on the line', B(J('dataverse auth cre', 'ate -un someone@example.org -p x --environment https://x.crm.dynamics.com')), true],
+    ['CLI: a managed identity sign-in', B(J('dataverse auth cre', 'ate --managedIdentity')), true],
+    ['CLI: a federated sign-in', B(J('dataverse auth cre', 'ate --githubFederated --applicationId eaa26ed7')), true],
+    ['CLI: the person\'s own device-code sign-in with a profile name is fine', B('dataverse auth create --environment https://sbrmdonorapp.crm.dynamics.com --deviceCode --name donorapp'), false],
+    ['CLI: who, list and removing a profile are fine', B('dataverse auth who && dataverse auth list && dataverse auth remove --name old'), false],
+    ['CLI: a profile name that only looks like a flag\'s start is fine', B('dataverse auth create --environment https://x.crm.dynamics.com --name p-id-cs'), false],
+    // Build-out review (F11, F1/F18): options are judged word by word, and the profile switch is caught in list form.
+    ['CLI: a quoted profile name holding a flag-like word is fine', B('dataverse auth create --environment https://x.crm.dynamics.com --name "donor -p"'), false],
+    ['CLI: a quoted app flag is still the flag', B(J('dataverse auth cre', 'ate "--applicationId" eaa26ed7 --clientSecret x')), true],
+    ['CLI in list form: the machine-wide profile switch (node)', B(J("node -e \"require('child_process').execFileSync('dataverse',['auth','sel", "ect','--name','flowwriter'])\"")), true],
+    ['CLI in list form: the machine-wide profile switch (python)', B(J("python -c \"import subprocess; subprocess.run(['dataverse', 'auth', 'sel", "ect', '--name', 'x'])\"")), true],
+    ['CLI in list form: the profile switch through the Windows .cmd shim', B(J("node -e \"require('child_process').execFileSync('dataverse.cmd',['auth','sel", "ect','--name','x'],{shell:true})\"")), true],
+    ['CLI in list form: a data write through the .cmd shim', B(J("node -e \"require('child_process').execFileSync('dataverse.cmd',['data','cre", "ate','contact'],{shell:true})\"")), true],
+    ['a quoted folder path ending in the word, with a write word nearby, is not the CLI', B("python -c \"import subprocess; subprocess.run(['git','-C','C:/repos/toolkit/dataverse','status']); print('create')\""), false],
+    ['CLI in list form: listing profiles is fine', B("python -c \"import subprocess; subprocess.run(['dataverse', 'auth', 'list'])\""), false],
     ['HTTP: curl -d at Dataverse', B(J('curl -H "Authorization: Bearer $T" https://sbrmfedev.crm.dynamics.com/api/data/v9.2/contacts -', 'd \'{}\'')), true],
     ['HTTP: python requests.post at Dataverse', B(J('python -c "import requests; requests.po', 'st(\'https://sbrmhgs.crm.dynamics.com/api/data/v9.2/x\', json={})"')), true],
     ['HTTP: Invoke-RestMethod -Me Patch -Body', B(J('Invoke-RestMethod -Uri https://x.crm.dynamics.com/api/data/v9.2/contacts(1) -Me Pat', 'ch -Body $b'), 'PowerShell'), true],
@@ -1574,7 +1613,7 @@ module.exports = {
   verdict, shellVerdict, writeVerdict, cliVerdict, approvalVerdict, approvalCommand, approvalText, blockMessage, selftestCases, shadow, shadowOld,
   // The layers the next decision model (guard_next.js, 1.11.10) keeps unchanged, and the helpers it shares.
   _internals: {
-    READ_TOOLS, mcpParts, DV_SERVER, DV_WRITE_TOOLS, SHELL_MCP, CODE_MCP, XRM_WRITE, SCREEN_TOOL, targetsDataverse, cliVerdict, judgeCli,
+    READ_TOOLS, mcpParts, DV_SERVER, DV_WRITE_TOOLS, SHELL_MCP, CODE_MCP, XRM_WRITE, SCREEN_TOOL, targetsDataverse, cliVerdict, judgeCli, cliWhy,
     ENGINE_INTERNALS, CLI_LIST, LIST_WRITE, OTHER_DV_WRITERS, MUTATING_HTTP, DV_HOST, shellInjection, injectMatch, isExecFile, EXEC_FILE,
     HIDDEN_CODE, PLUGIN_OFF_SHELL, PLUGIN_OFF_SETTINGS, HOME, HOME_N, norm, real, STORE, PROTECTED_STORE, inProtectedStore, pluginRoot, inPlugin,
     SETTINGS_FILE, HOOKS_OFF, PROMPT_ANSWERER, ENV_DENY, ENV_SAFE, STORE_MOVE, HOME_VARS, homeMoved, storeMoveCode, DV_RELATED, runsClaude,

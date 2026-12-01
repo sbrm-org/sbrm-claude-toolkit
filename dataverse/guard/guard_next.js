@@ -824,7 +824,7 @@ function codeVerdict(code, lang, ctx, env, depth = 0) {
   for (const l of lits) {
     if (l.value === null) continue;
     const v = literalCli(l.value);
-    if (v) return tag(`${v}, which writes to Dataverse`, 'cli-literal');
+    if (v) return tag(I.cliWhy(v), 'cli-literal');
     if (I.KEY_NAMED.test(l.value)) return MSG.keyRead;
     if (/[\\/]|^~/.test(l.value) && /sbrm-dataverse|\.\./i.test(l.value)) {
       const p = resolveText(l.value, ctx);
@@ -1724,7 +1724,7 @@ function shellVerdict(command, cwd = null, shell = 'posix', { ctx = null, depth 
   }
   // per parsed command (H-1081); a line the parser cannot read keeps the whole-text rule
   const cli = cmds ? cliRuns(cmds) : G.cliVerdict(plain);
-  if (cli) return `${cli}, which writes to Dataverse`;
+  if (cli) return I.cliWhy(cli);
   if (I.targetsDataverse(plain, { shell: true })) return MSG.http;
   const inj = I.shellInjection(textIn);
   if (inj) return `keystroke or click injection (approving is the person's alone) [rule: injection; matched: "${inj.token}" in ${inj.where}]`;

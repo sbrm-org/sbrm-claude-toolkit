@@ -124,4 +124,70 @@ function mergeAccessLists(lists) {
   return out;
 }
 
-module.exports = { readAccess, resolveAccess, mergeAccessLists, serviceAccounts, flowWriters, SERVICE_LEVEL, FLOWWRITER_LEVEL, FLOWWRITER_COLUMN, ACCESS_SET, TOOLKIT_SETS, LOG_TABLES, APP_DEFINITION_SETS };
+// ---------- the flow writer's own roles (C2 review 11/30 round 3 F8; built with the build-out) ----------
+// What the flow writer's APPLICATION USER may hold. The app's token can do whatever its roles allow (the accepted
+// residual in flow_writer/PLAN.md), so plan, apply, `whoami --as flowwriter` and `doctor` all read its roles:
+//   - System Administrator: never, anywhere.
+//   - System Customizer: only in a DEV COPY (an environment another one names as its `dev` in envs.json). In every
+//     other environment the app user holds SBRM's narrow role, not Microsoft's broad one.
+//   - no role at all: nothing could be written as it, so it is said plainly.
+// Microsoft's two roles are matched by their role TEMPLATE id (the same in every environment) and by name.
+const BROAD_ROLES = [
+  { name: 'System Administrator', template: '627090ff-40a3-4053-8790-584edc5be201', dev_ok: false },
+  { name: 'System Customizer', template: '119f245c-3cc8-4b62-b31c-d1a046ced15d', dev_ok: true },
+];
+// A dev copy is an environment ANOTHER one names as its `dev` (review F4: naming itself does not count).
+const isDevCopy = (envs, key) => Object.entries(envs || {}).some(([k, e]) => k !== key && e && typeof e === 'object' && e.dev === key);
+const ROLE_ID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+// One page, whole or not at all.
+function roleRows(dv, path, what) {
+  const page = dv.get(path);
+  if (page && page['@odata.nextLink']) throw new Error(`the ${what} list runs past one page; it is read whole or not at all`);
+  if (!page || !Array.isArray(page.value)) throw new Error(`the ${what} list did not read back as a list`);
+  return page.value;
+}
+// The application user's roles: held DIRECTLY and through every TEAM it is in (review F13/F19: a role held through a
+// team counts the same). Read whole or not at all, and every row must carry its id, its name and whether it is
+// managed (review F3/F12: a row missing them is an unreadable answer, never "a role that is not broad").
+// Throws when anything cannot be read. Returns [{ id, name, managed, template, via }] (via: the team's name, or null).
+function flowWriterRoles(dv, userId) {
+  const COLS = 'roleid,name,ismanaged,_roletemplateid_value';
+  const norm = (r, via) => {
+    const id = String((r && r.roleid) || '').toLowerCase();
+    const name = String((r && r.name) || '').trim();
+    if (!ROLE_ID.test(id) || !name || typeof r.ismanaged !== 'boolean') throw new Error('a role came back without its id, its name or whether it is managed');
+    return { id, name, managed: r.ismanaged, template: r._roletemplateid_value ? String(r._roletemplateid_value).toLowerCase() : null, via };
+  };
+  const out = roleRows(dv, `systemusers(${userId})/systemuserroles_association?$select=${COLS}`, 'role').map((r) => norm(r, null));
+  for (const t of roleRows(dv, `systemusers(${userId})/teammembership_association?$select=teamid,name`, 'team')) {
+    const tid = String((t && t.teamid) || '').toLowerCase();
+    if (!ROLE_ID.test(tid)) throw new Error('a team came back without its id');
+    for (const r of roleRows(dv, `teams(${tid})/teamroles_association?$select=${COLS}`, 'team role')) out.push(norm(r, String(t.name || tid)));
+  }
+  return out.sort((a, b) => a.name.localeCompare(b.name) || String(a.via || '').localeCompare(String(b.via || '')));
+}
+const roleLabel = (r) => `${r.name}${r.via ? ` (through the team ${r.via})` : ''}`;
+// null when the roles are acceptable, else the reason in words. `dev`: this environment is a dev copy.
+//   - no role at all: refused.
+//   - System Administrator (by template id or name): refused everywhere.
+//   - outside a dev copy: EVERY role must be SBRM's own (unmanaged and named "#_ ..."), so Microsoft's System Customizer,
+//     any other Microsoft role, and a role copied under another name are all refused (review F7/F21: an allow-list, not
+//     a list of two names). What an SBRM role's privileges are is not judged here (flow_writer/PLAN.md, the narrow role).
+function flowWriterRoleProblem(roles, { dev = false, appName = 'this app' } = {}) {
+  if (!Array.isArray(roles) || !roles.length) return `the flow writer's application user holds no security role in the ${appName}, so nothing can be written as it. Ask Dylan.`;
+  const broad = (r) => BROAD_ROLES.find((b) => r.template === b.template || String(r.name).trim().toLowerCase() === b.name.toLowerCase());
+  for (const r of roles) {
+    const b = broad(r);
+    if (b && !b.dev_ok) return `the flow writer's application user holds ${b.name}${r.via ? ` (through the team ${r.via})` : ''} in the ${appName}; the flow writer never holds it. Nothing is sent as it. Ask Dylan.`;
+  }
+  if (dev) return null;
+  for (const r of roles) {
+    const b = broad(r);
+    if (b || r.managed !== false || !/^#_ \S/.test(String(r.name))) {
+      return `the flow writer's application user holds ${b ? b.name : `'${r.name}'`}${r.via ? ` (through the team ${r.via})` : ''} in the ${appName}; outside a dev copy it holds only SBRM's own roles (unmanaged, named "#_ ..."). Nothing is sent as it. Ask Dylan.`;
+    }
+  }
+  return null;
+}
+
+module.exports = { readAccess, resolveAccess, mergeAccessLists, serviceAccounts, flowWriters, isDevCopy, flowWriterRoles, flowWriterRoleProblem, roleLabel, BROAD_ROLES, SERVICE_LEVEL, FLOWWRITER_LEVEL, FLOWWRITER_COLUMN, ACCESS_SET, TOOLKIT_SETS, LOG_TABLES, APP_DEFINITION_SETS };

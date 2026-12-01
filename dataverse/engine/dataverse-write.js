@@ -392,8 +392,9 @@ async function applyMergeCmd(run, deps, id, record, file) {
 // Apply an app development plan (DESIGN.md §10). Same shape as a merge apply: the module re-checks, shows
 // the pop-up and writes; this writes the log entry it hands back.
 async function applyAppCmd(run, deps, id, record, file, app) {
-  const { access } = config();
-  const res = await app.apply(record, { access, connect: (host) => connect(run, deps, 'write', host), confirm: deps.confirm }, { id, file, fs });
+  // `envs` rides along (11/30/26): the flow writer's role check needs to know which environments are dev copies.
+  const { access, envs } = config();
+  const res = await app.apply(record, { access, envs, connect: (host) => connect(run, deps, 'write', host), confirm: deps.confirm }, { id, file, fs });
   run.person = res.person;
   const logged = log.writeEntry(res.entry, res.dv);
   run.wroteLog = true;
@@ -669,6 +670,17 @@ async function whoamiFlowWriter(run, deps, env, envs, access) {
       const u = (dv.get(`systemusers?$select=systemuserid,fullname,isdisabled&$filter=${encodeURIComponent(`applicationid eq ${ids[0]}`)}`).value || [])[0];
       const uid = u ? String(u.systemuserid || '').toLowerCase() : '';
       console.log(u ? `  Write Access list: names this app; its application user is ${u.fullname} (${uid})${uid === userId ? ', the same user the token reads as' : `, NOT the user the token reads as (${userId})`}${u.isdisabled ? ', DISABLED' : ''}` : '  Write Access list: names this app, but the app has no application user here');
+      // The SAME lookup plan and apply use (build-out 11/30/26; C2 review round 3 F8; build-out review F20): one
+      // application user, enabled, not the person, and its roles held directly and through teams.
+      if (u && uid) {
+        const { isDevCopy } = require('./lib/access');
+        try {
+          const t = require('./lib/component').flowWriterTarget(dv, resolveAccess(access, dv, env), env, whoAmI(dv), envs[env].name, String(fw.clientId).toLowerCase(), isDevCopy(envs, env));
+          console.log(t.why ? `  !! Plan and apply would refuse: ${t.why}` : `  Security roles (direct and through teams): ${t.roles.join(', ')}; plan and apply accept them`);
+        } catch (e) {
+          console.log(`  Security roles: could not be checked (${String(e && e.message).slice(0, 160)}); plan and apply refuse until they can be`);
+        }
+      }
     }
   } catch (e) {
     console.log(`  Write Access list: could not be read (${String(e.message).slice(0, 160)})`);
@@ -895,6 +907,10 @@ function cmdDoctor(run, deps, args = []) {
   const result = health.doctor({
     envs: checkEnvs, access, apps, cli: deps.cli, connect: conn, io: deps.io(), pin: toolkitConfig().cli_version || null, guard: deps.guard,
     toolkit: deps.toolkitStatus || null,
+    // The flow writer's readiness (build-out 11/30/26): this computer's settings and certificate, and the lookup
+    // plan and apply use. `allEnvs` says which environments are dev copies even when only some are checked.
+    flowWriter: deps.flowWriterHealth || { status: () => require('./lib/flowwriter').status(), target: require('./lib/component').flowWriterTarget },
+    allEnvs: envs,
     used,
     chosen: chosen ? chosen.filter((a) => envs[a]) : null,
     profiles: chosen ? (deps.authList || realAuthList)() : null,

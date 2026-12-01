@@ -587,47 +587,92 @@ test('review 11/30 round 4: one comparator; an owner change AROUND the write is 
     if (moves) assert.match(res.rows[0].outcome, /^failed: PARTLY WRITTEN: Power Automate refused the write, but the live trigger changed/, res.rows[0].outcome);
     else assert.match(res.rows[0].outcome, /^refused: Power Automate refused the write sent as # SBRM Toolkit Flow Writer[\s\S]*Nothing changed\./, res.rows[0].outcome);
   }
-  // round 5 review F1: an unbounded error in a note is cut, so the entry the plan admitted is never trimmed in the log
+  // THE ENTRY FITS ONE WRITE LOG ROW (round 5; build-out review F2/F5/F6/F8/F15). A small entry keeps every word.
   {
     const d7 = dvAs('admin', { off: true });
     const p7 = await C.planComponent(d7, valid(updateJob(d7)), ctx());
     const get = d7.get;
     d7.get = (p, o) => { if (/_modifiedby_value,_modifiedonbehalfby_value/.test(String(p))) throw new Error('x'.repeat(12000)); return get(p, o); };
     const { res } = await applied(p7, d7);
-    const r = res.rows[0];
-    assert.ok(r.notes.length >= 1 && r.notes.every((n) => n.length <= 600), `every note cut to 600: ${r.notes.map((n) => n.length)}`);
-    assert.ok(r.notes.some((n) => /cut to fit the log row/.test(n)));
-    assert.ok(r.outcome.length <= 2000, `outcome cut to 2,000: ${r.outcome.length}`);
-    assert.ok(r.before && r.before.definition, 'the before-state is still on the row');
-    // and an outcome carrying a huge refusal is cut too
-    const d8 = dvAs('admin', { off: true });
-    const p8 = await C.planComponent(d8, valid(updateJob(d8)), ctx());
-    d8.update = async () => { throw new Error(`refused: ${'y'.repeat(12000)}`); };
-    const { res: r8 } = await applied(p8, d8);
-    assert.match(r8.rows[0].outcome, /^failed: [\s\S]*cut to fit the log row\)$/);
-    assert.ok(r8.rows[0].outcome.length <= 2000, `outcome cut to 2,000: ${r8.rows[0].outcome.length}`);
+    assert.ok(res.rows[0].notes.some((n) => n.length > 12000), 'an entry that fits is logged whole: the long note is not cut');
+    assert.doesNotMatch(JSON.stringify(res.rows[0]), /cut to fit the log row/);
+    assert.ok(res.rows[0].before && res.rows[0].before.definition && res.rows[0].after.definition);
   }
-  // round 5 (measured): a flow update admitted just under the plan's line, then applied with a long, quote-heavy error
-  // in a note, still fits ONE Write Log row with its before-state
+  // A flow whose definition is about half a row, so before + after is just under the plan's line.
   {
     const { entryText } = require('../lib/log');
-    const big = (n) => { const cd = flowCd(); cd.properties.definition.actions.Compose_total.inputs = `"q"${'z'.repeat(n)}`; return cd; };
-    const sizeAt = async (n) => {
-      const d = dvAs('admin', { off: true });
-      try { await C.planComponent(d, valid(updateJob(d, { cd: big(n) })), ctx()); return null; } catch (e) { const m = /would be (\d+) characters/.exec(e.message); return m ? Number(m[1]) : null; }
-    };
-    const s0 = await sizeAt(1000000);
-    const s1 = await sizeAt(990000);
-    const per = (s0 - s1) / 10000;
-    const n = 990000 - Math.ceil((s1 - 991000) / per);
-    const d9 = dvAs('admin', { off: true });
-    const p9 = await C.planComponent(d9, valid(updateJob(d9, { cd: big(n) })), ctx());
-    const get = d9.get;
-    d9.get = (p, o) => { if (/_modifiedby_value,_modifiedonbehalfby_value/.test(String(p))) throw new Error('"x":"y",'.repeat(3000)); return get(p, o); };
-    const { res } = await applied(p9, d9);
-    const len = entryText(res.entry).length;
-    assert.ok(len <= C.MAX_ENTRY, `the applied entry fits one Write Log row (${len})`);
-    assert.ok(res.rows[0].before && res.rows[0].before.definition, 'the before-state is on the row');
+    const bigCd = (n) => { const cd = flowCd(); cd.properties.definition.actions.Compose_total.inputs = `"q"${'z'.repeat(n)}`; return JSON.stringify(cd); };
+    const descJob = (dv) => base({ component: { set: 'workflows', id: IDS.flow, name: NAME }, mode: 'update', definition: { description: 'new words' },
+      snapshot_hash: C.snapshot('workflows', dv.data.workflows[IDS.flow]).hash, intent: { verb: 'update', component: 'flow', name: NAME, changed: ['description'] }, act_as: 'flow_writer' });
+    const N = 480000;
+    const start = () => { const dv = dvAs('admin', { off: true }); dv.data.workflows[IDS.flow].clientdata = bigCd(N); return dv; };
+    // (1) apply's own words give way first, cut from the MIDDLE so the last words survive
+    {
+      // a long note: the name read-back fails with a long, quote-heavy error after a write that landed
+      const dv = start();
+      const plan = await C.planComponent(dv, valid(descJob(dv)), ctx());
+      const read = dv.get;
+      dv.get = (p, o) => { if (/_modifiedby_value,_modifiedonbehalfby_value/.test(String(p))) throw new Error(`${'"x":"y",'.repeat(9000)} LAST-WORDS`); return read(p, o); };
+      const { res } = await applied(plan, dv, { envs: ENVS });
+      const row = res.rows[0];
+      assert.ok(entryText(res.entry).length <= C.MAX_ENTRY, `fits (${entryText(res.entry).length})`);
+      assert.ok(row.before && row.before.definition && row.after && row.after.definition, 'both definitions are still on the row: only words were cut');
+      const cut = row.notes.find((n) => /\.\.\. \(cut to fit the log row\) \.\.\./.test(n));
+      assert.ok(cut && cut.length <= 600, 'the long note was cut');
+      assert.match(cut, /LAST-WORDS\)$/, 'from the middle: its last words are kept');
+    }
+    {
+      // a long outcome: the write itself is refused with a long error (the after-state is then the before-state again)
+      const dv = start();
+      const plan = await C.planComponent(dv, valid(descJob(dv)), ctx());
+      dv.update = async () => { throw new Error(`${'"x":"y",'.repeat(9000)} LAST-WORDS`); };
+      const { res } = await applied(plan, dv, { envs: ENVS });
+      const out = res.rows[0].outcome;
+      assert.ok(entryText(res.entry).length <= C.MAX_ENTRY, `fits (${entryText(res.entry).length})`);
+      assert.match(out, /^failed: "x":"y",/);
+      assert.match(out, /\.\.\. \(cut to fit the log row\) \.\.\./);
+      assert.match(out, /LAST-WORDS$/, 'the tail of the outcome is kept');
+      assert.ok(out.length <= 2000);
+      assert.ok(res.rows[0].before && res.rows[0].before.definition, 'the before-state is on the row');
+    }
+    // (2) a read-back far larger than planned (another writer's save of an unsent field): the AFTER definition gives
+    //     way to its hash, the BEFORE definition stays, and undo still works from the hash
+    {
+      const dv = start();
+      const plan = await C.planComponent(dv, valid(descJob(dv)), ctx());
+      const update = dv.update.bind(dv);
+      dv.update = async (...a) => { const r = await update(...a); dv.data.workflows[IDS.flow].clientdata = bigCd(N + 150000); return r; };
+      const { res } = await applied(plan, dv, { envs: ENVS });
+      const row = res.rows[0];
+      assert.equal(row.outcome, 'written');
+      assert.ok(entryText(res.entry).length <= C.MAX_ENTRY, `fits (${entryText(res.entry).length})`);
+      assert.ok(row.before && row.before.definition && row.before.definition.clientdata.length > N, 'the BEFORE definition, the restore point, is whole');
+      assert.equal(row.after.definition, undefined);
+      assert.match(row.after.definition_hash, /^[0-9a-f]{64}$/);
+      assert.equal(row.after.definition_hash, C.snapshot('workflows', dv.data.workflows[IDS.flow]).hash, 'the hash is of what the flow now holds');
+      assert.ok(row.notes.some((n) => /after definition was left out of this log entry/.test(n)));
+      // The toolkit's own undo of a flow this large is refused at plan (its entry would not fit; the log never keeps
+      // less, ruled 10/7): the kept before-state is the restore point for a restore in the maker portal.
+      await refused(C.planComponentRevert(dv, res.entry, ctx()), /log entry .* would be \d+ characters, over the 992000/, 'PlanRefused');
+    }
+    // (3) undo from the hash, on an ordinary-sized entry whose after definition is held as its hash
+    {
+      const dv = dvAs('admin', { off: true });
+      const plan = await C.planComponent(dv, valid(descJob(dv)), ctx());
+      const { res } = await applied(plan, dv, { envs: ENVS });
+      const row = res.rows[0];
+      const { definition, ...afterRest } = row.after;
+      const hashed = { ...res.entry, rows: [{ ...row, after: { ...afterRest, definition_hash: C.snapshot('workflows', dv.data.workflows[IDS.flow]).hash } }] };
+      const back = await C.planComponentRevert(dv, hashed, ctx());
+      assert.equal(back.mode, 'update');
+      assert.equal(back.after_definition.description, row.before.definition.description, 'undo restores from the kept before-state');
+      // a hash that is not one, or none at all, is not trusted
+      await refused(C.planComponentRevert(dv, { ...hashed, rows: [{ ...hashed.rows[0], after: { ...afterRest, definition_hash: 'nope' } }] }, ctx()), /kept no after-state/, 'PlanRefused');
+      await refused(C.planComponentRevert(dv, { ...hashed, rows: [{ ...hashed.rows[0], after: { ...afterRest } }] }, ctx()), /kept no after-state/, 'PlanRefused');
+      // and a flow that moved since (its hash no longer matches) is refused as every revert is
+      dv.data.workflows[IDS.flow].description = 'someone else changed it';
+      await assert.rejects(C.planComponentRevert(dv, hashed, ctx()));
+    }
   }
   // round 4 review F12: the undo line says the certificate must still be valid
   assert.match(C.componentSummary(await C.planComponent(dvAs('admin', { off: true }), valid(stateJob(dvAs('admin', { off: true }), 'on')), ctx())), /its certificate still valid; never as you/);
@@ -696,4 +741,73 @@ test('plan: a flow with a connection the person who runs it supplies has no sing
   const j = updateJob(dv, { cd });
   j.intent.changed = ['actions', 'connections'];
   await refused(C.planComponent(dv, valid(j), ctx()), /has a connection with no single owner \(one the person who runs it supplies/);
+});
+
+// ---- build-out 11/30/26: the flow writer's own roles are read at plan and at apply (C2 round 3 F8, the code check) ----
+
+test('build-out: the flow writer\'s roles: never System Administrator; System Customizer only in a dev copy; never none; unreadable refuses', async () => {
+  const SC = { roleid: 'f1000000-0000-4000-8000-00000000f002', name: 'System Customizer', ismanaged: true, _roletemplateid_value: '119f245c-3cc8-4b62-b31c-d1a046ced15d' };
+  const SA = { roleid: 'f1000000-0000-4000-8000-00000000f003', name: 'System Administrator', ismanaged: true, _roletemplateid_value: '627090ff-40a3-4053-8790-584edc5be201' };
+  const NARROW = { roleid: 'f1000000-0000-4000-8000-00000000f001', name: '#_ toolkit Flow Writer', ismanaged: false, _roletemplateid_value: null };
+  const NOT_DEV = { ...ENVS, donorapp: { ...ENVS.donorapp, dev: undefined } }; // nobody names fedev as its dev copy
+  const planWith = async (rows, over = {}, teams = undefined) => { const dv = dvAs('admin'); dv.flowWriterRoleRows = rows; if (teams !== undefined) dv.flowWriterTeams = teams; return { dv, plan: await C.planComponent(dv, valid(stateJob(dv, 'on')), ctx(over)) }; };
+  const TEAM = (roles) => [{ teamid: 'f2000000-0000-4000-8000-00000000f009', name: 'Makers', roles }];
+  // the unit rule
+  assert.equal(A.flowWriterRoleProblem([{ name: '#_ toolkit Flow Writer', template: null, managed: false, via: null }], { dev: false }), null);
+  assert.equal(A.isDevCopy(ENVS, 'fedev'), true);
+  assert.equal(A.isDevCopy(ENVS, 'donorapp'), false);
+  assert.equal(A.isDevCopy(null, 'fedev'), false);
+  assert.equal(A.isDevCopy({ donorapp: { dev: 'donorapp' } }, 'donorapp'), false, 'an environment naming ITSELF is not a dev copy (review F4)');
+  // System Administrator: refused everywhere, by name or by template id
+  for (const row of [SA, { ...SA, name: 'Renamed Admin' }, { ...SA, _roletemplateid_value: null, name: ' system administrator ' }]) {
+    await refused(planWith([NARROW, row]).then((x) => x.plan), /holds System Administrator in the Donor App Dev; the flow writer never holds it/);
+  }
+  // ... and when it is held through a TEAM (review F13/F19)
+  await refused(planWith([NARROW], {}, TEAM([SA])).then((x) => x.plan), /holds System Administrator \(through the team Makers\) in the Donor App Dev; the flow writer never holds it/);
+  // System Customizer: fine in a dev copy, refused outside one (directly or through a team)
+  assert.equal((await planWith([SC])).plan.mode, 'on');
+  await refused(planWith([SC], { envs: NOT_DEV }).then((x) => x.plan), /holds System Customizer in the Donor App Dev; outside a dev copy it holds only SBRM's own roles/);
+  await refused(planWith([NARROW], { envs: NOT_DEV }, TEAM([SC])).then((x) => x.plan), /holds System Customizer \(through the team Makers\) in the Donor App Dev; outside a dev copy/);
+  // outside a dev copy EVERY role is SBRM's own: a copy under another name, a managed role, a role not named "#_ ..."
+  const COPY = { roleid: 'f1000000-0000-4000-8000-00000000f004', name: 'SBRM Admin (copy)', ismanaged: false, _roletemplateid_value: null };
+  const MANAGED = { roleid: 'f1000000-0000-4000-8000-00000000f005', name: '#_ looks ours', ismanaged: true, _roletemplateid_value: null };
+  await refused(planWith([NARROW, COPY], { envs: NOT_DEV }).then((x) => x.plan), /holds 'SBRM Admin \(copy\)' in the Donor App Dev; outside a dev copy it holds only SBRM's own roles \(unmanaged, named "#_ \.\.\."\)/);
+  await refused(planWith([MANAGED], { envs: NOT_DEV }).then((x) => x.plan), /holds '#_ looks ours' in the Donor App Dev; outside a dev copy/);
+  assert.equal((await planWith([NARROW, COPY])).plan.mode, 'on', 'a dev copy refuses only System Administrator');
+  // a role list that runs past one page is refused whole (never judged on the part that came back)
+  {
+    const dv = dvAs('admin');
+    const get = dv.get;
+    dv.get = (p, o) => { const r = get(p, o); return /systemuserroles_association/.test(String(p)) ? { ...r, '@odata.nextLink': 'https://dev.invalid/next' } : r; };
+    await refused(C.planComponent(dv, valid(stateJob(dv, 'on')), ctx()), /security roles of .*could not be read \(the role list runs past one page/);
+  }
+  // a row that did not read back properly is an unreadable answer, never "a role that is not broad" (review F3/F12)
+  for (const row of [{}, { roleid: NARROW.roleid }, { ...NARROW, ismanaged: undefined }, { ...NARROW, name: '  ' }]) {
+    await refused(planWith([row]).then((x) => x.plan), /security roles of .*could not be read \(a role came back without its id, its name or whether it is managed/);
+  }
+  // no role, a role read that fails, a team read that fails
+  await refused(planWith([]).then((x) => x.plan), /holds no security role in the Donor App Dev/);
+  await refused(planWith(null).then((x) => x.plan), /security roles of .*could not be read .*nothing is sent as it/);
+  await refused(planWith([NARROW], {}, null).then((x) => x.plan), /security roles of .*could not be read .*nothing is sent as it/);
+  // APPLY re-reads them: System Customizer with no environment list handed to apply is NOT a dev copy (fail closed) ...
+  {
+    const { dv, plan } = await planWith([SC]);
+    await refused(applied(plan, dv), /holds System Customizer in the Donor App Dev; outside a dev copy/, 'ApplyRefused');
+    assert.deepEqual(nonGets(dv), [], 'nothing was written without the environment list');
+    // ... and with it (what the CLI passes), the dev copy applies
+    const { res } = await applied(plan, dv, { envs: ENVS });
+    assert.equal(res.rows[0].outcome, 'written');
+  }
+  // a role GIVEN while the approval waits is caught by the after-approval re-read
+  {
+    const { dv, plan } = await planWith([NARROW]);
+    await refused(applied(plan, dv, { envs: ENVS, confirm: () => { dv.flowWriterRoleRows = [NARROW, SA]; return { approved: true }; } }), /holds System Administrator[\s\S]*changed while the approval was waiting/, 'ApplyRefused');
+    assert.deepEqual(nonGets(dv), [], 'nothing was written');
+  }
+  // the narrow role alone: plan and apply, anywhere
+  {
+    const { dv, plan } = await planWith([NARROW], { envs: NOT_DEV });
+    const { res } = await applied(plan, dv);
+    assert.equal(res.rows[0].outcome, 'written');
+  }
 });

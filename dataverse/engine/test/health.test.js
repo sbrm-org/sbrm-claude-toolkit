@@ -237,3 +237,65 @@ test('an admin also needs the delete privileges', () => {
   const line = doctor(base({ connect: () => dv })).failed.find((c) => c.label === 'App development: Donor App');
   assert.match(line.detail, /admin is granted.*missing prvDeleteEntity/);
 });
+
+// ---- build-out 11/30/26: the flow writer's readiness (its row, its application user, that user's roles, the certificate) ----
+
+test('flow writer readiness: shown to an admin where the app lists one; roles judged as plan and apply judge them; the certificate once', () => {
+  const CID = 'eaa26ed7-a83f-4676-92ad-620a9c6081dc';
+  const access = { ...ACCESS, flowwriter: { donorapp: [CID] } };
+  const line = (r, label) => r.checks.find((c) => c.label === label);
+  const fw = (status, target) => ({ status: () => status, target });
+  const okTarget = () => ({ writer: { id: 'u1', name: '# SBRM Toolkit Flow Writer', client_id: CID }, roles: ['#_ toolkit Flow Writer'] });
+  const ready = { set_up: true, client: CID, notAfter: '2027-11-30T00:00:00.000Z', days: 364 };
+  // ready: one ok line for the app, one for the certificate
+  let r = doctor(base({ access, flowWriter: fw(ready, okTarget) }));
+  assert.equal(line(r, 'Flow writer: Donor App').status, 'ok');
+  assert.match(line(r, 'Flow writer: Donor App').detail, /# SBRM Toolkit Flow Writer; roles \(direct and through teams\): #_ toolkit Flow Writer/);
+  assert.equal(line(r, 'Flow writer certificate').status, 'ok');
+  assert.match(line(r, 'Flow writer certificate').detail, /ends 2027-11-30 \(364 days left\)/);
+  assert.equal(r.code, 'health_passed');
+  // the lookup's own reason (here: a broad role) is the failure, with who fixes it
+  r = doctor(base({ access, flowWriter: fw(ready, () => ({ why: "the flow writer's application user holds System Customizer in the Donor App; outside a dev copy it holds only SBRM's narrow flow writer role. Nothing is sent as it. Ask Dylan." })) }));
+  assert.equal(line(r, 'Flow writer: Donor App').status, 'fail');
+  assert.match(line(r, 'Flow writer: Donor App').detail, /holds System Customizer in the Donor App/);
+  assert.match(line(r, 'Flow writer: Donor App').fix, /tell Dylan/);
+  assert.equal(r.code, 'health_failed');
+  // the lookup is told whether the app is a dev copy (from the WHOLE environment list, even when only some are checked)
+  const seen = [];
+  doctor(base({ access, allEnvs: { ...ENVS, other: { host: 'https://o.invalid', name: 'Other', dev: 'donorapp' } }, flowWriter: fw(ready, (...a) => { seen.push(a[6]); return okTarget(); }) }));
+  doctor(base({ access, flowWriter: fw(ready, (...a) => { seen.push(a[6]); return okTarget(); }) }));
+  assert.deepEqual(seen, [true, false]);
+  // the certificate: a WARNING from 30 days (the run still passes); it FAILS in the last week and once ended
+  r = doctor(base({ access, flowWriter: fw({ ...ready, days: 30 }, okTarget) }));
+  assert.equal(line(r, 'Flow writer certificate').status, 'info');
+  assert.match(line(r, 'Flow writer certificate').detail, /RENEW SOON: it ends 2027-11-30 \(30 days left\)[\s\S]*makes a new certificate/);
+  assert.equal(r.code, 'health_passed', 'a warning does not fail the run (review F10/F16)');
+  assert.equal(line(doctor(base({ access, flowWriter: fw({ ...ready, days: 8 }, okTarget) })), 'Flow writer certificate').status, 'info');
+  r = doctor(base({ access, flowWriter: fw({ ...ready, days: 7 }, okTarget) }));
+  assert.equal(line(r, 'Flow writer certificate').status, 'fail');
+  assert.match(line(r, 'Flow writer certificate').fix, /makes a new certificate[\s\S]*before that date/);
+  // a lookup that THROWS is one failed line, never the end of the health check (review F17)
+  r = doctor(base({ access, flowWriter: fw(ready, () => { throw new Error('spawn ETIMEDOUT'); }) }));
+  assert.equal(line(r, 'Flow writer: Donor App').status, 'fail');
+  assert.match(line(r, 'Flow writer: Donor App').detail, /could not be checked in the Donor App \(spawn ETIMEDOUT\)/);
+  assert.ok(line(r, 'Waiting on this machine'), 'the later checks still ran');
+  r = doctor(base({ access, flowWriter: fw({ ...ready, days: -1 }, okTarget) }));
+  assert.match(line(r, 'Flow writer certificate').detail, /it ended 2027-11-30: every write sent as the flow writer is refused/);
+  r = doctor(base({ access, flowWriter: fw({ set_up: true, client: CID, error: 'the certificate could not be read' }, okTarget) }));
+  assert.equal(line(r, 'Flow writer certificate').status, 'fail');
+  assert.equal(doctor(base({ access, flowWriter: fw({ ...ready, days: 31 }, okTarget) })).code, 'health_passed');
+  // a computer that is not set up: a note, not a failure, and no certificate line; damaged settings fail
+  r = doctor(base({ access, flowWriter: fw({ set_up: false }, okTarget) }));
+  assert.equal(line(r, 'Flow writer: Donor App').status, 'info');
+  assert.equal(line(r, 'Flow writer certificate'), undefined);
+  assert.equal(r.code, 'health_passed');
+  r = doctor(base({ access, flowWriter: fw({ set_up: true, client: null, error: 'its settings are damaged (thumbprint)' }, okTarget) }));
+  assert.equal(line(r, 'Flow writer: Donor App').status, 'fail');
+  // not an admin, or no flow writer listed in the app: nothing is shown
+  const dvDev = fakeDv({ email: 'dev@example.org' });
+  r = doctor(base({ access, connect: () => dvDev, flowWriter: fw(ready, okTarget) }));
+  assert.equal(line(r, 'Flow writer: Donor App'), undefined);
+  r = doctor(base({ flowWriter: fw(ready, okTarget) }));
+  assert.equal(line(r, 'Flow writer: Donor App'), undefined);
+  assert.equal(line(r, 'Flow writer certificate'), undefined);
+});

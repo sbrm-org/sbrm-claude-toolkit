@@ -296,6 +296,12 @@ function fakeComponentDv({ email = 'dev@example.org', userId = IDS.me, fullname 
     sharedToFlowWriter: true,
     flowWriterWhoAmIUser: null,
     flowWriterSignInFails: null,
+    // The security roles the flow writer's application user holds (build-out 11/30/26, the F8 code check): SBRM's
+    // narrow role by default. `null` models a role read that fails.
+    flowWriterRoleRows: [{ roleid: 'f1000000-0000-4000-8000-00000000f001', name: '#_ toolkit Flow Writer', ismanaged: false, _roletemplateid_value: null }],
+    // The teams the application user is in, each with the roles the team carries (build-out review F13/F19): one
+    // default team with no roles, as read live in Donor App Dev on 11/30/26. `null` models a team read that fails.
+    flowWriterTeams: [{ teamid: 'f2000000-0000-4000-8000-00000000f001', name: 'Default team', roles: [] }],
     flowWriterClientId() { return dv.flowWriterClient; },
     duringSignIn: null, // review 11/30 F1/F9: something another writer does while the (slow) sign-in runs
     async flowWriterWhoAmI() {
@@ -315,6 +321,22 @@ function fakeComponentDv({ email = 'dev@example.org', userId = IDS.me, fullname 
         const keep = matcher(decodeURIComponent(m[2]));
         const cols = m[1].split(',');
         return { value: Object.entries(d.systemusers).map(([id, u]) => ({ systemuserid: id, ...u })).filter(keep).map((r) => Object.fromEntries(cols.map((c) => [c, r[c] === undefined ? null : r[c]]))) };
+      }
+      // A user's direct security roles (the flow writer's application user; other users hold none here).
+      if ((m = /^systemusers\(([0-9a-f-]{36})\)\/systemuserroles_association\?\$select=(.*)$/.exec(p))) {
+        if (m[1] !== dv.flowWriterUser) return { value: [] };
+        if (dv.flowWriterRoleRows === null) throw new DataverseError('the roles could not be read');
+        return { value: dv.flowWriterRoleRows.map((r) => ({ ...r })) };
+      }
+      if ((m = /^systemusers\(([0-9a-f-]{36})\)\/teammembership_association\?\$select=(.*)$/.exec(p))) {
+        if (m[1] !== dv.flowWriterUser) return { value: [] };
+        if (dv.flowWriterTeams === null) throw new DataverseError('the teams could not be read');
+        return { value: dv.flowWriterTeams.map((x) => ({ teamid: x.teamid, name: x.name })) };
+      }
+      if ((m = /^teams\(([0-9a-f-]{36})\)\/teamroles_association\?\$select=(.*)$/.exec(p))) {
+        const team = (dv.flowWriterTeams || []).find((x) => x.teamid === m[1]);
+        if (!team) throw notFound();
+        return { value: team.roles.map((r) => ({ ...r })) };
       }
       if ((m = /^systemusers\(([0-9a-f-]{36})\)\?\$select=(.*)$/.exec(p))) {
         if (m[1] === userId) return { fullname, internalemailaddress: email, domainname: email, isdisabled: false };

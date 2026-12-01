@@ -172,7 +172,12 @@ It prints the `snapshot_hash` and saves the current definition to `~/.sbrm-datav
   not built yet and are refused. The 11/19 value `"connection_owner"` (Dataverse's on-behalf-of header) is retired:
   Power Automate judged the signed-in token, so a job carrying it is refused with a line naming `"flow_writer"`.
   Donor App Dev only until Dylan says the live tests (PLAN.md T4-T6) passed. `whoami <env> --as flowwriter` checks
-  the setup (one fixed read as the app).
+  the setup (one fixed read as the app) and prints the verdict plan and apply would reach on the app user's security
+  roles. Those roles (held directly or through a team) are read at plan and again at apply: never System
+  Administrator anywhere; in a dev copy (Donor App Dev) anything else passes, System Customizer included; in every
+  other app EVERY role must be SBRM's own (unmanaged, named "#_ ..."); a refusal names the role and the team. `doctor`
+  shows an admin one "Flow writer" line per app that lists one, and the certificate's days left (a note from 30
+  days, a failure in the last 7).
 
 ### A web resource (a form script or a page)
 
