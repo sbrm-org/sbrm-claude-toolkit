@@ -3,6 +3,20 @@
 One line per release from 1.11.5. Earlier releases are described in their pull requests and squash commits
 (`git log -- dataverse hooks`).
 
+- **1.11.49** (2026-12-01: a fiscal year locks when Dylan DECLARES it, not on Dec 1)
+  Dylan, 12/1/26: "we're not locked until we say we are and send in all the materials for audit." Retires the 9/29/26
+  rule of time (each FY locked itself on the Dec 1 after it ended), which went live at 12/1/26 00:00 PT and refused
+  FY26 gift changes from then on. The closed-year guard (`lib/closedyear.js`) now reads ONE environment variable in
+  the environment, `sbrm_ClosedFiscalYears` (JSON: `closed_through`, the last day of the last closed FY, and
+  `locked_on`, the day each FY from FY26 on was declared locked), once per plan and again, fresh, at apply, and only
+  when a guarded table (envs.json `closed_year`) is involved. Declaring a lock = one change of that value through the
+  `setting` kind. A lock declared between plan and apply is caught at apply. **Fail closed:** a missing, unreadable or
+  invalid value refuses the plan or apply (`closed_year_unavailable`), never falls back to a date. Late entry takes its
+  lock moment from `locked_on` (the declared day, 08:00Z); FY25 and earlier keep Dec 1 08:00Z, fixed history. Same
+  rule as `Donor App Reference\audited_fy.py` (case for case, `test_audited_fy.py`). The fake answers the variable
+  (`dv.fyLock`, `fyLockMissing`, `fyLockUnreadable`). Tests in `closedyear.test.js` and `closedyear_engine.test.js`
+  (new: the date alone never closes a year; a lock declared between plan and apply; fail closed at plan and apply; an
+  unguarded table never reads the lock). ⚠ Ships only after `sbrm_ClosedFiscalYears` exists in donorapp and fedev.
 - **1.11.48** (2026-12-01: the one-role exception, so the toolkit can make the Flow Writer's own role)
   Dylan, 12/1/26: "I rule a one role exception so the toolkit can create the role". Kind `securityrole` lets ONE role,
   named exactly `#_ toolkit Flow Writer`, also hold write, append and appendto on flows at user or businessunit depth

@@ -47,8 +47,17 @@ function selectFor(plan, row) {
 }
 
 // Step 1 for one row: null if it still stands, else why it is left out.
-function recheck(dv, plan, row, today = new Date()) {
+// The declared closed-year lock (lib/closedyear.js, Dylan 12/1/26), read fresh at apply: unreadable refuses the apply.
+function loadLock(dv) {
+  try { return closedYear.load(dv); } catch (e) {
+    if (e instanceof closedYear.ClosedYearUnavailable) throw new ApplyRefused(e.message, e.reason);
+    throw e;
+  }
+}
+
+function recheck(dv, plan, row, fyLock = null) {
   const col = plan.closed_year_column;
+  const today = col ? (fyLock || loadLock(dv)) : null; // the lock, read once per apply by the caller
   if (plan.mode === 'update') {
     let now;
     try {
@@ -163,7 +172,7 @@ function writeOne(dv, plan, row, etag, now, sleep, clock) {
       return { w: writeRow(dv, plan, row, etag) };
     } catch (e) {
       if (!(e && e.code === VERSION_MOVED && plan.mode === 'update')) throw e;
-      const r = recheck(dv, plan, row, now);
+      const r = recheck(dv, plan, row);
       if (r.why) return { outcome: `failed: ${MOVED_TEXT} (${r.why}); nothing was written to it` };
       note = 'the version stamp moved after the check but the planned columns had not, so it was re-checked and written on a second try';
       return { w: writeRow(dv, plan, row, r.etag), note };
@@ -223,11 +232,12 @@ function applyPlan(id, deps) {
     for (const c of row.changes || []) if (!(c.column in (row.body || {}))) throw new ApplyRefused(`the plan shows a change to ${c.label} it would not write. Make a new plan.`, 'plan_tampered');
   }
 
-  // 1. re-check every row
+  // 1. re-check every row (the closed-year lock is read ONCE here, fresh: a lock declared since the plan counts)
+  const fyLock = plan.closed_year_column ? loadLock(dv) : null;
   const standing = [];
   const moved = [];
   for (const row of plan.rows) {
-    const r = recheck(dv, plan, row, now);
+    const r = recheck(dv, plan, row, fyLock);
     if (r.why) moved.push({ name: row.name, id: row.id, why: r.why });
     else standing.push({ row, etag: r.etag });
   }

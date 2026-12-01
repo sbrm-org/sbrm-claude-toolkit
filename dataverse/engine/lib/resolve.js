@@ -255,6 +255,14 @@ function planJob(dv, job, { envs, access, warnRows }) {
   // The closed-year guard (DESIGN.md §8d): the book-date column of a guarded table, from envs.json.
   const guard = closedYear.guardFor(envInfo, job.table);
   if (guard && !table.attrs.has(guard)) throw new PlanRefused([`the closed-year guard names ${guard}, which ${table.entity.plural} does not have (envs.json)`], 'engine_bug');
+  // The declared lock (Dylan 12/1/26), read once for this plan; unreadable refuses the whole plan (fail closed).
+  let fyLock = null;
+  if (guard) {
+    try { fyLock = closedYear.load(dv); } catch (e) {
+      if (e instanceof closedYear.ClosedYearUnavailable) throw new PlanRefused([e.message], e.reason);
+      throw e;
+    }
+  }
   // The lookups a closed-year record may still have set or cleared (the pledge link, closedyear.linkFix).
   const links = guard ? closedYear.linksFor(envInfo, job.table) : [];
   // createdon rides along on a guarded table: the late-entry exception needs it (closedyear.lateEntry).
@@ -334,12 +342,12 @@ function planJob(dv, job, { envs, access, warnRows }) {
       // A closed-year gift is never modified, and an open one is never moved INTO a closed year. The one edit
       // allowed on a closed-year gift: late entry moves its book date alone into an open year, and its pledge link
       // alone may be set or cleared.
-      if (!why && before && guard && !closedYear.isOpen(before[guard])) {
-        if (closedYear.lateEntry(before[guard], before.createdon, r.body, guard)) warnings.push(closedYear.lateEntryNote(before[guard], before.createdon));
+      if (!why && before && guard && !closedYear.isOpen(before[guard], fyLock)) {
+        if (closedYear.lateEntry(before[guard], before.createdon, r.body, guard, fyLock)) warnings.push(closedYear.lateEntryNote(before[guard], before.createdon));
         else if (closedYear.linkFix(r.body, links)) warnings.push(closedYear.linkFixNote(before[guard]));
-        else why = `this record ${closedYear.why(before[guard])}`;
+        else why = `this record ${closedYear.why(before[guard], fyLock)}`;
       }
-      if (!why && before && guard && guard in r.body && !closedYear.isOpen(r.body[guard])) why = `the new book date ${closedYear.why(r.body[guard])}`;
+      if (!why && before && guard && guard in r.body && !closedYear.isOpen(r.body[guard], fyLock)) why = `the new book date ${closedYear.why(r.body[guard], fyLock)}`;
       if (before) {
         recordName = before[table.entity.primaryName] || null;
         if (recordName && recordName.trim().toLowerCase() !== r.name.toLowerCase()) {
@@ -347,7 +355,7 @@ function planJob(dv, job, { envs, access, warnRows }) {
         }
       }
     }
-    if (!why && job.mode === 'create' && guard && !closedYear.isOpen(r.body[guard])) why = `the book date ${closedYear.why(r.body[guard])}`;
+    if (!why && job.mode === 'create' && guard && !closedYear.isOpen(r.body[guard], fyLock)) why = `the book date ${closedYear.why(r.body[guard], fyLock)}`;
     if (!why && job.mode === 'create' && r.dup_filter) {
       try {
         const hits = dv.get(`${table.entity.set}?$top=1&$select=${table.entity.primaryId}&$filter=${encodeURIComponent(r.dup_filter)}`);
@@ -411,7 +419,7 @@ function planJob(dv, job, { envs, access, warnRows }) {
     verify: verify.map((v) => ({ attr: v.attr, read_key: v.readKey, label: v.label })),
     amount_field: job.amount_field,
     amount_total: amountTotal === null ? null : Math.round(amountTotal * 100) / 100,
-    closed_year_column: guard, // apply re-checks it: a plan made Nov 30 and applied Dec 1 is caught
+    closed_year_column: guard, // apply re-checks it against the lock read fresh: a lock Dylan declares between plan and apply is caught
     closed_year_links: links, // apply honours the pledge-link exception only from the signed plan
     severity: rowsSeverity(job.mode, rows.length, table.entity, warnRows),
     rows,
