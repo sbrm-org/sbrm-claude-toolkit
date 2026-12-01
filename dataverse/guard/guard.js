@@ -915,7 +915,29 @@ function approvalVerdict(input, { engine } = {}) {
   // Every other rule still applies to the line before anyone is asked (blind review 10/8).
   const other = shellVerdict(command);
   if (other) return { block: other };
+  // 1.11.48 (review 12/1 round 2 F1/F3/F6): a plan that uses the one-role exception is applied ON ITS OWN, so its
+  // prompt is never shared with another plan's and the 900-character cut cannot reach its exception line.
+  const eb = exceptionBatch(ap);
+  if (eb) return { block: eb };
   return { ask: ap };
+}
+
+// A securityrole create plan that uses the one-role exception (write on flows, or a privilege by name). A plan file
+// that cannot be read does not count: the prompt then says only "plan <id>" and the engine refuses a missing plan.
+// The refusal both decision models (this file and guard_next.js) give such a batch, or null.
+function exceptionBatch(ap) {
+  if (!ap || ap.verb !== 'apply' || ap.keys.length < 2 || !ap.keys.some(usesException)) return null;
+  return 'a batch apply that includes a plan using the one-role exception (the Flow Writer role). Apply that plan on its own line, so its prompt shows every privilege it gives';
+}
+function usesException(id) {
+  try {
+    const store = require('../engine/lib/store');
+    const rec = JSON.parse(fs.readFileSync(path.join(store.dir('plans'), `${id}.json`), 'utf8'));
+    if (rec.kind !== 'securityrole') return false;
+    return (Array.isArray(rec.privileges) ? rec.privileges : []).some((p) => p && (p.named === true || (p.table === 'workflow' && p.access !== 'read')));
+  } catch {
+    return false;
+  }
 }
 
 // What the prompt says about one plan: its headline and its warning lines, read from the plan file (ruled
@@ -954,13 +976,17 @@ function describePlan(id) {
     else if (rec.kind === 'securityrole') {
       // A new SBRM security role (1.11.31): the prompt names the role and every privilege it gets.
       const ps = Array.isArray(rec.privileges) ? rec.privileges : [];
+      const exc = ps.filter((p) => p && (p.named === true || (p.table === 'workflow' && p.access !== 'read')));
+      const priv = (p) => (p.named === true ? `${p.privilege_name} (${p.depth_word}, by name)` : `${p.access} ${p.table} (${p.depth_word})`);
       // 1.11.43: privileges taken off an existing role (and their undo) name every privilege and who holds the role.
       const h = rec.holders || {};
       const n = (xs, one, many) => `${(xs || []).length} ${(xs || []).length === 1 ? one : many}`;
       head = rec.action === 'delete' ? `Delete the security role '${rec.name}' in the ${app}`
         : rec.action === 'remove' ? `Take ${ps.map((p) => `${p.access} on ${p.table} (${p.depth_word})`).join(', ')} off the security role '${rec.name}' in the ${app}; the role is held by ${n(h.people, 'person', 'people')}, ${n(h.apps, 'application user', 'application users')} and ${n(h.teams, 'team', 'teams')}`
         : rec.action === 'restore' ? `Give ${ps.map((p) => (typeof p.plain === 'string' ? p.plain : `${p.name} (${p.depth})`)).join(', ')} back to the security role '${rec.name}' in the ${app}; the role is held by ${n(h.people, 'person', 'people')}, ${n(h.apps, 'application user', 'application users')} and ${n(h.teams, 'team', 'teams')}`
-        : `Create the security role '${rec.name}' in the ${app}${rec.writes ? ' (WRITES)' : ' (read only)'}: ${ps.map((p) => `${p.access} ${p.table} (${p.depth_word})`).join(', ')}; plus the baseline Dataverse gives every role (Read on plug-ins, Read, Create and Write on SharePoint data)`;
+        // 1.11.48: the one-role exception's privileges (write on flows, the two by name) come FIRST, flagged, so the
+        // 900-character cut of the prompt can never hide them (review 12/1 F2, F3, F6, F14).
+        : `Create the security role '${rec.name}' in the ${app}${rec.writes ? ' (WRITES)' : ' (read only)'}${exc.length ? `; ONE-ROLE EXCEPTION (Dylan 12/1/26): ${exc.map(priv).join(', ')}` : ''}: ${ps.filter((p) => !exc.includes(p)).map(priv).join(', ') || 'nothing else'}; plus the baseline Dataverse gives every role (Read on plug-ins, Read, Create and Write on SharePoint data)`;
     }
     else if (rec.kind === 'command') {
       // A built-in button hidden (or shown again) for one table in one app (1.11.43): the prompt names the button,
@@ -1610,7 +1636,7 @@ if (require.main === module) {
 }
 
 module.exports = {
-  verdict, shellVerdict, writeVerdict, cliVerdict, approvalVerdict, approvalCommand, approvalText, blockMessage, selftestCases, shadow, shadowOld,
+  verdict, shellVerdict, writeVerdict, cliVerdict, approvalVerdict, approvalCommand, approvalText, exceptionBatch, blockMessage, selftestCases, shadow, shadowOld,
   // The layers the next decision model (guard_next.js, 1.11.10) keeps unchanged, and the helpers it shares.
   _internals: {
     READ_TOOLS, mcpParts, DV_SERVER, DV_WRITE_TOOLS, SHELL_MCP, CODE_MCP, XRM_WRITE, SCREEN_TOOL, targetsDataverse, cliVerdict, judgeCli, cliWhy,

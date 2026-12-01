@@ -329,7 +329,8 @@ One new role from an explicit privilege list: the narrow role a server job's app
 - **Read unless the job says `"writes": true`** (and `"writes": true` with only reads is refused). Never here: create,
   write, delete, assign or share at organization depth; anything but read on the security and code tables (roles, users,
   teams, business units, field security, solutions, flows, plug-ins, web resources, environment variables, connection
-  references, the Write Log).
+  references, the Write Log; from 1.11.48 also callback registrations, process triggers, flow binaries and process
+  stages).
 - `intent.privileges` counts every access on every table (2 tables with read = 2).
 - The role is made in the root business unit (Dataverse copies it to every unit). Dataverse also gives every new role a
   baseline (read on plug-ins and SDK messages, read/create/write on SharePoint data, 9 privileges as read live 11/9/26);
@@ -337,6 +338,47 @@ One new role from an explicit privilege list: the narrow role a server job's app
 - Undo: `revert` deletes the role, only while nobody holds it (any person, application user or team, through any
   unit's copy) and its privileges are what the apply left. A delete is not undone; re-create it with a new job.
 - Giving the role: `kind: "role"` with `app_user`. A server job's identity is three jobs: securityrole, appuser, role.
+
+### The one-role exception: `#_ toolkit Flow Writer` (from 1.11.48)
+
+Dylan, 12/1/26: "I rule a one role exception so the toolkit can create the role". The role the SBRM Toolkit Flow
+Writer app holds to turn on and edit flows (production apps refuse a Microsoft role on it, from 1.11.47). Only a role
+named exactly `#_ toolkit Flow Writer` (case included) may also hold:
+
+- write, append and appendto on flows (`workflow`) at user or businessunit depth, never wider; read as for any table.
+  Every person who makes flows and SBRM App Admin sit in the root business unit in every app (read 12/1/26).
+- the two privileges that belong to no table, named in the job as `{ "privilege": "prvFlow", "depth": "organization" }`
+  and `{ "privilege": "prvWorkflowExecution", "depth": "organization" }` (Dataverse gives them at organization only).
+  Each counts as one in `intent.privileges` and needs `"writes": true`.
+
+Nothing else is lifted: no create, delete, assign or share on flows, nothing but read on the other security and code
+tables, nothing for any other name, and every other rule above still holds. The prompt says "ONE-ROLE EXCEPTION" and
+names each privilege it uses, first in the guard's one-line headline. `remove` cannot take these off; to change the
+role, `revert` it (it is deleted while nobody holds it) and make it again.
+
+**Who may hold it:** kind `role` gives `#_ toolkit Flow Writer` ONLY to the application user (`app_user`) whose client
+id the environment's Write Access list names as its `flowwriter`, checked at plan and again at apply. So the order in
+a new environment is: the application user (`appuser`), the `flowwriter` row, the role (`securityrole`), then the
+grant (`role`). The list must name exactly ONE flow writer. This rule never refuses taking the role off (the kind's
+other rules still hold: your own roles are changed by another admin).
+
+**More limits on it:** the role holds anything but read ONLY on flows (read on any other table is fine). A plan using
+the exception is applied on its own line: the guard refuses it inside a batch apply, so its prompt is never shared and
+the 900-character cut never reaches it. For every role made here (not only this one), anything but read is refused
+when the privilege a table's metadata hands back belongs to a protected table, or when the table is on the toolkit's
+app-definition list (forms, views, sitemaps, apps, connectors, custom APIs and the rest; access.js), checked at plan
+and again at apply.
+
+```json
+{ "contract": "sbrm-dv-job/1", "kind": "securityrole", "env": "fedev", "name": "#_ toolkit Flow Writer", "writes": true,
+  "privileges": [ { "table": "workflow", "access": ["read", "write", "append", "appendto"], "depth": "businessunit" },
+                  { "table": "solution", "access": ["read"], "depth": "organization" },
+                  { "table": "connectionreference", "access": ["read"], "depth": "organization" },
+                  { "privilege": "prvFlow", "depth": "organization" },
+                  { "privilege": "prvWorkflowExecution", "depth": "organization" } ],
+  "source": "claude-session", "reason": "The Flow Writer app turns on and edits flows on App Admin's connections.",
+  "intent": { "verb": "securityrole", "name": "#_ toolkit Flow Writer", "privileges": 8, "writes": true } }
+```
 
 ### Taking privileges off an existing SBRM role (admin, from 1.11.43)
 

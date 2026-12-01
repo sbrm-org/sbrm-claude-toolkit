@@ -22,7 +22,7 @@
 // Out of scope: Entra-backed team membership (Entra is authoritative; whoever holds Entra rights changes it).
 
 const { whoAmI, accessFor, PlanRefused } = require('./resolve');
-const { resolveAccess } = require('./access');
+const { resolveAccess, flowWriters, FLOW_WRITER_ROLE } = require('./access');
 const { ApplyRefused } = require('./apply');
 const { planTooOld, STALE_TEXT } = require('./store');
 const { DataverseError } = require('./cli');
@@ -44,6 +44,12 @@ const EMAIL = /^[a-z0-9._%+-]+@[a-z0-9.-]+\.[a-z]{2,}$/;
 const ACTIONS = new Set(['add', 'remove']);
 // Given only by hand in the admin center (ruled 10/19/26): each gives full control of the app.
 const NEVER_GIVEN = new Set(['system administrator', 'system customizer']);
+// 1.11.48 (review 12/1 F9/F11): the one-role exception's role carries write on flows, so it goes only to the
+// application user this environment's Write Access list names as the flow writer (its `flowwriter` row first).
+// Exactly one flow writer listed, and it is this app (round 2 F4/F9: two listed ids would both pass; the engine
+// refuses two different flow writers elsewhere, access.js header).
+const isTheFlowWriter = (list, env, clientId) => { const ids = flowWriters(list, env); return ids.length === 1 && ids[0] === low(clientId); };
+const FLOW_WRITER_ONLY = (app) => `'${FLOW_WRITER_ROLE}' is given only to the flow writer's application user: the Entra app the ${app}'s Write Access list names as its flow writer (add that row first; exactly one flow writer row)`;
 const SYS_ADMIN = 'system administrator';
 // Team types that carry roles: owner (0), Entra security group (2), Entra office group (3). An access team (1)
 // shares single records and never gives a role.
@@ -213,7 +219,8 @@ async function planCore(dv, job, { envs, access, warnRows = severity.DEFAULT_WAR
   const app = envInfo.name;
   const identity = whoAmI(dv);
   if (!identity.email) throw new PlanRefused(['could not read your email from Dataverse; access cannot be checked'], 'no_identity');
-  const acc = accessFor(resolveAccess(access, dv, job.env), identity.email, job.env);
+  const list = resolveAccess(access, dv, job.env);
+  const acc = accessFor(list, identity.email, job.env);
   if (!atLeast(acc.level, 'admin')) {
     throw new PlanRefused([`changing who holds a security role takes admin access in the ${app} (a role decides what someone can see and change); ${identity.fullname} has ${acc.level}. Ask Dylan.`],
       atLeast(acc.level, 'write') ? 'not_permitted' : 'access_read');
@@ -252,6 +259,7 @@ async function planCore(dv, job, { envs, access, warnRows = severity.DEFAULT_WAR
       if (NEVER_GIVEN.has(low(name))) return leave(`${name} is never given through the toolkit (it gives full control of the app); an admin gives it by hand in the Power Platform admin center`);
       if (managed) return leave(`'${name}' is a Microsoft (managed) role; only SBRM's own roles are given here`);
       if (u.isdisabled) return leave(`${who}'s account is disabled; a role is never added to a disabled account`);
+      if (name === FLOW_WRITER_ROLE && !(isApp && isTheFlowWriter(list, job.env, jr.app_user))) return leave(FLOW_WRITER_ONLY(app));
     }
 
     const direct = once(cache.direct, uid, () => directRoles(dv, uid));
@@ -375,7 +383,8 @@ async function applyRole(plan, deps, { id, file, fs }) {
   const dv = connect(plan.host);
   const me = whoAmI(dv);
   if (me.systemuserid !== plan.identity.systemuserid) throw new ApplyRefused(`this plan was made by ${plan.identity.fullname}; you are signed in as ${me.fullname}. Nothing was written.`, 'different_person');
-  const acc = accessFor(resolveAccess(access, dv, plan.env), me.email, plan.env);
+  const list = resolveAccess(access, dv, plan.env);
+  const acc = accessFor(list, me.email, plan.env);
   if (!atLeast(acc.level, 'admin')) throw new ApplyRefused(`changing who holds a security role takes admin access; you have ${acc.level}. Nothing was written.`, 'access_revoked');
 
   // Re-check every row against live reads: the person, the role, the grant, and the teams.
@@ -395,6 +404,7 @@ async function applyRole(plan, deps, { id, file, fs }) {
     if (r.action === 'add') {
       if (NEVER_GIVEN.has(low(role.name))) throw new ApplyRefused(`${role.name} is never given through the toolkit; an admin gives it by hand in the Power Platform admin center. Nothing was written.`, 'not_permitted');
       if (role.ismanaged) throw new ApplyRefused(`'${role.name}' is a Microsoft (managed) role; only SBRM's own roles are given here. Nothing was written.`, 'not_permitted');
+      if (role.name === FLOW_WRITER_ROLE && !(r.user.client_id && isTheFlowWriter(list, plan.env, r.user.client_id))) throw new ApplyRefused(`${FLOW_WRITER_ONLY(plan.app)} Nothing was written.`, 'not_permitted');
     }
     const held = directRoles(dv, r.user.id).some((x) => low(x._parentrootroleid_value || x.roleid) === low(r.role.root));
     if (held !== r.before.held) refuse(`${r.user.fullname}'s roles changed since the plan ('${r.role.name}' is ${held ? 'now' : 'no longer'} held directly).`, 'snapshot_moved');

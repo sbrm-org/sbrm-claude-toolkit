@@ -1915,6 +1915,9 @@ function approvalVerdict(input, { engine } = {}) {
   }
   const other = shellVerdict(command, input.cwd || null, shell);
   if (typeof other === 'string') return { block: other };
+  // 1.11.48: a plan using the one-role exception is applied on its own (guard.js exceptionBatch).
+  const eb = G.exceptionBatch(ap);
+  if (eb) return { block: eb };
   return { ask: ap };
 }
 
