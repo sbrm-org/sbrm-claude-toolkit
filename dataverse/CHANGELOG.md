@@ -3,6 +3,31 @@
 One line per release from 1.11.5. Earlier releases are described in their pull requests and squash commits
 (`git log -- dataverse hooks`).
 
+- **1.11.48** (2026-12-01: the one-role exception, so the toolkit can make the Flow Writer's own role)
+  Dylan, 12/1/26: "I rule a one role exception so the toolkit can create the role". Kind `securityrole` lets ONE role,
+  named exactly `#_ toolkit Flow Writer`, also hold write, append and appendto on flows at user or businessunit depth
+  (never wider; everyone who makes flows and SBRM App Admin sit in the root business unit in every app, read 12/1/26)
+  and the two privileges that belong to no table, prvFlow and prvWorkflowExecution, named in the job as
+  `{privilege, depth}` at organization depth (the only depth Dataverse has for them). Nothing else is lifted, for that
+  role or any other. The same rules are checked when the job is read, again on the plan file before apply (a plan
+  changed to another name, a third named privilege, a wider depth or a read-only flag is refused as tampered), and the
+  named privileges are read again from Dataverse by name before the prompt. The prompt says "ONE-ROLE EXCEPTION" and
+  names each privilege it uses; the guard's headline names them FIRST, so the prompt's 900-character cut cannot hide
+  them. `remove` cannot take them off (revert the role and make it again). **Kind `role` gives the role only to the
+  application user the environment's Write Access list names as its flow writer** (plan and apply; a person, another
+  app user, the flow writer before its row, or a list naming two flow writers are refused; this rule never refuses
+  taking it off). The role holds anything but read only on flows. **The guard refuses a batch apply that includes an
+  exception plan** (both decision models), so its prompt is never shared and never cut. Round 2 (10 findings) also:
+  for every role, anything but read is refused when the privilege a table hands back belongs to a protected table, or
+  when the table is on the toolkit's app-definition list (by entity set name), at plan and apply.
+  **Tightened for every role** (C2 review 12/1, 17 findings): a plan-file row that looks named (any `named` key, access
+  "privilege", a null table) must be exactly a named row of the Flow Writer plan (`named: 1` had passed the plan-file
+  check as a table row while apply read it as named); each row is re-read against ITS OWN row (table, access, name, id,
+  depth), not any row; a plan-file table must be a lowercase logical name; callback registrations, process triggers,
+  flow binaries and process stages join the read-only security and code tables. Tests in
+  `securityrole_flowwriter.test.js`, `role_flowwriter.test.js` and `approval.test.js`;
+  `mutate_2026_12_01_flowwriter_role.js` 42 of 42; C2 review `reviews/2026-12-01_flowwriter_role` (17), `_r2` (10),
+  narrow `_r3` (1, a tightening kept); `replay_shadow.js --allowed` 579 rows, 0 newly stopped.
 - **1.11.47** (2026-12-01: the flow writer build-out, piece 1: its roles are checked, doctor readiness, the log entry keeps its before-state, two guard sign-in rules)
   **The flow writer's own roles are checked** (C2 review 11/30 round 3 F8, the code check): the application user's
   security roles, held directly AND through every team it is in, are read where its row and user are read (plan,

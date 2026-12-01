@@ -190,6 +190,27 @@ test('the prompt names an application user change and a new security role with e
   assert.equal(approvalText({ verb: 'apply', keys: ['20261109-150005-aaaaaaa5'] }), "Add '#_ sbrmapps Job (read)' to # Job (application user d4000000-0000-0000-0000-000000000001) in the HGS apps");
 });
 
+test('the prompt names the one-role exception\'s privileges by name (1.11.48, the Flow Writer role)', () => {
+  const { approvalText } = require('../../guard/guard');
+  const store = require('../lib/store');
+  const put = (id, rec) => fs.writeFileSync(path.join(store.dir('plans'), `${id}.json`), JSON.stringify(rec));
+  put('20261201-150001-aaaaaaa1', { kind: 'securityrole', app: 'Donor App Dev', action: 'create', name: '#_ toolkit Flow Writer', writes: true,
+    privileges: [{ access: 'write', table: 'workflow', depth_word: 'businessunit' },
+      { access: 'privilege', table: null, named: true, privilege_name: 'prvFlow', depth_word: 'organization' }], severity: { lines: [] } });
+  assert.equal(approvalText({ verb: 'apply', keys: ['20261201-150001-aaaaaaa1'] }), "Create the security role '#_ toolkit Flow Writer' in the Donor App Dev (WRITES); ONE-ROLE EXCEPTION (Dylan 12/1/26): write workflow (businessunit), prvFlow (organization, by name): nothing else; plus the baseline Dataverse gives every role (Read on plug-ins, Read, Create and Write on SharePoint data)");
+  // Review 12/1 F3/F6: a plan using only the flow-write part says the exception too; reads stay in the plain list.
+  put('20261201-150002-aaaaaaa2', { kind: 'securityrole', app: 'Donor App Dev', action: 'create', name: '#_ toolkit Flow Writer', writes: true,
+    privileges: [{ access: 'read', table: 'workflow', depth_word: 'businessunit' }, { access: 'append', table: 'workflow', depth_word: 'user' }], severity: { lines: [] } });
+  assert.equal(approvalText({ verb: 'apply', keys: ['20261201-150002-aaaaaaa2'] }), "Create the security role '#_ toolkit Flow Writer' in the Donor App Dev (WRITES); ONE-ROLE EXCEPTION (Dylan 12/1/26): append workflow (user): read workflow (businessunit); plus the baseline Dataverse gives every role (Read on plug-ins, Read, Create and Write on SharePoint data)");
+  // Review 12/1 F2/F14: a long list never pushes the exception past the prompt's cut.
+  const many = ['sbrm_guest', 'sbrm_bednight', 'contact', 'account', 'sbrm_mealcount', 'sbrm_setting', 'sbrm_waitlistcount', 'sbrm_program', 'sbrm_house', 'sbrm_payment']
+    .flatMap((tb) => ['read', 'create', 'write', 'delete', 'append', 'appendto', 'assign', 'share'].map((a) => ({ access: a, table: tb, depth_word: 'user' })));
+  put('20261201-150003-aaaaaaa3', { kind: 'securityrole', app: 'Donor App Dev', action: 'create', name: '#_ toolkit Flow Writer', writes: true,
+    privileges: [...many, { access: 'write', table: 'workflow', depth_word: 'businessunit' }, { access: 'privilege', table: null, named: true, privilege_name: 'prvWorkflowExecution', depth_word: 'organization' }], severity: { lines: [] } });
+  const long = approvalText({ verb: 'apply', keys: ['20261201-150003-aaaaaaa3'] });
+  assert.match(long.slice(0, 300), /ONE-ROLE EXCEPTION \(Dylan 12\/1\/26\): write workflow \(businessunit\), prvWorkflowExecution \(organization, by name\)/);
+});
+
 test('the prompt names every privilege taken off an existing role, who holds it, and what an undo gives back (1.11.43)', () => {
   const { approvalText } = require('../../guard/guard');
   const store = require('../lib/store');
@@ -211,4 +232,29 @@ test('the prompt names every privilege taken off an existing role, who holds it,
     "Take create on sbrm_guest (organization) off the security role '#_ SBRM Idle' in the HGS apps; the role is held by 1 person, 0 application users and 0 teams");
   assert.equal(approvalText({ verb: 'apply', keys: ['20261123-150003-aaaaaaa3'] }),
     "Give prvCreatesbrm_WaitlistCount (Global) back to the security role '#_ SBRM Normal' in the HGS apps; the role is held by 2 people, 1 application user and 1 team (an undo)");
+});
+
+test('a plan using the one-role exception is applied on its own; both guard models refuse it in a batch (1.11.48, review 12/1 r2)', () => {
+  const G = require('../../guard/guard');
+  const N = require('../../guard/guard_next');
+  const store = require('../lib/store');
+  const put = (id, rec) => fs.writeFileSync(path.join(store.dir('plans'), `${id}.json`), JSON.stringify(rec));
+  put('20261201-160001-bbbbbbb1', { kind: 'securityrole', app: 'Donor App Dev', action: 'create', name: '#_ toolkit Flow Writer', writes: true,
+    privileges: [{ access: 'write', table: 'workflow', depth_word: 'businessunit' }], severity: { lines: [] } });
+  put('20261201-160002-bbbbbbb2', { kind: 'securityrole', app: 'Donor App Dev', action: 'create', name: '#_ Job (read)', writes: false,
+    privileges: [{ access: 'read', table: 'contact', depth_word: 'organization' }], severity: { lines: [] } });
+  put('20261201-160003-bbbbbbb3', { kind: 'securityrole', app: 'Donor App Dev', action: 'create', name: '#_ toolkit Flow Writer', writes: true,
+    privileges: [{ access: 'read', table: 'workflow', depth_word: 'businessunit' }, { access: 'privilege', table: null, named: true, privilege_name: 'prvFlow', depth_word: 'organization' }], severity: { lines: [] } });
+  const own = (G._internals.ownEngine() || '').replace(/\\/g, '/');
+  const A = (ids) => ({ tool_name: 'Bash', tool_input: { command: `node "${own}" apply ${ids.join(' ')}` }, permission_mode: 'default' });
+  for (const V of [G, N]) {
+    assert.ok(V.approvalVerdict(A(['20261201-160001-bbbbbbb1'])).ask, 'alone it asks');
+    assert.ok(V.approvalVerdict(A(['20261201-160002-bbbbbbb2', '20261201-160003-bbbbbbb3'])).ask === undefined);
+    assert.match(V.approvalVerdict(A(['20261201-160002-bbbbbbb2', '20261201-160001-bbbbbbb1'])).block, /batch apply that includes a plan using the one-role exception/);
+    assert.match(V.approvalVerdict(A(['20261201-160002-bbbbbbb2', '20261201-160003-bbbbbbb3'])).block, /one-role exception/, 'a named privilege counts');
+    assert.ok(V.approvalVerdict(A(['20261201-160002-bbbbbbb2', '20261201-169999-bbbbbbb9'])).ask, 'a missing plan is not the exception (the engine refuses it)');
+    // Two plans without the exception still batch.
+    put('20261201-160004-bbbbbbb4', { kind: 'securityrole', app: 'Donor App Dev', action: 'create', name: '#_ Job2 (read)', writes: false, privileges: [{ access: 'read', table: 'workflow', depth_word: 'organization' }], severity: { lines: [] } });
+    assert.ok(V.approvalVerdict(A(['20261201-160002-bbbbbbb2', '20261201-160004-bbbbbbb4'])).ask, 'no exception: a batch asks');
+  }
 });

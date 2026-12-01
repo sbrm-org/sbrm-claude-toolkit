@@ -132,6 +132,9 @@ function mergeAccessLists(lists) {
 //     other environment the app user holds SBRM's narrow role, not Microsoft's broad one.
 //   - no role at all: nothing could be written as it, so it is said plainly.
 // Microsoft's two roles are matched by their role TEMPLATE id (the same in every environment) and by name.
+// The one SBRM role kind "securityrole" may give write on flows (Dylan's one-role exception, 12/1/26), and that kind
+// "role" gives only to the application user this environment's list names as its flow writer (1.11.48).
+const FLOW_WRITER_ROLE = '#_ toolkit Flow Writer';
 const BROAD_ROLES = [
   { name: 'System Administrator', template: '627090ff-40a3-4053-8790-584edc5be201', dev_ok: false },
   { name: 'System Customizer', template: '119f245c-3cc8-4b62-b31c-d1a046ced15d', dev_ok: true },
@@ -190,4 +193,4 @@ function flowWriterRoleProblem(roles, { dev = false, appName = 'this app' } = {}
   return null;
 }
 
-module.exports = { readAccess, resolveAccess, mergeAccessLists, serviceAccounts, flowWriters, isDevCopy, flowWriterRoles, flowWriterRoleProblem, roleLabel, BROAD_ROLES, SERVICE_LEVEL, FLOWWRITER_LEVEL, FLOWWRITER_COLUMN, ACCESS_SET, TOOLKIT_SETS, LOG_TABLES, APP_DEFINITION_SETS };
+module.exports = { readAccess, resolveAccess, mergeAccessLists, serviceAccounts, flowWriters, isDevCopy, flowWriterRoles, flowWriterRoleProblem, roleLabel, FLOW_WRITER_ROLE, BROAD_ROLES, SERVICE_LEVEL, FLOWWRITER_LEVEL, FLOWWRITER_COLUMN, ACCESS_SET, TOOLKIT_SETS, LOG_TABLES, APP_DEFINITION_SETS };

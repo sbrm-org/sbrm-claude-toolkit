@@ -17,6 +17,16 @@
 // business units, field security, solutions, flows, plug-ins, web resources, the Write Log); a name outside SBRM's
 // "#_ " form. Giving the role to someone is kind "role" (an application user by `app_user`).
 //
+// The ONE exception (1.11.48; Dylan 12/1/26: "I rule a one role exception so the toolkit can create the role"): the
+// role the SBRM Toolkit Flow Writer app holds to turn on and edit flows (Shared Dataverse Write\flow_writer\PLAN.md).
+// Only a role named exactly FLOW_WRITER_ROLE may hold, besides what any role may: write, append and appendto on flows
+// (table workflow) at user or businessunit depth, never wider (every person who makes flows and SBRM App Admin sit in
+// the root business unit in all five apps, read 12/1/26, so the flows it acts on are in reach), and the two privileges
+// that belong to no table, prvFlow and prvWorkflowExecution, which Dataverse gives only at organization depth (a job
+// names them as {privilege, depth}). Nothing else is lifted: no create, delete, assign or share on flows, nothing on the
+// other security and code tables, nothing for any other name. Action "remove" cannot take these off (flows stay a
+// protected table there); to change the role, revert it (deletes it while nobody holds it) and make it again.
+//
 // Action "remove" (1.11.43; Dylan 11/20/26, "Build both into the toolkit", after an operator clicked New on the
 // shelter waitlist and hit a duplicate): take privileges OFF an EXISTING SBRM role, e.g. Create on one table so its
 // New button disappears for everyone who holds the role. Job: `role` (the existing "#_ " role's name) + `remove`
@@ -40,7 +50,7 @@ const CONTRACT = 'sbrm-dv-job/1';
 const MAX_AGE_MS = 24 * 3600 * 1000;
 const MAX_TABLES = 50;
 const TOP_KEYS = new Set(['contract', 'kind', 'env', 'name', 'description', 'privileges', 'writes', 'role', 'remove', 'source', 'reason', 'intent']);
-const PRIV_KEYS = new Set(['table', 'access', 'depth']);
+const PRIV_KEYS = new Set(['table', 'access', 'depth', 'privilege']);
 const REMOVE_KEYS = new Set(['table', 'access']);
 const NEW_ROLE_KEYS = ['name', 'description', 'privileges', 'writes'];
 // access word -> Dataverse PrivilegeType
@@ -56,8 +66,21 @@ const PROTECTED = new Set(['role', 'roleprivileges', 'privilege', 'systemuser', 
   'teamroles', 'teammembership', 'teamprofiles', 'businessunit', 'organization', 'fieldsecurityprofile', 'fieldpermission',
   'systemuserprofiles', 'solution', 'solutioncomponent', 'publisher', 'workflow', 'pluginassembly', 'plugintype', 'pluginpackage',
   'sdkmessageprocessingstep', 'sdkmessageprocessingstepimage', 'serviceendpoint', 'customapi', 'webresource',
-  'environmentvariabledefinition', 'environmentvariablevalue', 'connectionreference', 'sbrm_dataversewritelog']);
+  'environmentvariabledefinition', 'environmentvariablevalue', 'connectionreference', 'sbrm_dataversewritelog',
+  // 1.11.48 (review 12/1 F7/F12): what makes code run on a row event or holds a flow's or process's definition, which
+  // the 11/9 rule ("the security and code tables") covers and access.js already classes as app definition.
+  'callbackregistration', 'processtrigger', 'workflowbinary', 'processstage']);
 const NEVER_NAMED = new Set(['system administrator', 'system customizer']);
+// The one exception (Dylan 12/1/26; header). The name is matched exactly, case included.
+const { FLOW_WRITER_ROLE, APP_DEFINITION_SETS } = require('./access'); // '#_ toolkit Flow Writer'; kind role gives it only to the flow writer
+const FLOW_WRITER_TABLES = { workflow: { access: new Set(['read', 'write', 'append', 'appendto']), depths: new Set(['user', 'businessunit']) } };
+const FLOW_WRITER_NAMED = new Map([['prvflow', 'prvFlow'], ['prvworkflowexecution', 'prvWorkflowExecution']]);
+const isFlowWriterRole = (name) => name === FLOW_WRITER_ROLE;
+// True when the exception covers this access on this protected table for this role name.
+const flowWriterLifts = (name, table, access, depthWord) => {
+  const t = isFlowWriterRole(name) && has(FLOW_WRITER_TABLES, table) ? FLOW_WRITER_TABLES[table] : null;
+  return Boolean(t) && access.every((a) => t.access.has(a)) && t.depths.has(depthWord);
+};
 // What Dataverse gives every new role, as read live 11/9/26 (the 10/21 reference role, HGS), all at Global. A
 // privilege on a fresh role outside this list is NOT treated as baseline (review F10 11/9): if Microsoft changes the
 // baseline, the read-back says "unexpected" and the role stays revertable, rather than accepting it silently.
@@ -106,6 +129,20 @@ function validateSecurityRoleJob(raw, { envs }) {
       const at = `privilege ${i + 1}`;
       if (!obj(p)) { err(`${at}: must be an object {table, access, depth}`); return; }
       for (const k of Object.keys(p)) if (!PRIV_KEYS.has(k)) err(`${at}: unknown key "${k}"`);
+      if (has(p, 'privilege')) {
+        // A privilege that belongs to no table, by name: only the Flow Writer role's two (the one exception).
+        if (has(p, 'table') || has(p, 'access')) err(`${at}: a privilege by name is {privilege, depth}, without "table" or "access"`);
+        const pn = typeof p.privilege === 'string' ? FLOW_WRITER_NAMED.get(p.privilege.trim().toLowerCase()) : undefined;
+        if (!isFlowWriterRole(name)) err(`${at}: a privilege by name is given only to the role '${FLOW_WRITER_ROLE}' (Dylan's one-role exception, 12/1/26)`);
+        else if (!pn) err(`${at}: the only privileges given by name are ${[...FLOW_WRITER_NAMED.values()].join(' and ')}`);
+        if (p.depth !== 'organization') err(`${at}: ${pn || 'a privilege by name'} exists only at organization depth`);
+        if (pn && seen.has(`privilege:${low(pn)}`)) err(`${at}: ${pn} appears more than once`);
+        if (pn) seen.add(`privilege:${low(pn)}`);
+        anyWrite = true;
+        if (raw.writes !== true) err(`${at}: ${pn || 'a privilege by name'} needs "writes": true on the job`);
+        if (pn) privileges.push({ privilege: pn, depth: 'organization' });
+        return;
+      }
       const table = typeof p.table === 'string' ? p.table.trim().toLowerCase() : '';
       if (!TABLE.test(table)) err(`${at}: "table" must be the table's logical name (e.g. sbrm_guest)`);
       else if (seen.has(table)) err(`${at}: ${table} appears more than once (list every access for a table in one entry)`);
@@ -120,14 +157,20 @@ function validateSecurityRoleJob(raw, { envs }) {
       if (writes.length && raw.writes !== true) err(`${at}: ${writes.join(', ')} on ${table || 'this table'} needs "writes": true on the job (a role made here reads only unless the job says otherwise)`);
       const wc = access.filter((a) => WRITE_CLASS.has(a));
       if (wc.length && p.depth === 'organization') err(`${at}: ${wc.join(', ')} at organization depth is never given here (a role made here changes only what its own user owns, its business unit's at most); Ask Dylan`);
-      if (writes.length && PROTECTED.has(table)) err(`${at}: ${table} decides who can do what or runs code, so a role made here may only read it`);
+      if (writes.length && PROTECTED.has(table) && !flowWriterLifts(name, table, access, p.depth)) {
+        err(isFlowWriterRole(name) && has(FLOW_WRITER_TABLES, table)
+          ? `${at}: the one-role exception gives ${table} only read, write, append and appendto, at user or businessunit depth`
+          : `${at}: ${table} decides who can do what or runs code, so a role made here may only read it`);
+      }
+      // Round 2 (12/1) F10: the Flow Writer role is for flow work only; on any other table it reads.
+      if (isFlowWriterRole(name) && writes.length && !has(FLOW_WRITER_TABLES, table)) err(`${at}: the role '${FLOW_WRITER_ROLE}' holds anything but read only on flows (the one-role exception); ${table || 'this table'} may only be read`);
       privileges.push({ table, access, depth: p.depth });
     });
   }
   if (raw.writes === true && !anyWrite && Array.isArray(raw.privileges) && raw.privileges.length) err('"writes": true but every privilege is read: leave "writes" out');
 
   const intent = raw.intent;
-  const count = privileges.reduce((n, p) => n + p.access.length, 0);
+  const count = privileges.reduce((n, p) => n + (p.privilege ? 1 : p.access.length), 0);
   if (!obj(intent)) err('"intent" is required: {verb: "securityrole", name, privileges (how many), writes}');
   else if (!errors.length) {
     const mism = [];
@@ -221,8 +264,8 @@ function readUnit(dv, id) {
 // A table's privileges from its metadata, or null when there is no such table.
 function tablePrivileges(dv, table) {
   try {
-    const m = dv.get(`EntityDefinitions(LogicalName='${table}')?$select=LogicalName,OwnershipType,Privileges`);
-    return { ownership: m.OwnershipType || null, privileges: Array.isArray(m.Privileges) ? m.Privileges : [] };
+    const m = dv.get(`EntityDefinitions(LogicalName='${table}')?$select=LogicalName,EntitySetName,OwnershipType,Privileges`);
+    return { ownership: m.OwnershipType || null, set: m.EntitySetName ? String(m.EntitySetName).toLowerCase() : null, privileges: Array.isArray(m.Privileges) ? m.Privileges : [] };
   } catch (e) {
     if (e instanceof DataverseError && /0x80060888|0x8004431a|0x80040217|not found|does not exist|could not find/i.test(`${e.code} ${e.message}`)) return null;
     throw e;
@@ -342,11 +385,22 @@ const sameSet = (a, b) => {
   return x.length === y.length && x.every((v, i) => v === y[i]);
 };
 
-// Resolve the job's table entries to privilege rows; returns { rows, problems }.
-function resolvePrivileges(dv, entries) {
+// Resolve the job's table entries to privilege rows; returns { rows, problems }. `name` is the role's (the one-role
+// exception is keyed on it). Round 2 (12/1) F5/F7/F8: anything but read is refused when the privilege the table's
+// metadata hands back BELONGS to a protected table (privileges can be shared across tables), and when the table is
+// on the toolkit's own app-definition list (access.js APP_DEFINITION_SETS, by its entity set name), not only PROTECTED.
+function resolvePrivileges(dv, entries, name) {
   const rows = [];
   const problems = [];
   for (const e of entries) {
+    if (e.privilege) {
+      // The Flow Writer role's two privileges that belong to no table (the one exception), by their name.
+      const found = dv.get(`privileges?$select=privilegeid,name,canbeglobal&$filter=${enc(`name eq '${q(e.privilege)}'`)}`).value || [];
+      if (found.length !== 1) { problems.push(`there is ${found.length ? 'more than one' : 'no'} privilege named ${e.privilege}`); continue; }
+      if (!found[0].canbeglobal) { problems.push(`${e.privilege} cannot be given at organization depth`); continue; }
+      rows.push({ table: null, access: 'privilege', named: true, depth_word: 'organization', depth: 'Global', privilege_id: low(found[0].privilegeid), privilege_name: String(found[0].name) });
+      continue;
+    }
     const meta = tablePrivileges(dv, e.table);
     if (!meta) { problems.push(`there is no table named ${e.table}`); continue; }
     const depth = DEPTH[e.depth];
@@ -357,6 +411,14 @@ function resolvePrivileges(dv, entries) {
         const ok = Object.entries(CAN).filter(([, flag]) => p[flag]).map(([d]) => WORD_FOR[d]);
         problems.push(`${a} on ${e.table} cannot be given at ${e.depth} depth${meta.ownership === 'OrganizationOwned' ? ' (an organization-owned table)' : ''}; it allows ${ok.join(', ') || 'none'}`);
         continue;
+      }
+      if (a !== 'read') {
+        const owner = privilegeTable(p.Name);
+        if (owner && owner !== e.table && PROTECTED.has(owner)) { problems.push(`${a} on ${e.table} is the privilege ${p.Name}, which belongs to ${owner}; a role made here may only read that`); continue; }
+        if (meta.set && APP_DEFINITION_SETS.has(meta.set) && !flowWriterLifts(name, e.table, [a], e.depth)) {
+          problems.push(`${e.table} is part of how the app itself is built (the toolkit's app-definition list), so a role made here may only read it`);
+          continue;
+        }
       }
       rows.push({ table: e.table, access: a, depth_word: e.depth, depth, privilege_id: low(p.PrivilegeId), privilege_name: String(p.Name) });
     }
@@ -476,7 +538,7 @@ async function planSecurityRole(dv, job, { envs, access, warnRows = severity.DEF
   if (clash.length) problems.push(`a role named '${clash[0].name}' already exists in the ${app}; choose another name`);
   const units = rootUnit(dv);
   if (units.length !== 1) problems.push(`could not read the ${app}'s root business unit (${units.length} found)`);
-  const { rows, problems: p2 } = resolvePrivileges(dv, job.privileges);
+  const { rows, problems: p2 } = resolvePrivileges(dv, job.privileges, job.name);
   problems.push(...p2);
   if (problems.length) throw new PlanRefused(problems, 'invalid_job');
   const plan = {
@@ -504,11 +566,21 @@ function admin(dv, env, app, access) {
 
 function privLines(plan) {
   const byTable = new Map();
+  const named = [];
   for (const r of plan.privileges) {
+    if (r.named === true) { named.push(`${r.privilege_name} (${r.depth_word})`); continue; }
     if (!byTable.has(r.table)) byTable.set(r.table, []);
     byTable.get(r.table).push(`${r.access} (${r.depth_word})`);
   }
-  return [...byTable].map(([t, xs]) => `    ${t}: ${xs.join(', ')}`);
+  return [...[...byTable].map(([t, xs]) => `    ${t}: ${xs.join(', ')}`), ...(named.length ? [`    by name, no table: ${named.join(', ')}`] : [])];
+}
+
+// The one exception, said in the prompt whenever a plan uses it (Dylan 12/1/26).
+function exceptionLines(plan) {
+  const used = plan.privileges.filter((r) => r.named === true || (r.access !== 'read' && PROTECTED.has(r.table)));
+  if (!used.length) return [];
+  return [`  ONE-ROLE EXCEPTION (Dylan 12/1/26): ${used.map((r) => (r.named === true ? r.privilege_name : `${r.access} on ${r.table} (${r.depth_word})`)).join(', ')}.`,
+    `  No other role made here may hold these; '${FLOW_WRITER_ROLE}' is the role the SBRM Toolkit Flow Writer app holds to turn on and edit flows.`];
 }
 
 function editLines(plan) {
@@ -550,7 +622,7 @@ function securityRoleSummary(plan) {
   } else if (plan.action === 'delete') {
     out.push(`  Nobody holds it. Its ${plan.expect_privileges.length} privileges are what the plan that made it left.`, '', '  Not undone by revert: re-create it with a new job.');
   } else {
-    out.push('  Privileges:', ...privLines(plan), `  Business unit: ${plan.unit.name} (Dataverse copies the role to every business unit)`,
+    out.push('  Privileges:', ...privLines(plan), ...exceptionLines(plan), `  Business unit: ${plan.unit.name} (Dataverse copies the role to every business unit)`,
       '  Dataverse also gives every new role its baseline at organization depth: Read on plug-ins and SDK messages, and Read,',
       '  Create and Write on SharePoint data (the 10/21 hand-made role carries the same). The read-back lists it.', '',
       '  Can be undone with revert (it deletes the role, while nobody holds it).');
@@ -597,10 +669,21 @@ function planShapeProblems(plan) {
     if (!Array.isArray(plan.privileges) || !plan.privileges.length) bad.push('no privileges');
     else {
       for (const r of plan.privileges) {
-        if (!obj(r) || !GUID.test(String(r.privilege_id)) || !has(ACCESS, r.access) || DEPTH[r.depth_word] !== r.depth) { bad.push('a privilege row that is not one a plan makes'); break; }
+        if (obj(r) && (has(r, 'named') || r.access === 'privilege' || r.table === null)) {
+          // The one exception's no-table privileges: only on the Flow Writer role, only its two, only as a plan makes
+          // them. ANY row that looks named comes here and must be exactly so (review 12/1 F1: `named: 1` passed as a
+          // table row here while apply treated it as named).
+          const ok = r.named === true && isFlowWriterRole(plan.name) && FLOW_WRITER_NAMED.has(low(r.privilege_name)) && GUID.test(String(r.privilege_id))
+            && r.table === null && r.access === 'privilege' && r.depth === 'Global' && r.depth_word === 'organization' && plan.writes === true;
+          if (!ok) { bad.push(`the privilege ${r.privilege_name} by name`); break; }
+          continue;
+        }
+        // The table as validate leaves it: a lowercase logical name (review 12/1 F8: 'Workflow' skipped the protected check).
+        if (!obj(r) || typeof r.table !== 'string' || !TABLE.test(r.table) || !GUID.test(String(r.privilege_id)) || !has(ACCESS, r.access) || DEPTH[r.depth_word] !== r.depth) { bad.push('a privilege row that is not one a plan makes'); break; }
         if (!plan.writes && r.access !== 'read') { bad.push(`${r.access} on a read-only role`); break; }
         if (WRITE_CLASS.has(r.access) && r.depth === 'Global') { bad.push(`${r.access} at organization depth`); break; }
-        if (r.access !== 'read' && PROTECTED.has(r.table)) { bad.push(`${r.access} on ${r.table}`); break; }
+        if (r.access !== 'read' && PROTECTED.has(r.table) && !flowWriterLifts(plan.name, r.table, [r.access], r.depth_word)) { bad.push(`${r.access} on ${r.table}`); break; }
+        if (r.access !== 'read' && isFlowWriterRole(plan.name) && !has(FLOW_WRITER_TABLES, r.table)) { bad.push(`${r.access} on ${r.table} for the Flow Writer role`); break; }
       }
     }
   } else if (plan && plan.action === 'delete') {
@@ -791,15 +874,19 @@ function applyCreate(plan, dv, me, acc, { id, file, fs, confirm, now }) {
   // The privileges again from metadata: the same ids, the depth still allowed.
   const entries = [];
   for (const r of plan.privileges) {
+    if (r.named === true) { entries.push({ privilege: r.privilege_name, depth: 'organization' }); continue; }
     let e = entries.find((x) => x.table === r.table);
     if (!e) { e = { table: r.table, access: [], depth: r.depth_word }; entries.push(e); }
     if (e.depth !== r.depth_word) refuse(`the plan gives ${r.table} two depths.`, 'plan_tampered');
     e.access.push(r.access);
   }
-  const again = resolvePrivileges(dv, entries);
+  const again = resolvePrivileges(dv, entries, plan.name);
   if (again.problems.length) refuse(`the tables changed since the plan: ${again.problems.join('; ')}.`, 'snapshot_moved');
   for (const r of plan.privileges) {
-    if (!again.rows.some((x) => x.privilege_id === r.privilege_id && x.depth === r.depth)) refuse(`${r.privilege_name} is not what the table's metadata says since the plan.`, 'snapshot_moved');
+    // Each row against ITS OWN re-read row: the same table, access, name, id and depth (review 12/1 F5, F15: a row
+    // carrying another row's id, or another privilege's name, matched some row before and was sent as that one).
+    const own = (x) => x.table === r.table && x.access === r.access && same(x.privilege_name, r.privilege_name);
+    if (!again.rows.some((x) => own(x) && x.privilege_id === r.privilege_id && x.depth === r.depth)) refuse(`${r.privilege_name} is not what the table's metadata says since the plan.`, 'snapshot_moved');
   }
   const view = { ...plan, access: acc.level };
   const answer = confirm({ summaryText: securityRoleSummary(view), detailText: securityRoleDetail(view, { id }), title: `SBRM: approve this new security role in the ${plan.app}?` });

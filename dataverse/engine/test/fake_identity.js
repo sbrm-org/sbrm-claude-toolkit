@@ -43,11 +43,13 @@ const BASELINE = ['prvReadPluginAssembly', 'prvReadPluginType', 'prvReadSdkMessa
   'prvWriteSharePointData'];
 const TYPES = ['Create', 'Read', 'Write', 'Delete', 'Assign', 'Share', 'Append', 'AppendTo'];
 
+// Entity set names as Dataverse gives them (1.11.48: the app-definition check reads them); the rest add an s.
+const SET_NAME = { callbackregistration: 'callbackregistrations', connectionreference: 'connectionreferences', workflow: 'workflows' };
 function tableMeta(logical, ownership = 'UserOwned') {
   const org = ownership === 'OrganizationOwned';
   const types = org ? ['Create', 'Read', 'Write', 'Delete', 'Append', 'AppendTo'] : TYPES;
   return {
-    LogicalName: logical, OwnershipType: ownership,
+    LogicalName: logical, EntitySetName: SET_NAME[logical] || `${logical}s`, OwnershipType: ownership,
     Privileges: types.map((t) => ({ Name: `prv${t}${logical}`, PrivilegeId: pid(`prv${t}${logical}`), PrivilegeType: t,
       CanBeBasic: !org, CanBeLocal: !org, CanBeDeep: !org, CanBeGlobal: true })),
   };
@@ -93,7 +95,11 @@ function data() {
       role: tableMeta('role', 'OrganizationOwned'),
       workflow: tableMeta('workflow'),
       sbrm_dataversewritelog: tableMeta('sbrm_dataversewritelog'),
+      callbackregistration: tableMeta('callbackregistration'),
+      solution: tableMeta('solution', 'OrganizationOwned'),
+      connectionreference: tableMeta('connectionreference'),
     },
+    named: { prvFlow: true, prvWorkflowExecution: true, prvActOnBehalfOfAnotherUser: true }, // privileges with no table -> canbeglobal
   };
 }
 
@@ -181,7 +187,7 @@ function fakeIdentityDv({ email = 'admin@example.org', userId = IDS.me, d = data
         const keep = matcher(decodeURIComponent(m[3]));
         return { value: d[m[1]].filter(keep).map((r) => pick(r, m[2].split(','))) };
       }
-      if ((m = /^EntityDefinitions\(LogicalName='([a-z0-9_]+)'\)\?\$select=LogicalName,OwnershipType,Privileges$/.exec(p))) {
+      if ((m = /^EntityDefinitions\(LogicalName='([a-z0-9_]+)'\)\?\$select=LogicalName,(?:EntitySetName,)?OwnershipType,Privileges$/.exec(p))) {
         const t = d.tables[m[1]];
         if (!t) throw new DataverseError(`Could not find an entity with name ${m[1]}`, { code: '0x80060888' });
         return JSON.parse(JSON.stringify(t));
@@ -201,6 +207,14 @@ function fakeIdentityDv({ email = 'admin@example.org', userId = IDS.me, d = data
         const name = Object.entries(PRIV).find(([, i]) => same(i, m[1]));
         if (!name) throw notFound();
         return { privilegeid: m[1], name: name[0] };
+      }
+      // 1.11.48: a privilege that belongs to no table, by name (the Flow Writer exception), as read live 12/1/26 in
+      // Donor App Dev: prvFlow and prvWorkflowExecution, canbeglobal true and nothing narrower.
+      if ((m = /^privileges\?\$select=privilegeid,name,canbeglobal&\$filter=(.*)$/.exec(p))) {
+        const f = /^name eq '(.*)'$/.exec(decodeURIComponent(m[1]));
+        if (!f) throw new Error(`fake_identity: unsupported privileges filter ${m[1]}`);
+        const want = f[1].replace(/''/g, "'");
+        return { value: Object.entries(d.named).filter(([n]) => same(n, want)).map(([n, g]) => ({ privilegeid: pid(n), name: n, canbeglobal: g })) };
       }
       if ((m = /^RetrieveRolePrivilegesRole\(RoleId=([0-9a-f-]{36})\)$/.exec(p))) {
         const ps = d.roleprivs[m[1].toLowerCase()];
