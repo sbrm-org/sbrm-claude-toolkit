@@ -52,11 +52,79 @@ test('FAIL CLOSED: an unreadable or malformed value refuses; nothing falls back 
   assert.equal(SCHEMA, 'sbrm_ClosedFiscalYears');
 });
 
-test('load reads the value row first, then the default', () => {
+test('load reads the current value row; the definition default is never used (review F10)', () => {
   const dv = fakeDv();
   assert.deepEqual(load(dv), OPEN26);
   dv.fyLock = '{"closed_through": "2026-09-30", "locked_on": {"FY26": "2026-12-14"}}';
   assert.deepEqual(load(dv), LOCK26);
+  const onlyDefault = { get: () => ({ value: [{ defaultvalue: '{"closed_through":"2025-09-30","locked_on":{}}', environmentvariabledefinition_environmentvariablevalue: [] }] }) };
+  assert.throws(() => load(onlyDefault), (e) => e instanceof ClosedYearUnavailable && /default is never used/.test(e.message));
+});
+
+test('review round 1 (12/1/26): values every guard must refuse', () => {
+  const bad = {
+    'F6: lock date before the FY ended (year typo)': '{"closed_through":"2026-09-30","locked_on":{"FY26":"2025-12-14"}}',
+    'F6: lock date on the FY last day': '{"closed_through":"2026-09-30","locked_on":{"FY26":"2026-09-30"}}',
+    'F9/F21: locked_on for a year closed_through leaves open': '{"closed_through":"2025-09-30","locked_on":{"FY26":"2026-12-14"}}',
+    'F4: impossible month': '{"closed_through":"2026-09-30","locked_on":{"FY26":"2026-13-01"}}',
+    'F4: impossible day': '{"closed_through":"2026-09-30","locked_on":{"FY26":"2026-02-30"}}',
+    'F17: trailing newline': '{"closed_through":"2026-09-30","locked_on":{"FY26":"2026-12-14\\n"}}',
+    'instant without Z': '{"closed_through":"2026-09-30","locked_on":{"FY26":"2026-12-14T23:05:00"}}',
+  };
+  for (const [why, raw] of Object.entries(bad)) assert.throws(() => parse(raw), ClosedYearUnavailable, why);
+});
+
+test('the lock MOMENT: an exact instant, or a plain day read as the END of that day (Dylan 12/1/26, review F13)', () => {
+  const col = 'msnfp_bookdate';
+  const move27 = { [col]: '2026-10-05T07:00:00Z' };
+  const exact = parse('{"closed_through":"2026-09-30","locked_on":{"FY26":"2026-12-14T23:05:00Z"}}');
+  assert.equal(lateEntry('2026-09-10T07:00:00Z', '2026-12-14T23:06:00Z', move27, col, exact), true, 'a minute after');
+  assert.equal(lateEntry('2026-09-10T07:00:00Z', '2026-12-14T18:00:00Z', move27, col, exact), false, 'that morning');
+  assert.equal(lateEntry('2026-09-10T07:00:00Z', '2026-12-14T18:00:00Z', move27, col, LOCK26), false, 'day-only: same day never counts');
+  assert.equal(lateEntry('2026-09-10T07:00:00Z', '2026-12-15T08:00:00Z', move27, col, LOCK26), true, 'day-only: next day 08:00Z');
+  assert.equal(lateEntry('2026-09-10T07:00:00Z', '2026-12-15T07:59:59Z', move27, col, LOCK26), false, 'a second before');
+});
+
+test('changeProblem: only a fresh exact-instant lock or a clean reopen may be written (review round 2 F12/F13)', () => {
+  const { changeProblem } = require('../lib/closedyear');
+  const now = Date.parse('2026-12-14T23:10:00Z');
+  const open = '{"closed_through":"2025-09-30","locked_on":{}}';
+  const locked = '{"closed_through":"2026-09-30","locked_on":{"FY26":"2026-12-14T23:05:00Z"}}';
+  assert.equal(changeProblem(open, locked, now), null, 'a lock declared five minutes ago');
+  assert.equal(changeProblem(locked, open, now), null, 'a clean reopen (Dylan 12/1/26)');
+  assert.match(changeProblem(open, '{"closed_through":"2026-09-30","locked_on":{"FY26":"2026-10-14T23:05:00Z"}}', now), /not now/, 'month typo');
+  assert.match(changeProblem(open, '{"closed_through":"2026-09-30","locked_on":{"FY26":"2026-12-14"}}', now), /exact moment/, 'a typed day');
+  assert.match(changeProblem(open, '{"closed_through":"2025-09-30","locked_on":{"FY26":"2026-12-14T23:05:00Z"}}', now), /leaves FY26 open/, 'half a lock');
+  assert.match(changeProblem(locked, '{"closed_through":"2025-09-30","locked_on":{"FY26":"2026-12-14T23:05:00Z"}}', now), /leaves FY26 open/, 'half a reopen');
+  assert.match(changeProblem(locked, '{"closed_through":"2026-09-30","locked_on":{"FY26":"2026-12-15T00:00:00Z"}}', now), /never edited/, 'history edit');
+  assert.match(changeProblem(open, '{"closed_through":"2027-09-30","locked_on":{"FY26":"2026-12-14T23:05:00Z","FY27":"2027-12-14T23:05:00Z"}}', now), /one year at a time/, 'skips a year');
+  assert.match(changeProblem(open, 'not json', now), /not JSON/, 'an invalid new value');
+});
+
+test('review round 3 (12/1/26): no repair route, a lock moment within the last hour', () => {
+  const { changeProblem } = require('../lib/closedyear');
+  const open = '{"closed_through":"2025-09-30","locked_on":{}}';
+  const now = Date.parse('2026-12-14T23:10:00Z');
+  assert.match(changeProblem('not json', open, now), /current value .* not valid/, 'F9: an unreadable value is not repaired through the toolkit');
+  assert.match(changeProblem(null, open, now), /current value .* not valid/, 'F9: a blank value either');
+  assert.match(changeProblem(open, '{"closed_through":"2026-09-30","locked_on":{"FY26":"2026-12-14T21:00:00Z"}}', now), /not now/, 'F4: two hours old is refused');
+  assert.equal(changeProblem(open, '{"closed_through":"2026-09-30","locked_on":{"FY26":"2026-12-14T22:15:00Z"}}', now), null, 'F4: 55 minutes old is accepted');
+  assert.throws(() => parse('{"closed_through":"2026-09-30","locked_on":{"FY26":"2026-12-14T25:00:00Z"}}'), ClosedYearUnavailable, 'F15: impossible time refuses cleanly');
+});
+
+test('the late-entry note shows the Pacific date (review round 3 F16)', () => {
+  assert.match(lateEntryNote('2026-09-10T07:00:00Z', '2026-10-08T07:30:00Z'), /entered 10\/8\/2026/);
+  assert.match(lateEntryNote('2026-09-10T07:00:00Z', '2026-12-08T07:30:00Z'), /entered 12\/7\/2026/);
+});
+
+test('an instant in the first PDT hour of Oct 1 is after the FY ended (review round 2 F8)', () => {
+  assert.equal(parse('{"closed_through":"2026-09-30","locked_on":{"FY26":"2026-10-01T07:30:00Z"}}').locks[2026], '2026-10-01T07:30:00Z');
+  assert.throws(() => parse('{"closed_through":"2026-09-30","locked_on":{"FY26":"2026-10-01T06:59:59Z"}}'), ClosedYearUnavailable);
+});
+
+test('book dates with a UTC offset read the same as in Python (review F3)', () => {
+  assert.equal(bookDay('2025-10-01T00:00:00-07:00'), '2025-10-01');
+  assert.equal(bookDay('2025-10-01T07:00:00+02:00'), '2025-09-30');
 });
 
 test('the refusal says why in plain words', () => {
@@ -78,8 +146,8 @@ test('late entry: case for case with audited_fy.late_entry_fix (Dylan 10/8/26), 
   const move27 = { [col]: '2026-10-05T07:00:00Z' };
   assert.equal(lateEntry('2026-09-10T07:00:00Z', '2026-12-20T18:00:00Z', move27, col, LOCK26), true, 'FY26 created after the declared lock');
   assert.equal(lateEntry('2026-09-10T07:00:00Z', '2026-12-02T18:00:00Z', move27, col, LOCK26), false, 'created 12/2: after the retired Dec 1, before the declared lock');
-  assert.equal(lateEntry('2026-09-10T07:00:00Z', '2026-12-14T08:00:00Z', move27, col, LOCK26), true, 'at the declared moment');
-  assert.equal(lateEntry('2026-09-10T07:00:00Z', '2026-12-14T07:59:59Z', move27, col, LOCK26), false, 'a second before it');
+  assert.equal(lateEntry('2026-09-10T07:00:00Z', '2026-12-15T08:00:00Z', move27, col, LOCK26), true, 'at the declared moment (end of the declared day)');
+  assert.equal(lateEntry('2026-09-10T07:00:00Z', '2026-12-15T07:59:59Z', move27, col, LOCK26), false, 'a second before it');
 });
 
 test('pledge link: a closed-year gift may have ONLY its pledge link set or cleared (Dylan 10/16/26)', () => {

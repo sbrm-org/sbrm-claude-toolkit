@@ -27,6 +27,7 @@ const { DataverseError } = require('./cli');
 const { GUID } = require('./contract');
 const { atLeast } = require('./levels');
 const severity = require('./severity');
+const closedYear = require('./closedyear');
 
 const CONTRACT = 'sbrm-dv-job/1';
 const MAX_AGE_MS = 24 * 3600 * 1000;
@@ -203,6 +204,11 @@ async function planCore(dv, job, { envs, access, warnRows = severity.DEFAULT_WAR
   const bad = typeProblem(d.type, job.value);
   if (bad) throw new PlanRefused([`'${display}': ${bad}`], 'invalid_job');
   if (before === job.value) throw new PlanRefused([`'${display}' is already "${shown(before)}" (nothing to change)`], 'every_row_refused');
+  // The fiscal-year lock (lib/closedyear.js, Dylan 12/1/26) is checked where it is written: only a valid lock or reopen.
+  if (d.schemaname === closedYear.SCHEMA) {
+    const why = closedYear.changeProblem(before, job.value);
+    if (why) throw new PlanRefused([`'${display}': ${why}`], 'invalid_job');
+  }
 
   const valueId = String(v.environmentvariablevalueid).toLowerCase();
   const flows = flowsReading(dv, d.schemaname);
@@ -298,6 +304,10 @@ async function applySetting(plan, deps, { id, file, fs }) {
   if (live.ismanaged) throw new ApplyRefused(`the current value of '${s.displayname}' is now managed; managed components are never changed. Nothing was written.`, 'not_permitted');
   const liveValue = live.value === undefined ? null : live.value;
   if (liveValue !== plan.before.value) throw new ApplyRefused(`'${s.displayname}' has changed since the plan (now "${shown(liveValue)}", the plan read "${shown(plan.before.value)}"). Nothing was written; make a new plan.`, 'snapshot_moved');
+  if (d.schemaname === closedYear.SCHEMA) {
+    const why = closedYear.changeProblem(liveValue, plan.after.value, now.getTime());
+    if (why) throw new ApplyRefused(`'${s.displayname}': ${why}. Nothing was written.`, 'invalid_job');
+  }
   const etag = live['@odata.etag'];
   if (!etag) throw new ApplyRefused('no version tag came back, so the write could not be protected. Nothing was written.', 'snapshot_moved');
 

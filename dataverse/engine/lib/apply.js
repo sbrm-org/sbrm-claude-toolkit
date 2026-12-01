@@ -248,11 +248,11 @@ function applyPlan(id, deps) {
     view.severity = severity.assess({ count: view.rows.length, noun: plan.severity.noun, lasting: plan.severity.lasting, irreversible: plan.severity.irreversible, unproven: plan.severity.unproven }, { warnRows: plan.severity.warn_rows });
     if (severity.grew(plan.severity, view.severity)) throw new ApplyRefused('this change is bigger or more serious now than when it was planned. Make a new plan.', 'severity_grew');
   }
-  return finishApply({ plan, view, standing, moved, me, dv, confirm, now, file, sleep, clock });
+  return finishApply({ plan, view, standing, moved, me, dv, confirm, now, file, sleep, clock, fyLock });
 }
 
 // Steps 2 and 3: the approval, then write, read back, log, consume.
-function finishApply({ plan, view, standing, moved, me, dv, confirm, now, file, sleep = defaultSleep, clock = Date.now }) {
+function finishApply({ plan, view, standing, moved, me, dv, confirm, now, file, sleep = defaultSleep, clock = Date.now, fyLock = null }) {
   const base = {
     time: now.toISOString(), plan_id: plan.id, person: me, env: plan.env, app: plan.app, table: plan.table,
     mode: plan.mode, source: plan.source, reason: plan.reason, approval: 'prompt', left_out: view.refused,
@@ -272,6 +272,15 @@ function finishApply({ plan, view, standing, moved, me, dv, confirm, now, file, 
     const entry = { ...base, headline: headline(view), outcome: 'cancelled', note: answer.note || null, rows: [] };
     const logged = writeEntry(entry, dv);
     return { outcome: 'cancelled', note: answer.note || null, written: 0, failed: 0, left_out: view.refused, logged, rows: [], person: me };
+  }
+
+  // 2b. the closed-year lock read AGAIN after the approval (review F8, 12/1/26): a lock declared while the prompt was
+  // open stops the whole apply before anything is written. The plan stays, so a new apply re-checks every row.
+  if (plan.closed_year_column) {
+    const after = loadLock(dv);
+    if (JSON.stringify(after) !== JSON.stringify(fyLock)) {
+      throw new ApplyRefused('the fiscal-year lock (sbrm_ClosedFiscalYears) changed while this was waiting for approval. Nothing was written; apply again so every row is re-checked against it.', 'closed_year_changed');
+    }
   }
 
   // 3. write, read back, log, consume

@@ -217,7 +217,14 @@ function closedYearChildren(dv, envInfo, inv) {
   for (const c of Object.values(inv)) {
     const col = closedYear.guardFor(envInfo, c.set);
     if (!col) continue;
-    if (!today) today = closedYear.load(dv);
+    if (!today) {
+      // Refused like any plan (review F15): the merge carve-out moves closed-year gifts, but the count shown in the
+      // approval needs the lock. Apply does not re-read it: the move is allowed whatever the lock says (review F5).
+      try { today = closedYear.load(dv); } catch (e) {
+        if (e instanceof closedYear.ClosedYearUnavailable) throw new PlanRefused([e.message], e.reason);
+        throw e;
+      }
+    }
     for (let i = 0; i < c.ids.length; i += 50) {
       const chunk = c.ids.slice(i, i + 50);
       const f = encodeURIComponent(chunk.map((x) => `${c.pk} eq ${x}`).join(' or '));

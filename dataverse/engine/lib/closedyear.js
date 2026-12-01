@@ -12,12 +12,18 @@
 // ended), which went live 12/1/26 00:00 PT. The lock is the value of ONE environment variable in the environment,
 // `sbrm_ClosedFiscalYears` (JSON), read at every plan and every apply:
 //
-//   {"closed_through": "2025-09-30", "locked_on": {"FY26": "2026-12-14", ...}}
+//   {"closed_through": "2025-09-30", "locked_on": {"FY26": "2026-12-14T23:05:00Z", ...}}
 //
-// closed_through is the last day of the last closed FY (a Sep 30, never below 9/30/2025); locked_on holds the day
-// each FY from FY26 on was declared locked (the late-entry exception needs the lock MOMENT: that day at 08:00Z, 00:00
-// PST). FY25 and earlier locked under the old rule, so their moment stays Dec 1 08:00Z of the year they ended.
-// Declaring a lock = ONE change of that value through the `setting` kind (logged, revertable).
+// closed_through is the last day of the last closed FY (a Sep 30, never below 9/30/2025); locked_on holds the MOMENT
+// each FY from FY26 on was declared locked (the late-entry exception needs it): an exact UTC instant (Dylan 12/1/26,
+// "Exact time"), or a plain day read as the END of that day (next day 08:00Z, the safe side). It must fall after the
+// FY ended, and only for a year closed_through closes. FY25 and earlier locked under the old rule, so their moment
+// stays Dec 1 08:00Z of the year they ended. Declaring a lock = ONE change of that value through the `setting` kind
+// (logged; changeProblem below decides what may be written). Reopening (Dylan 12/1/26: allowed; "any admin could do
+// it") = closed_through back one year AND that year's locked_on entry removed; half of it refuses. A reopen cannot be
+// reverted to the old lock moment once that moment is more than an hour old: re-locking records a NEW moment (the safe
+// side for late entry). Known limit, ruled (Dylan 12/1/26, "admins are trusted"): a System Administrator can still
+// edit the variable in the maker portal, outside every check here.
 // FAIL CLOSED: a value that cannot be read or does not validate refuses the whole plan or apply. Nothing falls back
 // to a date rule.
 //
@@ -27,7 +33,36 @@
 const SCHEMA = 'sbrm_ClosedFiscalYears';
 const FLOOR_CLOSED = '2025-09-30'; // permanent: everything before FY26 is closed for good
 const DAY = /^\d{4}-\d{2}-\d{2}$/;
+const INSTANT = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}Z$/; // an exact UTC moment (review F13)
 const FY_KEY = /^FY(\d{2})$/;
+
+// A real calendar day (review F4: '2026-13-01' and '2026-02-30' matched the shape and were accepted).
+function realDay(d) {
+  const t = Date.parse(`${d}T00:00:00Z`);
+  return !Number.isNaN(t) && new Date(t).toISOString().slice(0, 10) === d;
+}
+
+// The UTC moment (ISO) FY<fy> locked, from a locked_on entry; refuses a value that is not a real day or instant, or
+// that falls before the FY ended (review F6: a year typo opened late entry for the whole closed year).
+function lockMoment(fy, raw) {
+  let day;
+  let moment;
+  if (typeof raw === 'string' && INSTANT.test(raw) && realDay(raw.slice(0, 10)) && !Number.isNaN(Date.parse(raw))
+    && new Date(Date.parse(raw)).toISOString().slice(0, 19) === raw.slice(0, 19)) { // NaN check: review round 3 F15
+    moment = raw;
+    // An instant is compared to the FY's end as an instant: Oct 1 00:00 PDT = 07:00Z (review round 2 F8: a fixed 8 h
+    // shift refused a valid lock declared between 00:00 and 01:00 PDT on Oct 1).
+    if (Date.parse(raw) < Date.parse(`${fy}-10-01T07:00:00Z`)) throw new ClosedYearUnavailable(`${SCHEMA} locked_on["FY${String(fy).slice(2)}"] is before FY${String(fy).slice(2)} ended (9/30/${fy})`);
+    return moment;
+  } else if (typeof raw === 'string' && DAY.test(raw) && realDay(raw)) {
+    day = raw;
+    moment = `${new Date(Date.parse(`${raw}T00:00:00Z`) + 24 * 3600 * 1000).toISOString().slice(0, 10)}T08:00:00Z`;
+  } else {
+    throw new ClosedYearUnavailable(`${SCHEMA} locked_on["FY${String(fy).slice(2)}"] is not a real date or UTC instant`);
+  }
+  if (day < `${fy}-10-01`) throw new ClosedYearUnavailable(`${SCHEMA} locked_on["FY${String(fy).slice(2)}"] is before FY${String(fy).slice(2)} ended (9/30/${fy})`);
+  return moment;
+}
 
 class ClosedYearUnavailable extends Error {
   constructor(message) {
@@ -37,7 +72,8 @@ class ClosedYearUnavailable extends Error {
   }
 }
 
-// The raw value (its value row, else its default) from the environment.
+// The CURRENT VALUE row's value from the environment. The definition's default is never used (review F10): the variable
+// was made with no default on purpose, so a lost value row refuses instead of silently reopening a year.
 function readRaw(dv) {
   const f = encodeURIComponent(`schemaname eq '${SCHEMA}'`);
   let rows;
@@ -49,10 +85,13 @@ function readRaw(dv) {
   }
   if (rows.length !== 1) throw new ClosedYearUnavailable(`${SCHEMA} was not found (${rows.length} definitions)`);
   const vals = (rows[0].environmentvariabledefinition_environmentvariablevalue || []).map((v) => v.value);
-  return vals.length && vals[0] !== null && vals[0] !== '' ? vals[0] : rows[0].defaultvalue;
+  if (vals.length !== 1 || vals[0] === null || vals[0] === undefined || vals[0] === '') {
+    throw new ClosedYearUnavailable(`${SCHEMA} has no current value (${vals.length} value rows); its default is never used`);
+  }
+  return vals[0];
 }
 
-// The validated lock: { closedThrough: 'YYYY-09-30', locks: { <FY end year>: 'YYYY-MM-DDT08:00:00Z' } }.
+// The validated lock: { closedThrough: 'YYYY-09-30', locks: { <FY end year>: <lock moment, UTC ISO> } }.
 function parse(raw) {
   if (raw === null || raw === undefined || raw === '') throw new ClosedYearUnavailable(`${SCHEMA} has no value`);
   let v;
@@ -67,13 +106,62 @@ function parse(raw) {
   const locks = {};
   for (const [k, d] of Object.entries(v.locked_on)) {
     const m = FY_KEY.exec(k);
-    if (!m || typeof d !== 'string' || !DAY.test(d)) throw new ClosedYearUnavailable(`${SCHEMA} locked_on entries are "FYnn": "YYYY-MM-DD"`);
-    locks[2000 + Number(m[1])] = `${d}T08:00:00Z`;
+    if (!m) throw new ClosedYearUnavailable(`${SCHEMA} locked_on keys are "FYnn"`);
+    const fy = 2000 + Number(m[1]);
+    // Review F9/F21 (Dylan 12/1/26: reopening is allowed, by any toolkit admin, but the value must stay consistent).
+    if (fy > Number(ct.slice(0, 4))) throw new ClosedYearUnavailable(`${SCHEMA} has locked_on["${k}"] but closed_through ${ct} leaves FY${m[1]} open: a reopen removes the entry, a lock raises closed_through`);
+    locks[fy] = lockMoment(fy, d);
   }
   for (let y = Number(FLOOR_CLOSED.slice(0, 4)) + 1; y <= Number(ct.slice(0, 4)); y += 1) {
     if (!locks[y]) throw new ClosedYearUnavailable(`${SCHEMA} closes FY${String(y).slice(2)} but has no locked_on date for it`);
   }
   return { closedThrough: ct, locks };
+}
+
+// What is wrong with changing the lock from `beforeRaw` to `afterRaw` at `nowMs`, or null when it is a valid change
+// (review round 2 F12/F13: nothing checked the value where it is written, so a typo or a half change reached every
+// consumer). Run by the `setting` kind at plan and again at apply. The ONLY changes allowed:
+//   LOCK    closed_through up exactly one year; earlier locked_on entries untouched; the new year's entry an EXACT UTC
+//           instant within the last HOUR (not more than 5 minutes ahead), checked at plan and again at apply, so a
+//           typed or mistyped date, or a moment far before the write, is refused (review round 3 F4/F10: a 24-hour
+//           window let gifts entered while the year was still open count as late entries).
+//   REOPEN  (Dylan 12/1/26: allowed; "any admin could do it") closed_through down exactly one year and that year's
+//           entry removed.
+// Anything else, including an edit to the lock history, is refused. A current value that does not itself parse is
+// NEVER replaced through the toolkit (review round 3 F9: a "repair" skipped every rule): restore it in the maker portal
+// to the last value the toolkit wrote (the Write Log row of the last setting change).
+const LOCK_FRESH_MS = 60 * 60 * 1000;
+const LOCK_SKEW_MS = 5 * 60 * 1000;
+function changeProblem(beforeRaw, afterRaw, nowMs = Date.now()) {
+  let after;
+  try { after = parse(afterRaw); } catch (e) { return e.message; }
+  let before;
+  try { before = parse(beforeRaw); } catch (e) {
+    return `the current value of ${SCHEMA} is not valid (${e.message.split('. The closed-fiscal-year')[0]}); it is never repaired through the toolkit. Restore it in the maker portal to the last value the toolkit wrote (Write Log), then plan again`;
+  }
+  const by = Number(before.closedThrough.slice(0, 4));
+  const ay = Number(after.closedThrough.slice(0, 4));
+  const rawAfter = JSON.parse(afterRaw).locked_on;
+  const rawBefore = JSON.parse(beforeRaw).locked_on;
+  const same = (keys) => keys.every((k) => rawAfter[k] === rawBefore[k]);
+  if (ay === by + 1) {
+    const key = `FY${String(ay).slice(2)}`;
+    const old = Object.keys(rawBefore);
+    if (Object.keys(rawAfter).length !== old.length + 1 || !same(old)) return 'a lock adds ONE locked_on entry and leaves the earlier ones exactly as they were';
+    const v = rawAfter[key];
+    if (typeof v !== 'string' || !INSTANT.test(v)) return `a new lock records the exact moment it is declared (YYYY-MM-DDTHH:MM:SSZ, UTC), not "${v}"`;
+    const t = Date.parse(v);
+    if (t > nowMs + LOCK_SKEW_MS || t < nowMs - LOCK_FRESH_MS) return `the new lock moment ${v} is not now (it must be within the last hour); declare it with audited_fy.declare_value(${ay})`;
+    return null;
+  }
+  if (ay === by - 1) {
+    const key = `FY${String(by).slice(2)}`;
+    const keep = Object.keys(rawBefore).filter((k) => k !== key);
+    if (Object.keys(rawAfter).length !== keep.length || !same(keep) || key in rawAfter) return `a reopen of FY${String(by).slice(2)} removes its locked_on entry and leaves the others exactly as they were`;
+    return null;
+  }
+  if (ay === by) return 'the lock history (locked_on) is never edited; a lock raises closed_through one year, a reopen lowers it one year';
+  return `closed_through moves one year at a time (${before.closedThrough} -> ${after.closedThrough} skips years)`;
 }
 
 // Read and validate the lock from the environment. Call ONCE per plan or apply, only when a guarded table is involved.
@@ -124,7 +212,7 @@ function why(bookdate, cfg) {
 }
 
 // When the book date's FY locked (UTC ISO), or null when it is not closed. FY25 and earlier: Dec 1 08:00Z of the year
-// they ended (the old rule, fixed history). FY26 on: the declared day at 08:00Z.
+// they ended (the old rule, fixed history). FY26 on: the declared moment (lockMoment: an exact instant, or the end of a declared day).
 function lockedAt(bookdate, cfg) {
   const c = need(cfg);
   const d = bookDay(bookdate);
@@ -151,8 +239,9 @@ function lateEntry(oldBookdate, createdon, body, col, cfg) {
 // The plan's note on a row that uses the exception, so the person sees it before the Yes.
 function lateEntryNote(oldBookdate, createdon) {
   const d = bookDay(oldBookdate);
-  const m = new Date(Date.parse(createdon) - 8 * 3600 * 1000).toISOString().slice(0, 10);
-  return `book date moves out of closed FY${String(fyOf(d)).slice(2)}: entered ${Number(m.slice(5, 7))}/${Number(m.slice(8, 10))}/${m.slice(0, 4)}, `
+  // The Pacific date (review round 3 F16: a fixed 8 h shift showed the previous day during PDT).
+  const m = new Date(Date.parse(createdon)).toLocaleDateString('en-US', { timeZone: 'America/Los_Angeles' });
+  return `book date moves out of closed FY${String(fyOf(d)).slice(2)}: entered ${m}, `
     + 'after that year locked, so it was never in its closed books (late-entry exception, Dylan 10/8/26)';
 }
 
@@ -189,6 +278,6 @@ function guardFor(envInfo, table) {
 }
 
 module.exports = {
-  SCHEMA, ClosedYearUnavailable, load, parse, closedThrough, bookDay, isOpen, why, lockedAt,
+  SCHEMA, ClosedYearUnavailable, load, parse, changeProblem, closedThrough, bookDay, isOpen, why, lockedAt,
   guardFor, lateEntry, lateEntryNote, linksFor, linkFix, linkFixNote,
 };

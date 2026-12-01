@@ -8,15 +8,34 @@ One line per release from 1.11.5. Earlier releases are described in their pull r
   rule of time (each FY locked itself on the Dec 1 after it ended), which went live at 12/1/26 00:00 PT and refused
   FY26 gift changes from then on. The closed-year guard (`lib/closedyear.js`) now reads ONE environment variable in
   the environment, `sbrm_ClosedFiscalYears` (JSON: `closed_through`, the last day of the last closed FY, and
-  `locked_on`, the day each FY from FY26 on was declared locked), once per plan and again, fresh, at apply, and only
+  `locked_on`, the MOMENT each FY from FY26 on was declared locked), once per plan and again, fresh, at apply, and only
   when a guarded table (envs.json `closed_year`) is involved. Declaring a lock = one change of that value through the
   `setting` kind. A lock declared between plan and apply is caught at apply. **Fail closed:** a missing, unreadable or
   invalid value refuses the plan or apply (`closed_year_unavailable`), never falls back to a date. Late entry takes its
-  lock moment from `locked_on` (the declared day, 08:00Z); FY25 and earlier keep Dec 1 08:00Z, fixed history. Same
+  lock moment from `locked_on` (an exact instant; a day-only value reads as the end of that day); FY25 and earlier keep Dec 1 08:00Z, fixed history. Same
   rule as `Donor App Reference\audited_fy.py` (case for case, `test_audited_fy.py`). The fake answers the variable
   (`dv.fyLock`, `fyLockMissing`, `fyLockUnreadable`). Tests in `closedyear.test.js` and `closedyear_engine.test.js`
   (new: the date alone never closes a year; a lock declared between plan and apply; fail closed at plan and apply; an
-  unguarded table never reads the lock). ⚠ Ships only after `sbrm_ClosedFiscalYears` exists in donorapp and fedev.
+  unguarded table never reads the lock). ⚠ Ships only after `sbrm_ClosedFiscalYears` exists in donorapp and fedev
+  (created 12/1/26, read back). **C2 review round 1** (`Shared Dataverse Write\reviews\2026-12-01_declared_fy_lock`, 30
+  findings, plant refuted) and Dylan's two rulings (12/1/26: a declared year may be reopened by any toolkit admin (Dylan 12/1/26: "any admin could do it"), but the value
+  must stay consistent; the lock moment is EXACT): `locked_on` takes an exact UTC instant (`YYYY-MM-DDTHH:MM:SSZ`) or a
+  plain day read as the END of that day; it must be a real date, fall after the FY ended, and name only a year
+  `closed_through` closes (a reopen removes the entry); the definition's default is never used; apply reads the lock
+  AGAIN after the approval and refuses (`closed_year_changed`) if it moved while the prompt was open; merge planning
+  refuses an unreadable lock as a PlanRefused; the fake answers only the lock's own schemaname. **Round 2** (13
+  distinct findings): the **`setting` kind now checks every change to `sbrm_ClosedFiscalYears`** at plan and apply
+  (`closedyear.changeProblem`): only a LOCK (closed_through up one year, one new locked_on entry that is an exact UTC
+  instant within the last HOUR since round 3, earlier entries untouched) or a REOPEN (down one year, that year's entry removed;
+  Dylan 12/1/26: allowed, by any admin) is written; a typed or mistyped date, a half change or a history edit is refused. An
+  instant lock is compared to the FY end as an instant (Oct 1 00:00 PDT = 07:00Z), so the first PDT hour of Oct 1 no
+  longer refuses. Ruled residual (Dylan 12/1/26, "Accept, declare when idle"): the sync and letter flows read the lock
+  before their 1-8 minute waits, so declare when no soft-credit flow run is in progress. **Round 3** (15 distinct): an
+  unreadable current value is never "repaired" through the toolkit (restore it in the maker portal from the Write
+  Log); a new lock moment must be within the last hour at plan AND apply; the flows fail on two definitions or two
+  value rows; an impossible instant time refuses cleanly; the late-entry note shows the Pacific date. Ruled 12/1/26:
+  any toolkit admin may lock or reopen ("any admin could do it", replacing "by you only"); a System Administrator's
+  maker-portal edit of the variable is a known limit ("admins are trusted").
 - **1.11.48** (2026-12-01: the one-role exception, so the toolkit can make the Flow Writer's own role)
   Dylan, 12/1/26: "I rule a one role exception so the toolkit can create the role". Kind `securityrole` lets ONE role,
   named exactly `#_ toolkit Flow Writer`, also hold write, append and appendto on flows at user or businessunit depth

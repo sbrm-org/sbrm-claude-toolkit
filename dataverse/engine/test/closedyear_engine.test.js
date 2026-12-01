@@ -26,7 +26,7 @@ const CLOSED = `${closedThru}T07:00:00Z`;
 const openYear = 2025;
 const OPEN = `${openYear}-10-02T07:00:00Z`;             // the day after open-from
 const OPEN2 = `${openYear}-10-03T07:00:00Z`;
-// The value Dylan sets when the FY26 audit materials go out (audited_fy.declare_value(2026, '2026-12-14')).
+// A declared FY26 lock (day-only form, still accepted when read; a NEW lock is written as an exact instant).
 const DECLARE_FY26 = '{"closed_through": "2026-09-30", "locked_on": {"FY26": "2026-12-14"}}';
 
 function job(raw) {
@@ -119,6 +119,17 @@ test('APPLY re-checks the NEW date too: a move into the year just declared locke
   const asked = () => { throw new Error('no pop-up: every row left out'); };
   assert.throws(() => applyPlan(id, { access: ACCESS, connect: () => dv, confirm: asked }), /the new book date is in a closed fiscal year/);
   assert.equal(dv.data.contacts[IDS.bob].sbrm_bookdate, nextYearDate, 'nothing written');
+});
+
+test('a lock declared WHILE the approval prompt is open stops the apply before any write (review F8)', () => {
+  const dv = fakeDv();
+  dv.touch('contacts', IDS.bob, { sbrm_bookdate: OPEN, address1_city: 'Before' });
+  const p = plan(dv, { mode: 'update', rows: [{ name: 'Bob Sample', id: IDS.bob, body: { address1_city: 'X' } }] });
+  const { id } = savePlan(p);
+  const declaresDuringPrompt = () => { dv.fyLock = DECLARE_FY26; return { approved: true }; };
+  assert.throws(() => applyPlan(id, { access: ACCESS, connect: () => dv, confirm: declaresDuringPrompt }),
+    (e) => e.code === 'closed_year_changed' && /changed while this was waiting for approval/.test(e.message));
+  assert.equal(dv.data.contacts[IDS.bob].address1_city, 'Before', 'nothing written');
 });
 
 test('FAIL CLOSED: no readable lock refuses the plan, and the apply', () => {

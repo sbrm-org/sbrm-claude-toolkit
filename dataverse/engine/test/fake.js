@@ -300,6 +300,8 @@ function fakeDv({ email = 'dgross@example.org', dupHits = [], userId = IDS.me, i
       // The declared closed-year lock (lib/closedyear.js, Dylan 12/1/26): dv.fyLock is the raw value (default: FY25
       // closed, FY26 open); dv.fyLockMissing = no definition; dv.fyLockUnreadable = the read fails.
       if (/^environmentvariabledefinitions\?\$select=defaultvalue&\$filter=/.test(p)) {
+        // Only the lock's own schemaname is answered (review F30: the fake answered any filter).
+        if (!decodeURIComponent(p).includes("schemaname eq 'sbrm_ClosedFiscalYears'")) return { value: [] };
         if (dv.fyLockUnreadable) throw new DataverseError('Principal user is missing prvReadEnvironmentVariableDefinition privilege');
         if (dv.fyLockMissing) return { value: [] };
         const raw = dv.fyLock === undefined ? '{"closed_through": "2025-09-30", "locked_on": {}}' : dv.fyLock;
