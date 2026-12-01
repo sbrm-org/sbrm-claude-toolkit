@@ -31,8 +31,10 @@ const META_SETS = /^(?:EntityDefinitions|RelationshipDefinitions|GlobalOptionSet
 const META_ACTIONS = new Set(['InsertOptionValue', 'UpdateOptionValue', 'OrderOption', 'DeleteOptionValue',
   'UpdateStateValue', 'AddSolutionComponent', 'AddAppComponents', 'RemoveAppComponents', 'ValidateApp']);
 const META_METHODS = new Set(['POST', 'PUT', 'PATCH', 'DELETE']);
-// Headers a metadata call may carry. Impersonation (MSCRMCallerID, CallerObjectId) is never allowed here; the one
-// place an on-behalf-of header is ever sent is behalfHeader below (a flow, admin, test slice 11/19/26).
+// Headers a metadata call may carry. Impersonation (MSCRMCallerID, CallerObjectId) is never allowed anywhere: the
+// 11/19/26 on-behalf-of slice (behalfHeader) was removed 11/23/26 (Power Automate judged the signed-in token, F-1572).
+// A flow write that must go as another identity goes as the FLOW WRITER app with its own token (`via: 'flowwriter'`,
+// lib/flowwriter.js), never with a header naming someone.
 const META_HEADER = /^(?:MSCRM\.SolutionUniqueName|MSCRM\.MergeLabels|If-Match|Consistency|Prefer):/i;
 const SOLUTION_NAME = /^[A-Za-z_][A-Za-z0-9_]*$/;
 
@@ -146,23 +148,32 @@ function approved(approval) {
   return ticket.verify(a);
 }
 
-// Writing ON BEHALF OF a flow's connection owner (TEST SLICE, 11/19/26; CONTRACT.md §3, §8): Dataverse's own
-// on-behalf-of header, which the platform honours when the signed-in person holds "Act on Behalf of Another User"
-// (System Administrator does). The record then reads created/modified BY that account and ON BEHALF BY the person.
-// It is added HERE and nowhere else: only on a cloud flow (the `workflows` set), only as a GUID the caller resolved
-// from the live environment (lib/component.js actAsTarget), never from anything a job file carries. Every other
-// write, the Write Log row included, goes as the signed-in person.
-function behalfHeader(set, behalf) {
-  if (behalf === undefined || behalf === null) return [];
-  if (set !== 'workflows') throw new Error('refusing to write on behalf of another user outside a cloud flow');
-  if (!GUID_ONLY.test(String(behalf))) throw new Error('refusing an on-behalf-of id that is not a GUID');
-  return [`CallerObjectId: ${String(behalf).toLowerCase()}`];
-}
+// The FLOW WRITER (flow_writer/PLAN.md T3, 11/23/26): `via: 'flowwriter'` sends ONE request with the flow writer
+// app's own token instead of through the person's CLI sign-in. Honoured only AFTER the approval check above it, and
+// only for the routes lib/flowwriter.js checkRoute allows (PATCH workflows(<guid>) with If-Match, and the fixed GET
+// WhoAmI); anything else is refused before a token is asked for. `flowWriter` is a factory (host, { approval }) the CLI
+// hands in; it is created on first use, so a write that never asks for it never reads its settings. The answer is a
+// Promise (Node's HTTPS is asynchronous); the caller awaits it.
+const VIA = 'flowwriter';
 
-function writeConnection(host, cli = resolveCli(), { approval = null } = {}) {
-  const send = (method, apiPath, body, headers) => {
+function writeConnection(host, cli = resolveCli(), { approval = null, flowWriter = null } = {}) {
+  let fw = null;
+  const writer = () => {
+    if (!fw) {
+      if (typeof flowWriter !== 'function') throw new Error('refusing to send as the flow writer: this computer has no flow writer set up');
+      fw = flowWriter(host, { approval });
+    }
+    return fw;
+  };
+  const send = (method, apiPath, body, headers, { via } = {}) => {
     if (!(method === 'POST' && apiPath === LOG_ROW) && !approved(approval)) {
       throw new Error(`refusing to ${method} ${String(apiPath).slice(0, 60)} without an approval from Claude Code's permission prompt (no ticket for this change)`);
+    }
+    if (via !== undefined && via !== null) {
+      if (via !== VIA) throw new Error(`refusing to send via "${String(via).slice(0, 40)}"`);
+      const { checkRoute } = require('./flowwriter');
+      checkRoute(method, apiPath, headers, body);
+      return writer().send(method, apiPath, body, headers);
     }
     if (body === undefined) return request(cli, host, apiPath, { method, headers });
     const tmp = path.join(store.dir('tmp'), `body-${process.pid}-${crypto.randomBytes(4).toString('hex')}.json`);
@@ -186,13 +197,26 @@ function writeConnection(host, cli = resolveCli(), { approval = null } = {}) {
       return request(cli, host, apiPath, { method: 'GET', headers: [...(formatted ? [FORMATTED] : []), ...(strong ? ['Consistency: Strong'] : [])] });
     },
     // A new record. `solution` (a new view, form, sitemap or flow) puts it in that unmanaged solution.
-    // `behalf` (test slice, 11/19/26): a flow written on behalf of its connections' owner; see behalfHeader.
-    create(set, body, { solution, behalf } = {}) {
-      return send('POST', set, body, ['Prefer: return=representation', ...solutionHeader(solution), ...behalfHeader(set, behalf)]);
+    create(set, body, { solution } = {}) {
+      return send('POST', set, body, ['Prefer: return=representation', ...solutionHeader(solution)]);
     },
-    update(set, id, body, etag, { behalf } = {}) {
+    // `via: 'flowwriter'` (11/23/26): a cloud flow's PATCH sent as the flow writer; returns a Promise then.
+    update(set, id, body, etag, { via } = {}) {
       if (!etag) throw new Error('refusing to PATCH without a version tag (If-Match)');
-      return send('PATCH', `${set}(${id})`, body, [`If-Match: ${etag}`, ...behalfHeader(set, behalf)]);
+      return send('PATCH', `${set}(${id})`, body, [`If-Match: ${etag}`], { via });
+    },
+    // Who Dataverse says the flow writer is (the fixed GET WhoAmI, sent as the app after the approval check). Apply
+    // reads it just before the write, so the token is checked against the plan's flow writer before anything changes.
+    flowWriterWhoAmI() {
+      return send('GET', 'WhoAmI', undefined, [], { via: VIA });
+    },
+    // The client id this computer's flow writer settings name, or null when it has none (read before the prompt, so a
+    // computer with no settings is refused before approval). Reads the non-secret settings only; mints nothing, so a
+    // missing certificate, pwsh.exe or an Entra refusal shows only after the Yes (doctor readiness is not built;
+    // review 11/30 round 2 F11).
+    flowWriterClientId() {
+      if (typeof flowWriter !== 'function') return null;
+      try { return writer().clientId || null; } catch { return null; }
     },
     // The admin delete of one record (ruled 10/7). Version-tagged like an update.
     remove(set, id, etag) {
@@ -332,4 +356,4 @@ function dupRuleCall(verb, ruleId) {
   throw new Error(`refusing duplicate rule verb ${verb}`);
 }
 
-module.exports = { writeConnection, checkMeta, publishXml, roleCall, identityCall, dupRuleCall, commandCall, behalfHeader, META_ACTIONS };
+module.exports = { writeConnection, checkMeta, publishXml, roleCall, identityCall, dupRuleCall, commandCall, META_ACTIONS };

@@ -36,10 +36,17 @@ const IDS = {
   otherpub: '00000001-0000-0000-0000-00000000005a',
 };
 
-// Entra object ids (systemuser.azureactivedirectoryobjectid): what Dataverse's on-behalf-of header names (11/19/26).
+// Entra object ids (systemuser.azureactivedirectoryobjectid) of the connection owners (11/19/26).
 const OIDS = {
   appadmin: 'aaaaaaaa-0000-4000-8000-00000000ad01',
   dev2: 'aaaaaaaa-0000-4000-8000-00000000de02',
+};
+
+// The flow writer (11/23/26): the "SBRM Toolkit Flow Writer" app's client id and its application user here.
+const FLOWWRITER = {
+  client: 'f1000000-0000-4000-8000-0000000c11e7',
+  user: 'f1000000-0000-4000-8000-0000000005e1',
+  name: '# SBRM Toolkit Flow Writer',
 };
 
 const REF = (logical, api = 'shared_commondataserviceforapps') => ({ runtimeSource: 'embedded', connection: { connectionReferenceLogicalName: logical }, api: { name: api } });
@@ -159,6 +166,7 @@ function data() {
       [IDS.appadmin]: { fullname: 'SBRM App Admin', isdisabled: false, internalemailaddress: 'appadmin@example.org', azureactivedirectoryobjectid: OIDS.appadmin },
       [IDS.dev2]: { fullname: 'Dana Martin', isdisabled: false, internalemailaddress: 'dana@example.org', azureactivedirectoryobjectid: OIDS.dev2 },
       [IDS.gone]: { fullname: 'Former Staff', isdisabled: true },
+      [FLOWWRITER.user]: { fullname: FLOWWRITER.name, isdisabled: false, applicationid: FLOWWRITER.client, internalemailaddress: null, azureactivedirectoryobjectid: 'aaaaaaaa-0000-4000-8000-0000000f1e01' },
     },
     callbackregistrations: [
       { callbackregistrationid: 'cb000000-0000-0000-0000-000000000001', name: IDS.flow, entityname: 'msnfp_transaction', message: 3, scope: 4, runas: 1, filteringattributes: 'msnfp_amount', modifiedon: '2026-09-25T10:00:00Z', _ownerid_value: IDS.appadmin },
@@ -230,13 +238,12 @@ function fakeComponentDv({ email = 'dev@example.org', userId = IDS.me, fullname 
   const tag = (set, id) => `W/"${etags.get(`${set}/${id}`) || 1}"`;
   const bump = (set, id) => etags.set(`${set}/${id}`, (etags.get(`${set}/${id}`) || 1) + 1);
   const userName = (id) => (id === userId ? fullname : (d.systemusers[id] || {}).fullname || id);
-  // On-behalf-of (live 11/19/26, Donor App Dev, reads): a write that names another user's Entra object id is carried
-  // out AS that user; an id Dataverse does not know is refused. `ignoreBehalf` models a platform that drops the header.
-  const callerFor = (dv, behalf) => {
-    if (behalf === undefined || behalf === null || dv.ignoreBehalf) return userId;
-    const hit = Object.entries(d.systemusers).find(([, u]) => String(u.azureactivedirectoryobjectid || '').toLowerCase() === String(behalf).toLowerCase());
-    if (!hit) throw new DataverseError('User with the given Entra object id does not exist', { code: '0x80040220' });
-    return hit[0];
+  // The flow writer (11/23/26): a write sent `via: 'flowwriter'` is carried out by the flow writer app's application
+  // user (its own token). `viaLandsAsPerson` models a transport that wrongly sent it on the person's sign-in.
+  const callerFor = (dv, via) => {
+    if (via === undefined || via === null || dv.viaLandsAsPerson) return userId;
+    if (via !== 'flowwriter') throw new Error(`fake_component: unknown via ${via}`);
+    return dv.flowWriterUser;
   };
   // Who owns every connection a flow definition names (null when it names none or they differ).
   const connectionOwner = (clientdata) => {
@@ -281,12 +288,34 @@ function fakeComponentDv({ email = 'dev@example.org', userId = IDS.me, fullname 
     // lands in the UNPUBLISHED layer, and a plain read by id shows the published one until PublishXml. Off by default
     // (the older tests model publish as instant); `unpublishedUntilPublish: true` turns it on.
     unpublishedUntilPublish: false,
+    // The flow writer as this computer and the platform see it (11/23/26): the client id its settings name (null: not
+    // set up), its application user's id, whether the owner's connections are shared with it ("Can use"), and what its
+    // WhoAmI answers (`flowWriterWhoAmIUser`; `flowWriterSignInFails` models a sign-in that fails).
+    flowWriterClient: FLOWWRITER.client,
+    flowWriterUser: FLOWWRITER.user,
+    sharedToFlowWriter: true,
+    flowWriterWhoAmIUser: null,
+    flowWriterSignInFails: null,
+    flowWriterClientId() { return dv.flowWriterClient; },
+    duringSignIn: null, // review 11/30 F1/F9: something another writer does while the (slow) sign-in runs
+    async flowWriterWhoAmI() {
+      calls.push({ method: 'GET', path: 'WhoAmI', via: 'flowwriter' });
+      if (dv.duringSignIn) dv.duringSignIn(dv);
+      if (dv.flowWriterSignInFails) throw new Error(dv.flowWriterSignInFails);
+      return { UserId: dv.flowWriterWhoAmIUser || dv.flowWriterUser };
+    },
     touch(set, id, patch) { Object.assign(d[set][id], patch); bump(set, id); },
     get(p, opts = {}) {
       calls.push({ method: 'GET', path: p, formatted: !!opts.formatted });
       if (dv.pendingWrite) { dv.pendingWrite.left -= 1; if (dv.pendingWrite.left < 0) { const w = dv.pendingWrite; dv.pendingWrite = null; w.run(); } }
       let m;
       if (p === 'WhoAmI') return { UserId: userId };
+      // Application users by client id (the flow writer's, 11/23/26).
+      if ((m = /^systemusers\?\$select=([^&]+)&\$filter=(.*)$/.exec(p))) {
+        const keep = matcher(decodeURIComponent(m[2]));
+        const cols = m[1].split(',');
+        return { value: Object.entries(d.systemusers).map(([id, u]) => ({ systemuserid: id, ...u })).filter(keep).map((r) => Object.fromEntries(cols.map((c) => [c, r[c] === undefined ? null : r[c]]))) };
+      }
       if ((m = /^systemusers\(([0-9a-f-]{36})\)\?\$select=(.*)$/.exec(p))) {
         if (m[1] === userId) return { fullname, internalemailaddress: email, domainname: email, isdisabled: false };
         if (!d.systemusers[m[1]]) throw notFound();
@@ -339,14 +368,16 @@ function fakeComponentDv({ email = 'dev@example.org', userId = IDS.me, fullname 
       throw new Error(`fake_component: unrouted GET ${p}`);
     },
     update(set, id, body, etag, opts = {}) {
-      calls.push({ method: 'PATCH', path: `${set}(${id})`, body, etag, ...(opts.behalf ? { behalf: opts.behalf } : {}) });
+      calls.push({ method: 'PATCH', path: `${set}(${id})`, body, etag, ...(opts.via ? { via: opts.via } : {}) });
       const rec = d[set] && d[set][id];
       if (!rec) throw notFound();
-      const caller = callerFor(dv, opts.behalf);
+      const caller = callerFor(dv, opts.via);
       // Live 11/19/26 (Donor App Dev, plan 20261119-154350-19b2345a; Recovery R-1324, 11/16): Power Automate refuses a
       // SAVE of a flow's definition, and turning it on, by anyone who does not own its connections, even while the
-      // flow is off. `connectionOwnerSaves` models it, judged on who the write is carried out as.
-      if (set === 'workflows' && dv.connectionOwnerSaves && (body.clientdata || body.statecode === 1) && connectionOwner(body.clientdata || rec.clientdata) !== caller) {
+      // flow is off. `connectionOwnerSaves` models it, judged on who the write is carried out as; the flow writer app
+      // passes when the owner's connections are shared with it (`sharedToFlowWriter`, PLAN.md T4/T5: to be confirmed).
+      const mayUse = (owner) => owner === caller || (caller === dv.flowWriterUser && dv.sharedToFlowWriter);
+      if (set === 'workflows' && dv.connectionOwnerSaves && (body.clientdata || body.statecode === 1) && !mayUse(connectionOwner(body.clientdata || rec.clientdata))) {
         throw new DataverseError('Flow client error returned with status code "Forbidden" and details "{"error":{"code":"ConnectionAuthorizationFailed","message":"The caller object id is \'x\'. Connection \'shared-commondataser-1\' to \'shared_commondataserviceforapps\' cannot be used to activate this flow."}}"', { status: 403, code: '0x80060467' });
       }
       // Live 11/9/26 (R-1253, recovery flow 5be9e73d): turning an ON flow off re-registers its trigger subscription,
@@ -395,7 +426,7 @@ function fakeComponentDv({ email = 'dev@example.org', userId = IDS.me, fullname 
       // `formTextOnSave: [sent, stored]`: any other text the platform stores differently (a control for H-1016)
       if (set === 'systemforms' && typeof rec.formxml === 'string' && dv.formTextOnSave) rec.formxml = rec.formxml.split(dv.formTextOnSave[0]).join(dv.formTextOnSave[1]);
       rec._modifiedby_value = caller;
-      rec._modifiedonbehalfby_value = caller === userId ? null : userId;
+      rec._modifiedonbehalfby_value = dv.stampOnBehalf || null; // an app's own token is on behalf of nobody
       bump(set, id);
       if (d.drafts[set]) delete d.drafts[set][id]; // a PATCH replaces the unpublished layer: the draft is gone
       if (set === 'workflows' && body.clientdata && dv.switchOffOnSave) Object.assign(rec, { statecode: 0, statuscode: 1 });
@@ -413,13 +444,13 @@ function fakeComponentDv({ email = 'dev@example.org', userId = IDS.me, fullname 
       return {};
     },
     create(set, body, opts = {}) {
-      calls.push({ method: 'POST', path: set, body, solution: opts.solution || null, ...(opts.behalf ? { behalf: opts.behalf } : {}) });
+      calls.push({ method: 'POST', path: set, body, solution: opts.solution || null });
       if (dv.failCreateOf === set) throw new DataverseError('A validation error occurred.', { code: '0x80040216' });
-      const caller = callerFor(dv, opts.behalf);
+      const caller = userId;
       const n = Object.keys(d[set]).length + 1;
       const id = `cccccccc-cccc-cccc-cccc-${String(n).padStart(12, '0')}`;
       // `readBackDrops` (above) applies to a create too (1.11.40): a field the platform silently does not store.
-      d[set][id] = { [ID_COL[set]]: id, ismanaged: false, statecode: 0, statuscode: 1, _ownerid_value: caller, _createdby_value: caller, _createdonbehalfby_value: caller === userId ? null : userId, solution: opts.solution || null, ...Object.fromEntries(Object.entries(body).filter(([k]) => k !== dv.readBackDrops)) };
+      d[set][id] = { [ID_COL[set]]: id, ismanaged: false, statecode: 0, statuscode: 1, _ownerid_value: caller, _createdby_value: caller, _createdonbehalfby_value: null, solution: opts.solution || null, ...Object.fromEntries(Object.entries(body).filter(([k]) => k !== dv.readBackDrops)) };
       // Live (10/23/26, plan 20261023-165142-37da2ab6): saving a NEW view, Dataverse adds savedqueryid="<its new
       // id>" to the root <fetch>. `fetchIdStamp: 'other'` stamps a different id (a control), false stamps nothing.
       if (set === 'savedqueries' && typeof body.fetchxml === 'string' && dv.fetchIdStamp !== false) {
@@ -506,4 +537,4 @@ const ACCESS = {
   },
 };
 
-module.exports = { fakeComponentDv, devDv, devEntry, secretFlowCd, PLACEHOLDER_SECRET, data, flowCd, REF, IDS, OIDS, ENVS, ACCESS, FETCH, LAYOUT, FORM, SITEMAP, SCRIPT, b64 };
+module.exports = { fakeComponentDv, devDv, devEntry, secretFlowCd, PLACEHOLDER_SECRET, data, flowCd, REF, IDS, OIDS, FLOWWRITER, ENVS, ACCESS, FETCH, LAYOUT, FORM, SITEMAP, SCRIPT, b64 };

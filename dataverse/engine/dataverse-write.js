@@ -5,7 +5,9 @@
 //   check  <job.json>   file-level validation only, no Dataverse calls
 //   plan   <job.json>   validate + resolve live (reads only) + save a plan record, print it
 //   show   <plan-id>    every change in a saved plan, row by row
-//   whoami <env>        who Dataverse says you are, and your access in the shared path
+//   whoami <env> [--as flowwriter]   who Dataverse says you are, and your access in the shared path; --as flowwriter:
+//                       who it says the flow writer app is (its one fixed read, no ticket; 11/23/26)
+//   flowwriter setup|show   store / print this computer's flow writer settings (tenant, client id, thumbprint; not secrets)
 //   snapshot <env> <set> <id>   read a view / form / sitemap / flow and its hash, for a component job (§10e)
 //   apply  <plan-id>... re-check, the approval (Claude Code prompt + ticket), write, read back, log (CONTRACT.md §5, §9)
 //   revert <plan-id> [env]  plan the undo of an applied plan (CONTRACT.md §10); apply it as usual
@@ -162,6 +164,10 @@ function realAuthList() {
 // for an approval; the ticket path runs only when none is injected.
 const DEFAULT_DEPS = {
   readConnection, writeConnection, eventConnection: events.eventConnection,
+  // The flow writer (11/23/26, flow_writer/PLAN.md): one environment's client, made on first use. Nothing is signed or
+  // sent until a write asks for it (lib/write.js `via`), after the approval check. Tests hand in a fake.
+  flowWriter: (host, opts) => require('./lib/flowwriter').client(host, opts),
+  flowWriterConfig: () => require('./lib/flowwriter').loadConfig(),
   cli: realCli, io: realIo, guard: realGuard,
   fetchMain: (url) => checkin.fetchMainSync(url), // the review's own look at main (1.11.9); tests leave it out
   toolkitStatus: () => checkin.status(), // the health check's Toolkit line (1.11.9)
@@ -258,9 +264,17 @@ function refuseIfExposed(reasons, nothing) {
 }
 
 function connect(run, deps, kind, host) {
-  const dv = kind === 'write' ? deps.writeConnection(host, undefined, { approval: () => run.approval }) : deps.readConnection(host);
+  const dv = kind === 'write' ? deps.writeConnection(host, undefined, { approval: () => run.approval, flowWriter: deps.flowWriter || null }) : deps.readConnection(host);
   run.connected = true;
   return dv;
+}
+
+// The client id this computer's flow writer settings name, for a plan (null when there are none or they cannot be read:
+// the plan then refuses an act_as job, saying so). Non-secret.
+function flowWriterClientIdFor(deps) {
+  return () => {
+    try { const c = deps.flowWriterConfig ? deps.flowWriterConfig() : null; return c ? c.client : null; } catch { return null; }
+  };
 }
 
 function cmdCheck(run, deps, file) {
@@ -293,7 +307,7 @@ function cmdPlan(run, deps, file) {
   const dv = connect(run, deps, 'read', envs[job.env].host);
   if (job.kind === 'merge') return planMergeCmd(run, dv, job, { envs, access, warnRows });
   const app = appKind(job.kind);
-  if (app) return planAppCmd(run, dv, job, app, { envs, access, warnRows, readEnv: readEnvFor(run, deps, envs) });
+  if (app) return planAppCmd(run, dv, job, app, { envs, access, warnRows, readEnv: readEnvFor(run, deps, envs), flowWriterClientId: flowWriterClientIdFor(deps) });
   const planned = planJob(dv, job, { envs, access, warnRows });
   // A delete plan is async (the linked-record inventory reads in parallel).
   return planned && typeof planned.then === 'function' ? planned.then((p) => reportPlan(run, p)) : reportPlan(run, planned);
@@ -458,7 +472,7 @@ function cmdRevert(run, deps, id, envArg) {
   }
   if (entry && entry.mode === 'merge') return planUnmergeCmd(run, dv, entry, id, note, { envs, access });
   const app = entry && appKind(entry.mode);
-  if (app) return planAppRevertCmd(run, dv, entry, id, note, app, { envs, access, warnRows, readEnv: readEnvFor(run, deps, envs) });
+  if (app) return planAppRevertCmd(run, dv, entry, id, note, app, { envs, access, warnRows, readEnv: readEnvFor(run, deps, envs), flowWriterClientId: flowWriterClientIdFor(deps) });
   const res = planRevert(dv, entry, { envs, access, warnRows });
   run.person = res.plan.identity;
   const jobFile = path.join(dir('jobs'), `revert-${id}.json`);
@@ -601,10 +615,13 @@ function reportApply(run, id, res) {
   return res.outcome === 'applied' ? 0 : 1;
 }
 
-function cmdWhoami(run, deps, env) {
+function cmdWhoami(run, deps, env, rest = []) {
   const { envs, access } = config();
   if (!envs[env]) throw new Refusal('usage', 'whoami', [`unknown env "${env}"; one of: ${Object.keys(envs).join(', ')}`], { exitCode: 2 });
+  const { pos, opt } = options(rest, ['as']);
+  if (pos.length || (opt.as !== undefined && opt.as !== 'flowwriter')) throw new Refusal('usage', 'whoami', ['whoami <env> [--as flowwriter]'], { exitCode: 2 });
   run.env = env;
+  if (opt.as === 'flowwriter') return whoamiFlowWriter(run, deps, env, envs, access);
   const dvW = connect(run, deps, 'read', envs[env].host);
   const me = whoAmI(dvW);
   run.person = me;
@@ -613,6 +630,79 @@ function cmdWhoami(run, deps, env) {
   const mayMerge = levels.atLeast(acc.level, 'admin') || (levels.atLeast(acc.level, 'write') && (((full.people || {})[me.email] || {}).merge || {})[env] === true);
   console.log(`\n${me.fullname} <${me.email}> in the ${envs[env].name}`);
   console.log(`  shared-path access: ${acc.level} (${levels.PLAIN[acc.level]})${mayMerge ? '; may merge' : ''}\n`);
+  return 0;
+}
+
+// whoami <env> --as flowwriter (11/23/26, flow_writer/PLAN.md T9's first step): the flow writer signs in (Windows signs
+// its client assertion; Entra hands back a token, whose claims are checked) and sends the ONE fixed read, GET WhoAmI. It
+// runs without an approval ticket only because that read is fixed and changes nothing: it goes straight through
+// lib/flowwriter.js, whose routes refuse anything else without a ticket. The person's own connection then reads which
+// application user the environment's flowwriter row names, so the answer says whether the two agree. Prints ids and
+// names only, never the token.
+async function whoamiFlowWriter(run, deps, env, envs, access) {
+  if (typeof deps.flowWriter !== 'function') throw new Refusal('not_permitted', 'whoami --as flowwriter', ['this toolkit has no flow writer on this computer'], { nothing: 'sent' });
+  let fw;
+  try { fw = deps.flowWriter(envs[env].host, {}); } catch (e) { throw new Refusal('not_permitted', 'whoami --as flowwriter', [e.message], { nothing: 'sent' }); }
+  run.connected = true;
+  let who;
+  try { who = await fw.whoAmI(); } catch (e) { throw new Refusal('flowwriter_unavailable', 'whoami --as flowwriter', [e.message], { nothing: 'sent' }); }
+  const userId = String((who && who.UserId) || '').toLowerCase();
+  const c = fw.claims ? fw.claims() : null;
+  console.log(`\nThe flow writer (client id ${fw.clientId}) in the ${envs[env].name}`);
+  console.log(`  Dataverse user: ${userId || 'not returned'}`);
+  if (c) console.log(`  token: tenant ${c.tid}, client ${c.client}, audience ${c.aud}${c.oid ? `, object id ${c.oid}` : ''}`);
+  // The certificate's days left (PLAN.md "Pieces to build"; review 11/30 F5/F12): a warning from 30 days.
+  const cert = fw.certificate ? fw.certificate() : null;
+  if (cert && cert.notAfter) {
+    const days = Math.floor((Date.parse(cert.notAfter) - Date.now()) / 86400000);
+    console.log(`  certificate: expires ${String(cert.notAfter).slice(0, 10)} (${Number.isFinite(days) ? `${days} days left` : 'date unreadable'})${Number.isFinite(days) && days <= 30 ? '  !! renew it: make a new certificate and upload it to the app before this date, or every write sent as the flow writer stops' : ''}`);
+  }
+  // What the environment's own list says (the person's sign-in, reads only).
+  try {
+    const dv = connect(run, deps, 'read', envs[env].host);
+    const { flowWriters } = require('./lib/access');
+    const ids = flowWriters(resolveAccess(access, dv, env), env);
+    if (!ids.length) console.log('  Write Access list: no "flowwriter" row in this app yet');
+    else if (ids.length > 1) console.log(`  Write Access list: more than one "flowwriter" row (${ids.join(', ')}); there must be one`);
+    else if (ids[0] !== String(fw.clientId).toLowerCase()) console.log(`  Write Access list: names client id ${ids[0]}, NOT this computer's ${fw.clientId}`);
+    else {
+      const u = (dv.get(`systemusers?$select=systemuserid,fullname,isdisabled&$filter=${encodeURIComponent(`applicationid eq ${ids[0]}`)}`).value || [])[0];
+      const uid = u ? String(u.systemuserid || '').toLowerCase() : '';
+      console.log(u ? `  Write Access list: names this app; its application user is ${u.fullname} (${uid})${uid === userId ? ', the same user the token reads as' : `, NOT the user the token reads as (${userId})`}${u.isdisabled ? ', DISABLED' : ''}` : '  Write Access list: names this app, but the app has no application user here');
+    }
+  } catch (e) {
+    console.log(`  Write Access list: could not be read (${String(e.message).slice(0, 160)})`);
+  }
+  console.log('');
+  return 0;
+}
+
+// flowwriter setup --tenant <guid> --client <guid> --thumbprint <40 hex> (11/23/26): stores the three NON-SECRET values
+// that say who the flow writer is and which certificate in Cert:\CurrentUser\My signs for it, in this computer's store
+// (config/flowwriter.json). The person runs it once, in their own terminal; nothing is sent anywhere and no certificate
+// is touched. `flowwriter show` prints what is stored.
+function cmdFlowWriter(run, deps, args) {
+  const fwlib = require('./lib/flowwriter');
+  const [verb, ...rest] = args;
+  const usage = 'flowwriter setup --tenant <tenant id> --client <client id> --thumbprint <40 hex> | flowwriter show';
+  if (verb === 'show') {
+    if (rest.length) throw new Refusal('usage', 'flowwriter', [usage], { exitCode: 2 });
+    let c;
+    try { c = fwlib.loadConfig(); } catch (e) { throw new Refusal('invalid_job', 'flowwriter show', [e.message], { nothing: 'done' }); }
+    console.log(c ? `\nFlow writer on this computer: tenant ${c.tenant}, client id ${c.client}, certificate thumbprint ${c.thumbprint}${c.saved ? ` (saved ${c.saved})` : ''}\n` : '\nNo flow writer is set up on this computer.\n');
+    return 0;
+  }
+  if (verb !== 'setup') throw new Refusal('usage', 'flowwriter', [usage], { exitCode: 2 });
+  const { pos, opt } = options(rest, ['tenant', 'client', 'thumbprint']);
+  if (pos.length || [opt.tenant, opt.client, opt.thumbprint].some((v) => typeof v !== 'string')) throw new Refusal('usage', 'flowwriter', [usage], { exitCode: 2 });
+  let saved;
+  try { saved = fwlib.saveConfig({ tenant: opt.tenant, client: opt.client, thumbprint: opt.thumbprint }); } catch (e) {
+    throw new Refusal('usage', 'flowwriter setup', [e.message, usage], { exitCode: 2, nothing: 'saved' });
+  }
+  console.log(`\nSaved the flow writer for this computer (${saved.file}):`);
+  console.log(`  tenant ${saved.config.tenant}, client id ${saved.config.client}, certificate thumbprint ${saved.config.thumbprint}`);
+  console.log('  These name the app and the certificate; they are not secrets. The private key stays in Windows.');
+  console.log('  Check it: whoami <env> --as flowwriter\n');
   return 0;
 }
 
@@ -1134,7 +1224,7 @@ function cmdResolve(run, deps, args) {
   return 0;
 }
 
-const USAGE = 'usage: dataverse-write.js check|plan <job.json> | show <plan-id> | apply <plan-id> [<plan-id> ...] | revert <plan-id> [env] | whoami <env> | snapshot <env> <set> <id> | doctor [--apps a,b] | report "<words>" | review [--days N] [--brief] | resolve <number> [<number> ...] <resolution> "<note>" | apps [a,b | all] | query <app> <table> [--select ...] [--filter ...] [--max N] [--csv] | image <app> <table> <column> <record id> [...] [--thumb] | get <app> "<Web API path>" [--all] [--print]';
+const USAGE = 'usage: dataverse-write.js check|plan <job.json> | show <plan-id> | apply <plan-id> [<plan-id> ...] | revert <plan-id> [env] | whoami <env> [--as flowwriter] | flowwriter setup --tenant <id> --client <id> --thumbprint <40 hex> | flowwriter show | snapshot <env> <set> <id> | doctor [--apps a,b] | report "<words>" | review [--days N] [--brief] | resolve <number> [<number> ...] <resolution> "<note>" | apps [a,b | all] | query <app> <table> [--select ...] [--filter ...] [--max N] [--csv] | image <app> <table> <column> <record id> [...] [--thumb] | get <app> "<Web API path>" [--all] [--print]';
 
 function dispatch(run, deps, argv) {
   const [cmd, arg, arg2] = argv;
@@ -1143,7 +1233,8 @@ function dispatch(run, deps, argv) {
     case 'check': return cmdCheck(run, deps, need(arg));
     case 'plan': return cmdPlan(run, deps, need(arg));
     case 'show': return cmdShow(run, deps, need(arg));
-    case 'whoami': return cmdWhoami(run, deps, need(arg));
+    case 'whoami': return cmdWhoami(run, deps, need(arg), argv.slice(2));
+    case 'flowwriter': return cmdFlowWriter(run, deps, argv.slice(1));
     case 'snapshot': return cmdSnapshot(run, deps, argv.slice(1));
     case 'apply': return cmdApply(run, deps, need(arg));
     case 'revert': return cmdRevert(run, deps, need(arg), arg2);

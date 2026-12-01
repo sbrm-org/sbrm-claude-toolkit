@@ -3,6 +3,35 @@
 One line per release from 1.11.5. Earlier releases are described in their pull requests and squash commits
 (`git log -- dataverse hooks`).
 
+- **1.11.46** (2026-11-30: the SBRM Toolkit Flow Writer, Donor App Dev only until its live tests pass)
+  **The on-behalf-of act-as slice comes out** (`#6j4fhFCPRFRMRPrr`): Power Automate judged the signed-in token, not the
+  `CallerObjectId` user (F-1572), so `write.js` `behalfHeader` and the `CallerObjectId` header are gone and a job still
+  carrying `"act_as": "connection_owner"` is refused with a line naming `"flow_writer"`.
+  **`"act_as": "flow_writer"`** on a flow `update`, `on` or `off` (cloud flows only; admin only): the ONE write is sent
+  with the "SBRM Toolkit Flow Writer" app's own token, on SBRM App Admin's connections (whether Power Automate needs
+  each shared with the app is what the live tests settle). New `lib/flowwriter.js`: the
+  client assertion (RS256, `x5t` + `x5t#S256`), signed by Windows with a NON-EXPORTABLE certificate found by thumbprint
+  (PowerShell 7 `pwsh.exe`, from standard input, no script file); a client-credentials token for `https://<host>/.default`
+  whose tenant, client, audience and remaining life (five minutes or more) are checked; ONE sign-in per change (a token
+  that runs out before the write refuses it, never a second sign-in after the last check); one HTTPS request. The token,
+  assertion and signature live in memory only and are scrubbed from every error before any cut. Only `PATCH
+  workflows(<guid>)` (one If-Match; a body that is a definition edit or one on / off state pair) and `GET WhoAmI` can go
+  that way, checked in `write.js` after the approval AND in the transport. A write answered by a dropped connection,
+  any 5xx with no Dataverse error in it, or a 2xx with an unreadable body is the unknown outcome (re-read, never sent
+  twice). New Write Access level `flowwriter` (the app's client id; a paged access list is refused). The plan names the
+  flow writer and the connection owner; the headline ends "written as # SBRM Toolkit Flow Writer (runs as SBRM App
+  Admin)". After the approval: the WhoAmI sign-in first (its user must be the flow writer's application user), then ONE
+  comparator (`flowDrift`: kind of flow, managed, state, owner, definition) on the flow re-read before AND after the
+  identities are re-checked; the read-back runs the same comparator (a definition or owner that moved around the write
+  is a read-back mismatch, printed, never "written") and requires `_modifiedby_value` = the flow writer. A connection
+  refusal of an update compares the trigger subscription. Undo goes the same route only (Dylan 11/30/26, "Same route
+  only"). New verbs: `flowwriter setup|show` and `whoami <env> --as flowwriter` (prints the certificate's days left).
+  `create` / `own` with `act_as` are refused as not built yet.
+  **All component plans:** the log-size check keeps 8,000 characters of room for what apply adds, apply cuts its own
+  notes (600 characters, 6 at most) and outcome (2,000), then MEASURES the entry and shortens its words until it fits
+  one Write Log row, so the before-state (the restore point) is never what gets dropped; revert refuses an entry that
+  kept no before-state, in words. Tests `flowwriter.test.js` (new) and `component_act_as.test.js` (rewritten); C2
+  review, five rounds; 39 + 14 mutants killed.
 - **1.11.45** (2026-11-30: one managed choice may take a new option; three pooled fixes)
   **Gift type option** (Dylan 11/30/26, Daian's 11/18 ask): F&E's global Gift type choice (`msnfp_paymenttypecode`) may
   take a NEW option through the toolkit, so "Fundraise Up" can sit next to QGiv and Give Butter. Adding only: relabel,

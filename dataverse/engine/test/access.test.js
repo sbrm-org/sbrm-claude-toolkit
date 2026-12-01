@@ -130,3 +130,8 @@ test('whoami shows the level from the table', () => {
   assert.match(go(['whoami', 'donorapp'], deps(fakeDv({ email: 'merger@example.org' }))).out, /write \(can change records\); may merge/);
   assert.match(go(['whoami', 'donorapp'], deps(fakeDv({ email: 'dgross@example.org' }))).out, /admin \(.*runs the toolkit\); may merge/);
 });
+
+test('review 11/30 round 2 F4: a Write Access list that runs past one page is refused (read whole or not at all)', () => {
+  const paged = { get: () => ({ value: [{ sbrm_email: 'a@example.org', sbrm_level: 'admin' }], '@odata.nextLink': 'https://x/next' }) };
+  assert.throws(() => readAccess(paged, 'donorapp'), (e) => e.code === 'access_unreadable' && /runs past one page/.test(e.message));
+});
