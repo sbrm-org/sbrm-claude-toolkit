@@ -28,6 +28,18 @@
 //
 // Every effect (the PowerShell spawn, the HTTPS request, the clock) goes through IO below, which the tests replace: no
 // test touches a certificate or the network.
+//
+// ON A MAC (1.11.50, 12/4/26; built by Daian's Claude, flow-writer-mac-signer-handoff Part 5, PASSED on her Mac): the
+// key is a non-extractable RSA key in the login keychain, and the raw step (the public certificate, the RS256
+// signature) is done by a Swift SCRIPT the toolkit ships (mac/flowwriter-keychain.swift), run by Apple's own
+// /usr/bin/swift (ThreatLocker kills unapproved binaries; Dylan 12/3/26), through lib/flowwriter_darwin.js. Only that
+// raw step differs: the certificate checks, x5t, the JWT-shape refusal, the signature check and the scrubbing below
+// are the same code on both systems (one verify after the platform branch: review F2, 12/7/26). `flowwriter setup` on a
+// Mac first checks the three values, then asks the keychain whether the key can be exported and refuses one that can
+// (Dylan 12/7/26, review F1), then copies the script into the store's bin folder and records its path and SHA-256
+// (Dylan's answer to MAC_RESULTS question 3); the script is hashed before every run, and a stored hash that is not this
+// release's pin is refused as "run flowwriter setup again". The health check on a Mac also signs a fixed probe text and
+// verifies it, so a keychain that will not sign shows up there and not at a flow change (Dylan 12/7/26, review F8).
 
 const fs = require('fs');
 const path = require('path');
@@ -48,6 +60,16 @@ const TOKEN_SEND_MS = 30000; // the one token must have this much left when the 
 const API = 'api/data/v9.2/';
 const ASSERTION_TYPE = 'urn:ietf:params:oauth:client-assertion-type:jwt-bearer';
 const NAME = 'SBRM Toolkit Flow Writer';
+// The Mac helper this release ships, and the SHA-256 of exactly the bytes Daian's real-Mac check passed with
+// (MAC_RESULTS.md Part 5, 12/4/26). A test holds the shipped file to this pin; .gitattributes keeps git from
+// converting its line endings.
+const MAC_HELPER_SOURCE = path.join(__dirname, '..', 'mac', 'flowwriter-keychain.swift');
+const MAC_HELPER_FILE = 'flowwriter-keychain.swift';
+const MAC_HELPER_SHA256 = 'ae0b2a1657023e49802c15c708b8efc8a6387a89462191a2795ccf994023ecfa';
+const MAC_HELPER_PROTOCOL = 1;
+const SHA256_HEX = /^[0-9a-f]{64}$/i;
+const isMac = (io) => Boolean(io && io.platform === 'darwin');
+const mac = () => require('./flowwriter_darwin');
 
 // ---------- the routes ----------
 
@@ -83,14 +105,24 @@ function checkRoute(method, apiPath, headers = [], body) {
 
 // ---------- the stored config (non-secret) ----------
 
-function validConfig(c) {
+// `onMac`: a Mac's settings must also name its helper (path, sha256, protocol 1). Windows ignores any helper entry.
+function validConfig(c, { onMac = false } = {}) {
   const bad = [];
   if (!c || typeof c !== 'object') return ['no config'];
   if (!GUID.test(String(c.tenant || ''))) bad.push('the tenant id is not a GUID');
   if (!GUID.test(String(c.client || ''))) bad.push('the client id is not a GUID');
   if (!THUMBPRINT.test(String(c.thumbprint || ''))) bad.push('the thumbprint is not 40 hex characters');
+  if (onMac) {
+    const h = c.helper;
+    // path.isAbsolute: on a Mac exactly "starts with /"; it also lets the tests (run on Windows) save a store path.
+    if (!h || typeof h !== 'object' || typeof h.path !== 'string' || !path.isAbsolute(h.path) || !SHA256_HEX.test(String(h.sha256 || '')) || h.protocol !== MAC_HELPER_PROTOCOL) {
+      bad.push('the Mac helper entry (path, sha256, protocol 1) is missing or damaged');
+    }
+  }
   return bad;
 }
+const helperOf = (c) => (c && c.helper && typeof c.helper === 'object'
+  ? { path: String(c.helper.path), sha256: String(c.helper.sha256).toLowerCase(), protocol: c.helper.protocol } : undefined);
 
 function configFile(env) {
   return path.join(store.dir('config', env), CONFIG_FILE);
@@ -98,25 +130,87 @@ function configFile(env) {
 
 // The config, or null when this computer has none. A file that exists but does not hold the three values is an error,
 // never silently "not set up".
-function loadConfig({ env } = {}) {
+function loadConfig({ env, io = IO } = {}) {
   const file = configFile(env);
   if (!fs.existsSync(file)) return null;
   let c;
   try { c = JSON.parse(fs.readFileSync(file, 'utf8')); } catch (e) { throw new Error(`the flow writer's settings (${file}) cannot be read: ${e.message}. Run flowwriter setup again.`); }
-  const bad = validConfig(c);
+  const bad = validConfig(c, { onMac: isMac(io) });
   if (bad.length) throw new Error(`the flow writer's settings (${file}) are damaged (${bad.join('; ')}). Run flowwriter setup again.`);
-  return { tenant: c.tenant.toLowerCase(), client: c.client.toLowerCase(), thumbprint: c.thumbprint.toUpperCase(), saved: c.saved || null };
+  const out = { tenant: c.tenant.toLowerCase(), client: c.client.toLowerCase(), thumbprint: c.thumbprint.toUpperCase(), saved: c.saved || null };
+  if (isMac(io)) out.helper = helperOf(c);
+  return out;
 }
 
-function saveConfig({ tenant, client, thumbprint }, { env, now = new Date() } = {}) {
+function saveConfig({ tenant, client, thumbprint, helper }, { env, now = new Date(), io = IO } = {}) {
   const c = { tenant: String(tenant || '').toLowerCase(), client: String(client || '').toLowerCase(), thumbprint: String(thumbprint || '').toUpperCase() };
-  const bad = validConfig(c);
+  if (isMac(io)) c.helper = helperOf({ helper });
+  const bad = validConfig(c, { onMac: isMac(io) });
   if (bad.length) throw new Error(bad.join('; '));
   const file = configFile(env);
   const tmp = `${file}.${process.pid}.${crypto.randomBytes(4).toString('hex')}.tmp`;
-  fs.writeFileSync(tmp, JSON.stringify({ ...c, saved: now.toISOString(), _note: 'Non-secret: who the flow writer is and which certificate in Cert:\\CurrentUser\\My signs for it. The private key never leaves Windows.' }, null, 2), 'utf8');
+  const note = isMac(io)
+    ? 'Non-secret: who the flow writer is, which login-keychain key signs for it, and the helper script that asks the keychain. The private key never leaves the keychain.'
+    : 'Non-secret: who the flow writer is and which certificate in Cert:\\CurrentUser\\My signs for it. The private key never leaves Windows.';
+  fs.writeFileSync(tmp, JSON.stringify({ ...c, saved: now.toISOString(), _note: note }, null, 2), 'utf8');
   fs.renameSync(tmp, file);
   return { file, config: c };
+}
+
+// `flowwriter setup` on a Mac: copy the helper this release ships into the store's bin folder and return the entry
+// the settings record (Dylan's answer to MAC_RESULTS question 3, 12/4/26). Refuses a shipped file that is not the
+// pinned one; the copy is written to a temporary name, renamed, and hashed again from disk before it is recorded.
+function shippedMacHelper({ io = IO, source = MAC_HELPER_SOURCE } = {}) {
+  const read = io.readFile || fs.readFileSync;
+  let bytes;
+  try { bytes = read(source); } catch (e) { throw new Error(`this toolkit's Mac helper could not be read (${source}: ${(e && e.code) || 'error'}); reinstall or update the toolkit`); }
+  const sha = crypto.createHash('sha256').update(bytes).digest('hex');
+  if (sha !== MAC_HELPER_SHA256) throw new Error(`this toolkit's Mac helper is not the one this release was tested with (SHA-256 ${sha.slice(0, 12)}..., expected ${MAC_HELPER_SHA256.slice(0, 12)}...); reinstall or update the toolkit`);
+  return bytes;
+}
+
+function installMacHelper({ env, io = IO, source = MAC_HELPER_SOURCE } = {}) {
+  const bytes = shippedMacHelper({ io, source });
+  const dest = path.join(store.dir('bin', env), MAC_HELPER_FILE);
+  const tmp = `${dest}.${process.pid}.${crypto.randomBytes(4).toString('hex')}.tmp`;
+  fs.writeFileSync(tmp, bytes);
+  fs.renameSync(tmp, dest);
+  const back = crypto.createHash('sha256').update(fs.readFileSync(dest)).digest('hex');
+  if (back !== MAC_HELPER_SHA256) throw Object.assign(new Error(`the Mac helper copied to ${dest} did not read back the same; nothing was recorded. Run flowwriter setup again`), { copied: true });
+  return { path: dest, sha256: MAC_HELPER_SHA256, protocol: MAC_HELPER_PROTOCOL };
+}
+
+// Whether the key the settings name is one the keychain will not export (Dylan 12/7/26, review F1: "Enforce at Mac
+// setup"). Fails closed, exactly as the helper's own check does: extractable must read "false" and both exports must
+// read "refused"; anything else (an exportable key, a missing or unknown answer, no such key) is a problem.
+//   -> null | the problem, in words
+function macKeyProblem(io, settings) {
+  let x;
+  try { x = mac().exportCheck(io, settings); } catch (e) {
+    return `the flow writer's key (thumbprint ${settings.thumbprint}) could not be checked in the login keychain: ${e.message}`;
+  }
+  if (x.extractable === 'false' && /^refused/.test(x.clear) && /^refused/.test(x.wrapped)) return null;
+  return `the flow writer's key (thumbprint ${settings.thumbprint}) is not locked in this Mac's keychain (extractable ${x.extractable || 'unknown'}, clear export ${x.clear || 'unknown'}, wrapped export ${x.wrapped || 'unknown'}); setup accepts only a key the keychain refuses to export in any form, as a key made by the helper's make verb is`;
+}
+
+// `flowwriter setup` on a Mac (review F1 + F4, 12/7/26; Windows keeps saveConfig alone, unchanged). The three values
+// are checked FIRST, so a refusal leaves nothing written (an error with .usage = the person's input); then the key is
+// checked through the SHIPPED helper (it must exist and refuse every export); only then is the helper copied into the
+// store's bin folder and the settings saved. An error after the copy carries .copied, so the refusal does not say
+// nothing was written.
+//   -> { file, config, helper }
+function setupMac({ tenant, client, thumbprint }, { env, io = IO, now = new Date(), source = MAC_HELPER_SOURCE } = {}) {
+  if (!isMac(io)) throw new Error('setupMac is for a Mac only');
+  const c = { tenant: String(tenant || '').toLowerCase(), client: String(client || '').toLowerCase(), thumbprint: String(thumbprint || '').toUpperCase() };
+  const bad = validConfig(c);
+  if (bad.length) { const e = new Error(bad.join('; ')); e.usage = true; throw e; }
+  shippedMacHelper({ io, source });
+  const problem = macKeyProblem(io, { thumbprint: c.thumbprint, helper: { path: source, sha256: MAC_HELPER_SHA256, protocol: MAC_HELPER_PROTOCOL } });
+  if (problem) throw new Error(problem);
+  const helper = installMacHelper({ env, io, source });
+  try { return { ...saveConfig({ ...c, helper }, { env, now, io }), helper }; } catch (e) {
+    throw Object.assign(new Error(`the helper was copied to ${helper.path}, but the settings were not saved (${e.message}). Run flowwriter setup again`), { copied: true });
+  }
 }
 
 // ---------- the real effects (replaced by the tests) ----------
@@ -147,7 +241,9 @@ function realHttps({ url, method, headers, body, timeoutMs }) {
 }
 
 // x509: parse the certificate's public DER (a test hands in a key pair instead, so no test needs a certificate).
-const IO = { run: realRun, https: realHttps, now: () => Date.now(), x509: (der) => new crypto.X509Certificate(der) };
+// platform: which raw signer runs ('darwin' = the Mac keychain helper, anything else = Windows); readFile: the Mac
+// helper's hash check. A test that leaves platform out gets the Windows path, as before 1.11.50.
+const IO = { run: realRun, https: realHttps, now: () => Date.now(), x509: (der) => new crypto.X509Certificate(der), platform: process.platform, readFile: (p) => fs.readFileSync(p) };
 
 // ---------- helpers ----------
 
@@ -190,27 +286,49 @@ const certPath = (thumbprint) => {
   return `Cert:\\CurrentUser\\My\\${String(thumbprint).toUpperCase()}`;
 };
 
-// The certificate's PUBLIC part (DER), for x5t#S256 and to check the signature. The private key is only confirmed present.
-function readCertificate(io, thumbprint) {
-  const script = [
-    "$ErrorActionPreference = 'Stop'",
-    `$c = Get-Item -LiteralPath '${certPath(thumbprint)}'`,
-    "if (-not $c.HasPrivateKey) { throw 'the certificate has no private key on this computer' }",
-    "Write-Output ('CERT=' + [Convert]::ToBase64String($c.RawData))",
-    "Write-Output ('NOTAFTER=' + $c.NotAfter.ToUniversalTime().ToString('o'))",
-  ].join('; ');
+// The Mac's settings for lib/flowwriter_darwin.js, with the stored helper held to THIS release's pin first: a helper
+// recorded by another release's setup is refused before anything is started.
+function macSettings(thumbprint, cfg) {
+  const helper = helperOf(cfg);
+  if (!helper || helper.sha256 !== MAC_HELPER_SHA256) {
+    throw new Error('the flow writer\'s helper on this Mac is not the one this toolkit release ships (it was set up by another release, or its settings name another file): run flowwriter setup again');
+  }
+  return { thumbprint: String(thumbprint).toUpperCase(), helper };
+}
+
+// The certificate's PUBLIC part (DER), for x5t#S256 and to check the signature. The private key is only confirmed present
+// (Windows); on a Mac the helper finds the identity (certificate + key) by the same SHA-1 thumbprint.
+function readCertificate(io, thumbprint, cfg) {
+  const onMac = isMac(io);
+  const where = onMac ? 'the Mac keychain' : 'Windows';
   let out;
-  try { out = pwsh(io, script); } catch (e) {
-    throw new Error(`the flow writer's certificate (thumbprint ${String(thumbprint).toUpperCase()}) could not be read from Cert:\\CurrentUser\\My: ${e.message}`);
+  if (onMac) {
+    try {
+      const r = mac().fetchCertificate(io, macSettings(thumbprint, cfg));
+      out = { CERT: r.der.toString('base64'), NOTAFTER: r.notAfter };
+    } catch (e) {
+      throw new Error(`the flow writer's certificate (thumbprint ${String(thumbprint).toUpperCase()}) could not be read from the login keychain: ${e.message}`);
+    }
+  } else {
+    const script = [
+      "$ErrorActionPreference = 'Stop'",
+      `$c = Get-Item -LiteralPath '${certPath(thumbprint)}'`,
+      "if (-not $c.HasPrivateKey) { throw 'the certificate has no private key on this computer' }",
+      "Write-Output ('CERT=' + [Convert]::ToBase64String($c.RawData))",
+      "Write-Output ('NOTAFTER=' + $c.NotAfter.ToUniversalTime().ToString('o'))",
+    ].join('; ');
+    try { out = pwsh(io, script); } catch (e) {
+      throw new Error(`the flow writer's certificate (thumbprint ${String(thumbprint).toUpperCase()}) could not be read from Cert:\\CurrentUser\\My: ${e.message}`);
+    }
   }
   let cert;
   try { cert = io.x509(Buffer.from(out.CERT || '', 'base64')); } catch {
-    throw new Error('the flow writer\'s certificate did not come back from Windows as a certificate');
+    throw new Error(`the flow writer's certificate did not come back from ${where} as a certificate`);
   }
-  if (!cert || !Buffer.isBuffer(cert.raw) || !cert.raw.length || !cert.publicKey) throw new Error('the flow writer\'s certificate did not come back from Windows as a certificate');
-  // The certificate Windows handed back is the one asked for: its SHA-1 thumbprint is the configured one.
+  if (!cert || !Buffer.isBuffer(cert.raw) || !cert.raw.length || !cert.publicKey) throw new Error(`the flow writer's certificate did not come back from ${where} as a certificate`);
+  // The certificate handed back is the one asked for: its SHA-1 thumbprint is the configured one.
   const sha1 = crypto.createHash('sha1').update(cert.raw).digest('hex').toUpperCase();
-  if (sha1 !== String(thumbprint).toUpperCase()) throw new Error('the certificate Windows returned is not the one the flow writer\'s settings name');
+  if (sha1 !== String(thumbprint).toUpperCase()) throw new Error(`the certificate ${where} returned is not the one the flow writer's settings name`);
   return {
     cert, notAfter: out.NOTAFTER || cert.validTo || null,
     x5tS256: b64url(crypto.createHash('sha256').update(cert.raw).digest()),
@@ -220,10 +338,29 @@ function readCertificate(io, thumbprint) {
   };
 }
 
-// Windows signs the assertion with the non-exportable key. The input is passed on standard input, checked as JWT
-// text first; the signature comes back base64 and is checked against the public certificate before it is used.
-function signAssertion(io, thumbprint, signingInput, cert) {
+// The non-exportable key signs the assertion (Windows: PowerShell; a Mac: the keychain helper). The input is passed on
+// standard input, checked as JWT text first; the signature comes back base64 and is checked against the public
+// certificate before it is used, by the same code on both systems.
+function signAssertion(io, thumbprint, signingInput, cert, cfg) {
   if (!/^[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+$/.test(signingInput)) throw new Error('refusing to sign something that is not a JWT header and payload');
+  const onMac = isMac(io);
+  const sig = onMac ? macRawSign(io, thumbprint, signingInput, cfg) : windowsRawSign(io, thumbprint, signingInput);
+  // ONE check for both systems (review F2, 12/7/26): the signature verifies against the public certificate before use.
+  if (!Buffer.isBuffer(sig) || !sig.length || !crypto.verify('sha256', Buffer.from(signingInput, 'ascii'), cert.publicKey, sig)) {
+    throw new Error(`the signature ${onMac ? 'the Mac keychain' : 'Windows'} returned does not verify with the flow writer's certificate`);
+  }
+  return sig;
+}
+
+// The raw step on a Mac: the helper signs; nothing is checked here (signAssertion does that for both systems).
+function macRawSign(io, thumbprint, signingInput, cfg) {
+  try { return mac().rawSign(io, macSettings(thumbprint, cfg), signingInput); } catch (e) {
+    throw new Error(`the Mac keychain did not sign the flow writer's sign-in with its key: ${e.message}`);
+  }
+}
+
+// The raw step on Windows: PowerShell signs with the non-exportable key; nothing is checked here beyond the JWT shape.
+function windowsRawSign(io, thumbprint, signingInput) {
   const script = [
     "$ErrorActionPreference = 'Stop'",
     `$c = Get-Item -LiteralPath '${certPath(thumbprint)}'`,
@@ -237,11 +374,7 @@ function signAssertion(io, thumbprint, signingInput, cert) {
   try { out = pwsh(io, script, signingInput); } catch (e) {
     throw new Error(`Windows did not sign the flow writer's sign-in with its certificate: ${e.message}`);
   }
-  const sig = Buffer.from(out.SIG || '', 'base64');
-  if (!sig.length || !crypto.verify('sha256', Buffer.from(signingInput, 'ascii'), cert.publicKey, sig)) {
-    throw new Error('the signature Windows returned does not verify with the flow writer\'s certificate');
-  }
-  return sig;
+  return Buffer.from(out.SIG || '', 'base64');
 }
 
 // The claims of a token, decoded (not verified: Entra handed it over TLS just now; what is checked is that it is FOR
@@ -295,9 +428,9 @@ function parseDataverse(method, apiPath, res, scrub) {
 // back; a PATCH is refused without a good one. Nothing is spawned or sent until the first request.
 function client(host, { config, approval = null, io = IO, env } = {}) {
   if (!HOST.test(String(host || ''))) throw new Error('refusing a flow writer for a host that is not a bare https address');
-  const cfg = config === undefined ? loadConfig({ env }) : config;
+  const cfg = config === undefined ? loadConfig({ env, io }) : config;
   if (!cfg) throw new Error('this computer has no flow writer set up (run `dataverse-write.js flowwriter setup --tenant <id> --client <id> --thumbprint <40 hex>` in your own terminal)');
-  const bad = validConfig(cfg);
+  const bad = validConfig(cfg, { onMac: isMac(io) });
   if (bad.length) throw new Error(`the flow writer's settings are damaged (${bad.join('; ')})`);
   const tenant = String(cfg.tenant).toLowerCase();
   const clientId = String(cfg.client).toLowerCase();
@@ -318,13 +451,13 @@ function client(host, { config, approval = null, io = IO, env } = {}) {
       if (tokenExp * 1000 > nowMs + TOKEN_SEND_MS) return token;
       throw new Error("the flow writer's sign-in for this change ends before the write could go (it signs in once per change, before the last check, never again); nothing was sent with it. Apply again");
     }
-    const cert = readCertificate(io, thumbprint);
+    const cert = readCertificate(io, thumbprint, cfg);
     const tokenUrl = `https://login.microsoftonline.com/${tenant}/oauth2/v2.0/token`;
     const iat = Math.floor(nowMs / 1000);
     const header = { alg: 'RS256', typ: 'JWT', x5t: cert.x5t, 'x5t#S256': cert.x5tS256 };
     const payload = { aud: tokenUrl, iss: clientId, sub: clientId, jti: crypto.randomUUID(), nbf: iat - 30, iat, exp: iat + 600 };
     const signingInput = `${b64url(JSON.stringify(header))}.${b64url(JSON.stringify(payload))}`;
-    const sigBytes = signAssertion(io, thumbprint, signingInput, cert.cert);
+    const sigBytes = signAssertion(io, thumbprint, signingInput, cert.cert, cfg);
     const sig = b64url(sigBytes);
     const assertion = `${signingInput}.${sig}`;
     // Both encodings of the signature (review 11/30 F2: an error echoing it in standard Base64 was not hidden).
@@ -415,21 +548,39 @@ function client(host, { config, approval = null, io = IO, env } = {}) {
   };
 }
 
+// What the Mac health check signs (Dylan 12/7/26, review F8): JWT-shaped so both shape checks pass, but neither part
+// decodes to JSON, so it can never serve as a sign-in assertion. The signature is verified and dropped.
+const MAC_PROBE_TEXT = 'sbrm-doctor-probe.not-an-assertion';
+
 // This computer's flow writer, for the health check (build-out 11/30/26): whether it is set up and when its
-// certificate ends. Reads the stored settings and the PUBLIC certificate only: nothing is signed, no token is asked
-// for, nothing is sent. Returns { set_up: false } | { set_up: true, client, notAfter, days } | { set_up: true, client, error }.
+// certificate ends. Reads the stored settings and the PUBLIC certificate; on a Mac it also has the keychain sign the
+// fixed probe text above and verifies the signature, then drops it (review F8), so a keychain that will not sign shows
+// here and not at a flow change. No token is asked for and nothing is sent.
+// Returns { set_up: false } | { set_up: true, client, notAfter, days } | { set_up: true, client, error }.
 function status({ config, io = IO, env, nowMs = Date.now() } = {}) {
   let cfg;
-  try { cfg = config === undefined ? loadConfig({ env }) : config; } catch (e) { return { set_up: true, client: null, error: `its settings could not be read (${String(e && e.message).slice(0, 160)})` }; }
+  // On a Mac 300, not 160 (review F9, 12/7/26): at 160 a real settings path pushed "Run flowwriter setup again." off the
+  // end. Windows keeps 160 in this release (its messages unchanged); its twin is a toolkit fix pool item.
+  try { cfg = config === undefined ? loadConfig({ env, io }) : config; } catch (e) { return { set_up: true, client: null, error: `its settings could not be read (${String(e && e.message).slice(0, isMac(io) ? 300 : 160)})` }; }
   if (!cfg) return { set_up: false };
-  const bad = validConfig(cfg);
+  const bad = validConfig(cfg, { onMac: isMac(io) });
   if (bad.length) return { set_up: true, client: null, error: `its settings are damaged (${bad.join('; ')})` };
   const client = String(cfg.client).toLowerCase();
+  // On a Mac (MAC_RESULTS question 5, Dylan 12/4/26): the stored helper is this release's and still answers protocol 1,
+  // so a changed or stale helper shows up here before a flow change needs it.
+  if (isMac(io)) {
+    try { mac().helperVersion(io, macSettings(cfg.thumbprint, cfg)); } catch (e) { return { set_up: true, client, error: String(e && e.message).slice(0, 300) }; }
+  }
   let c;
-  try { c = readCertificate(io, String(cfg.thumbprint).toUpperCase()); } catch (e) { return { set_up: true, client, error: String(e && e.message).slice(0, 300) }; }
+  try { c = readCertificate(io, String(cfg.thumbprint).toUpperCase(), cfg); } catch (e) { return { set_up: true, client, error: String(e && e.message).slice(0, 300) }; }
+  if (isMac(io)) {
+    try { signAssertion(io, String(cfg.thumbprint).toUpperCase(), MAC_PROBE_TEXT, c.cert, cfg); } catch (e) {
+      return { set_up: true, client, error: `the keychain did not sign a test text: ${String(e && e.message).slice(0, 300)}` };
+    }
+  }
   const t = Date.parse(c.notAfter);
   if (!Number.isFinite(t)) return { set_up: true, client, error: "its certificate's end date could not be read" };
   return { set_up: true, client, notAfter: new Date(t).toISOString(), days: Math.floor((t - nowMs) / 86400000) };
 }
 
-module.exports = { client, checkRoute, checkClaims, tokenClaims, loadConfig, saveConfig, validConfig, configFile, scrubber, status, IO, NAME, PWSH, GUID, THUMBPRINT };
+module.exports = { client, checkRoute, checkClaims, tokenClaims, loadConfig, saveConfig, validConfig, configFile, scrubber, status, installMacHelper, setupMac, IO, NAME, PWSH, GUID, THUMBPRINT, MAC_HELPER_SOURCE, MAC_HELPER_SHA256 };
