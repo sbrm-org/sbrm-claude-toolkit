@@ -253,7 +253,13 @@ on its own. Never ask the person to run or paste a command.
   save or turn on such a flow, so the one write goes with the "SBRM Toolkit Flow Writer" app's own sign-in, on SBRM
   App Admin's connections. The headline ends "written as # SBRM Toolkit Flow Writer (runs as SBRM
   App Admin)" and the flow will read modified by the app: read both to the person. Create and own are not built yet;
-  the old `"connection_owner"` is refused.
+  the old `"connection_owner"` is refused. Works on Windows and (from 1.11.50) on a Mac, where the key lives in the
+  login keychain and `flowwriter setup` installs the toolkit's signing helper; if the sign-in says the helper was
+  changed, is not this release's, or answered another protocol, the fix is `flowwriter setup` again in the person's
+  own terminal (never edit the helper), and `doctor` shows the same check. Mac setup refuses a key that is "not
+  locked in this Mac's keychain" (the keychain would let it be exported in some form); a key made with the helper's
+  `make` passes; never import or loosen one to get past it, tell Dylan. If `doctor` says the keychain "did not sign a test text", flow changes as the flow writer will
+  fail the same way: report the line to Dylan in the person's own words.
 - A column's type cannot be changed (that is delete and recreate). Managed components (Microsoft's own
   `msnfp_` tables, forms and views) are not changed; add your own beside them.
 

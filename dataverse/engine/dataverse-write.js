@@ -691,8 +691,9 @@ async function whoamiFlowWriter(run, deps, env, envs, access) {
 
 // flowwriter setup --tenant <guid> --client <guid> --thumbprint <40 hex> (11/23/26): stores the three NON-SECRET values
 // that say who the flow writer is and which certificate in Cert:\CurrentUser\My signs for it, in this computer's store
-// (config/flowwriter.json). The person runs it once, in their own terminal; nothing is sent anywhere and no certificate
-// is touched. `flowwriter show` prints what is stored.
+// (config/flowwriter.json). The person runs it once, in their own terminal; nothing is sent anywhere. On Windows no
+// certificate is touched; on a Mac (1.11.50) the keychain is asked whether the key can be exported, and nothing is
+// signed. `flowwriter show` prints what is stored.
 function cmdFlowWriter(run, deps, args) {
   const fwlib = require('./lib/flowwriter');
   const [verb, ...rest] = args;
@@ -701,19 +702,37 @@ function cmdFlowWriter(run, deps, args) {
     if (rest.length) throw new Refusal('usage', 'flowwriter', [usage], { exitCode: 2 });
     let c;
     try { c = fwlib.loadConfig(); } catch (e) { throw new Refusal('invalid_job', 'flowwriter show', [e.message], { nothing: 'done' }); }
-    console.log(c ? `\nFlow writer on this computer: tenant ${c.tenant}, client id ${c.client}, certificate thumbprint ${c.thumbprint}${c.saved ? ` (saved ${c.saved})` : ''}\n` : '\nNo flow writer is set up on this computer.\n');
+    console.log(c ? `\nFlow writer on this computer: tenant ${c.tenant}, client id ${c.client}, certificate thumbprint ${c.thumbprint}${c.saved ? ` (saved ${c.saved})` : ''}${c.helper ? `\n  Mac helper: ${c.helper.path} (SHA-256 ${c.helper.sha256.slice(0, 12)}..., protocol ${c.helper.protocol})` : ''}\n` : '\nNo flow writer is set up on this computer.\n');
     return 0;
   }
   if (verb !== 'setup') throw new Refusal('usage', 'flowwriter', [usage], { exitCode: 2 });
   const { pos, opt } = options(rest, ['tenant', 'client', 'thumbprint']);
   if (pos.length || [opt.tenant, opt.client, opt.thumbprint].some((v) => typeof v !== 'string')) throw new Refusal('usage', 'flowwriter', [usage], { exitCode: 2 });
+  // On a Mac (1.11.50; lib/flowwriter.js setupMac, review F1 + F4, 12/7/26): the three values are checked before anything
+  // is written, the key must refuse every export (Dylan 12/7/26), and only then is this release's keychain helper copied
+  // into the store's bin folder and recorded with the three values (MAC_RESULTS question 3, 12/4/26). Nothing is signed.
+  // Windows runs exactly the 1.11.49 lines below (review round 2: Windows behaviour and messages unchanged).
+  const onMac = fwlib.IO.platform === 'darwin';
   let saved;
-  try { saved = fwlib.saveConfig({ tenant: opt.tenant, client: opt.client, thumbprint: opt.thumbprint }); } catch (e) {
-    throw new Refusal('usage', 'flowwriter setup', [e.message, usage], { exitCode: 2, nothing: 'saved' });
+  if (onMac) {
+    try { saved = fwlib.setupMac({ tenant: opt.tenant, client: opt.client, thumbprint: opt.thumbprint }); } catch (e) {
+      if (e && e.usage) throw new Refusal('usage', 'flowwriter setup', [e.message, usage], { exitCode: 2, nothing: 'saved' });
+      throw new Refusal('invalid_job', 'flowwriter setup', [e.message], { nothing: e && e.copied ? 'saved to the settings' : 'saved' });
+    }
+  } else {
+    try { saved = fwlib.saveConfig({ tenant: opt.tenant, client: opt.client, thumbprint: opt.thumbprint }); } catch (e) {
+      throw new Refusal('usage', 'flowwriter setup', [e.message, usage], { exitCode: 2, nothing: 'saved' });
+    }
   }
+  const helper = saved.helper;
   console.log(`\nSaved the flow writer for this computer (${saved.file}):`);
   console.log(`  tenant ${saved.config.tenant}, client id ${saved.config.client}, certificate thumbprint ${saved.config.thumbprint}`);
-  console.log('  These name the app and the certificate; they are not secrets. The private key stays in Windows.');
+  if (onMac) {
+    console.log(`  Mac helper copied to ${helper.path} (SHA-256 ${helper.sha256.slice(0, 12)}..., protocol ${helper.protocol}).`);
+    console.log('  These name the app, the key and the helper; they are not secrets. The private key stays in the login keychain.');
+  } else {
+    console.log('  These name the app and the certificate; they are not secrets. The private key stays in Windows.');
+  }
   console.log('  Check it: whoami <env> --as flowwriter\n');
   return 0;
 }

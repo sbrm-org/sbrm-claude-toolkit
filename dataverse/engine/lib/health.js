@@ -102,7 +102,8 @@ function doctor(deps) {
   const add = (label, status, detail = '', fix = null) => checks.push({ label, status, detail, fix });
   let person = null;
   const reached = [];
-  // The flow writer on this computer, read once (settings + the public certificate; nothing signed or sent).
+  // The flow writer on this computer, read once (settings + the public certificate; on a Mac also a fixed probe text
+  // signed and verified, then dropped, 1.11.50 review F8; nothing sent).
   const fwListed = [];
   let fwSt = null;
   const fwStatus = () => {

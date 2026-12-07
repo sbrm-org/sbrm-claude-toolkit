@@ -3,6 +3,32 @@
 One line per release from 1.11.5. Earlier releases are described in their pull requests and squash commits
 (`git log -- dataverse hooks`).
 
+- **1.11.50** (2026-12-04: the flow writer on a Mac)
+  Dylan, 12/4/26: "can we fix her signer so that she can write app admin flows?" Daian's Claude built and proved the
+  Mac signer (flow-writer-mac-signer-handoff Part 5, PASSED on her Mac 12/4): a non-extractable RSA key made inside the
+  login keychain, and a Swift SCRIPT (`engine/mac/flowwriter-keychain.swift`, protocol 1) run by Apple's own
+  `/usr/bin/swift`, because ThreatLocker kills unapproved binaries on SBRM Macs (Dylan 12/3). This release fits it in:
+  `lib/flowwriter.js` routes only the raw step (the public certificate, the RS256 signature) to her
+  `lib/flowwriter_darwin.js` when the platform is darwin; the certificate checks, x5t, the JWT-shape refusal, the
+  signature check before use and the scrubbing are the same code as Windows, and Windows behaviour and wording are
+  unchanged. The helper ships byte-for-byte as tested (SHA-256 `ae0b2a16...`, pinned in the engine; `.gitattributes`
+  keeps git from converting it). `flowwriter setup` on a Mac copies it into the store's `bin` folder and records its
+  path, hash and protocol (Dylan's answer to her question 3); the helper is hashed before every run, and a stored hash
+  that is not this release's pin is refused as "run flowwriter setup again". `doctor` runs the helper's `version` and
+  then reads the certificate (question 5). No retire verb (question 4: the old key is deleted in Keychain Access at
+  renewal). Not provable here: the Mac path itself (her `mac-check.js` proved the helper; her pre-merge `whoami fedev
+  --as flowwriter` proves the whole chain) and Entra's acceptance of the certificate.
+  From the C2 review (12/7/26, `reviews/2026-12-04_flowwriter_mac`): the signature check before use is now literally
+  ONE check after the platform branch (it had been two equal copies; the Windows message is unchanged); Mac `flowwriter
+  setup` (`setupMac`) checks the three values before anything is written (it had copied the helper first), then runs
+  the helper's `export-check` through the SHIPPED copy and refuses a key whose keychain answer is not "extractable
+  false, both exports refused" (Dylan 12/7/26, "Enforce at Mac setup"; fails closed on a missing or unknown answer and
+  on no such key), and a failure after the copy no longer reports "Nothing was saved" but "Nothing was saved to the
+  settings"; `doctor` on a Mac also has the keychain sign a fixed probe text (`sbrm-doctor-probe.not-an-assertion`, not
+  usable as an assertion), verifies it and drops it (Dylan 12/7/26, "Add a local test sign"), and its "settings could
+  not be read" line keeps up to 300 characters (160 cut "Run flowwriter setup again." off a real settings path).
+  Windows setup and doctor run exactly as in 1.11.49 (its 160 twin is a toolkit fix pool item). Tests:
+  `flowwriter_darwin.test.js` (15), `flowwriter_mac.test.js` (21).
 - **1.11.49** (2026-12-01: a fiscal year locks when Dylan DECLARES it, not on Dec 1)
   Dylan, 12/1/26: "we're not locked until we say we are and send in all the materials for audit." Retires the 9/29/26
   rule of time (each FY locked itself on the Dec 1 after it ended), which went live at 12/1/26 00:00 PT and refused
