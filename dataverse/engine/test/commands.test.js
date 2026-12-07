@@ -83,6 +83,21 @@ test('doctor --apps refuses an app key that does not exist', () => {
   assert.equal(go(['doctor', '--apps', 'donorapp'], deps(fakeDv())).code, 0);
 });
 
+test('doctor --apps names the apps the person USES; it does not narrow the check, and its words say so (1.11.51)', () => {
+  // What --apps is for (health.js: a no-answer FAILS where the person said they use the app): every app is still checked.
+  const envsFile = path.join(process.env.SBRM_DV_CONFIG, 'envs.json');
+  const one = fs.readFileSync(envsFile, 'utf8');
+  fs.writeFileSync(envsFile, JSON.stringify({ ...JSON.parse(one), hgs: { host: 'https://hgs.invalid', name: 'HGS', hipaa: false } }));
+  let r;
+  try { r = go(['doctor', '--apps', 'donorapp'], deps(fakeDv())); } finally { fs.writeFileSync(envsFile, one); }
+  assert.equal(r.code, 0, r.out);
+  assert.match(r.out, /Signed in: Donor App/);
+  assert.match(r.out, /Signed in: HGS/, 'the app --apps did not name is checked too');
+  // and the words no longer suggest it narrows (Daian's 12/7/26 pre-merge note)
+  const bad = go(['doctor', '--apps', 'nowhere'], deps(fakeDv()));
+  assert.match(bad.out, /the apps you use: one that does not answer is a failure there, not a note; it does not narrow the check \(`apps <keys>` does\)/);
+});
+
 test('doctor finds drift and records it as signal', () => {
   const dv = fakeDv();
   const home = path.join(HOME, 'h');

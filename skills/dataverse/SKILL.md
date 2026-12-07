@@ -248,14 +248,15 @@ on its own. Never ask the person to run or paste a command.
   included, and a role does not bring it back. After the apply, ask them to open the app and look. No publish is
   needed, but a page that already had the list open can show the old bar for a few minutes: look again before calling
   it a failure. Undo shows it again (the rows stay).
-- **Sending a flow change as the flow writer** (`"act_as": "flow_writer"` on a flow update, on or off; admin; Donor
-  App Dev only until Dylan says the live tests passed): Power Automate lets only the owner of a flow's connections
+- **Sending a flow change as the flow writer** (`"act_as": "flow_writer"` on a flow update, on or off; admin; set up
+  in all four production apps and the Donor App Dev since 12/4/26): Power Automate lets only the owner of a flow's connections
   save or turn on such a flow, so the one write goes with the "SBRM Toolkit Flow Writer" app's own sign-in, on SBRM
   App Admin's connections. The headline ends "written as # SBRM Toolkit Flow Writer (runs as SBRM
   App Admin)" and the flow will read modified by the app: read both to the person. Create and own are not built yet;
   the old `"connection_owner"` is refused. Works on Windows and (from 1.11.50) on a Mac, where the key lives in the
   login keychain and `flowwriter setup` installs the toolkit's signing helper; if the sign-in says the helper was
-  changed, is not this release's, or answered another protocol, the fix is `flowwriter setup` again in the person's
+  changed, is not this release's, is missing or cannot be read, or answered another protocol, or a flow plan says the
+  flow writer's settings "could not be read" (`flowwriter show` names why, e.g. a helper from another release), the fix is `flowwriter setup` again in the person's
   own terminal (never edit the helper), and `doctor` shows the same check. Mac setup refuses a key that is "not
   locked in this Mac's keychain" (the keychain would let it be exported in some form); a key made with the helper's
   `make` passes; never import or loosen one to get past it, tell Dylan. If `doctor` says the keychain "did not sign a test text", flow changes as the flow writer will
@@ -342,7 +343,8 @@ Dataverse role can actually customize an app where they hold develop or admin, t
 anything waiting to be sent, that the toolkit's connections are the only Dataverse connections on
 the machine, and whether this session runs the newest toolkit (the Toolkit line). Run it when the person asks whether their Dataverse setup works, after a tools failure is
 fixed, and at the end of setup, as `doctor --apps <the apps they use>` when you know them (an app that
-does not answer is a failure only where they use it). Read the result back in plain words. If it reports an extra Dataverse
+does not answer is a failure only where they use it). `--apps` does not narrow the check: every app this machine
+connects to is still checked (`apps <keys>` is what narrows the machine). Read the result back in plain words. If it reports an extra Dataverse
 connection or hook, don't remove it yourself: tell the person, and suggest `/dataverse-setup`, which
 cleans up with their OK.
 

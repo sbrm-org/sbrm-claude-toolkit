@@ -295,15 +295,156 @@ test('setup on a Mac that copied the helper and then could not save says so (.co
   assert.ok(before && !before.copied);
 });
 
-test('status on Windows keeps its 1.11.49 cut at 160 characters (its messages unchanged); a Mac gets 300', () => {
+test('status keeps "Run flowwriter setup again." on Windows too, at a real settings path (1.11.51: 300 on both)', () => {
   fs.mkdirSync(path.dirname(FW.configFile()), { recursive: true });
   fs.writeFileSync(FW.configFile(), '{ not json', 'utf8');
+  assert.ok(FW.configFile().length > 60, 'a realistic path (the test store sits under the temp folder)');
   const win = FW.status({ io: { platform: 'win32' } });
   const inner = /^its settings could not be read \((.*)\)$/s.exec(win.error)[1];
-  assert.equal(inner.length, 160);
+  assert.ok(inner.length > 160, `longer than the old 160 cut: ${inner.length}`);
+  assert.match(win.error, /Run flowwriter setup again\.\)$/);
   const onMac = FW.status({ io: mac().io });
-  assert.ok(/^its settings could not be read \((.*)\)$/s.exec(onMac.error)[1].length > 160);
+  assert.match(onMac.error, /Run flowwriter setup again\.\)$/);
   fs.rmSync(FW.configFile(), { force: true });
+});
+
+// ---------- 1.11.51 (the toolkit fix pool, 12/22/26) ----------
+
+const { fakeComponentDv, IDS, FLOWWRITER, ENVS } = require('./fake_component');
+const C = require('../lib/component');
+const noDeps = { readConnection: () => { throw new Error('no connection expected'); }, eventConnection: () => { throw new Error('no events expected'); } };
+// The CLI on a "Mac": FW.IO.platform reads darwin for the one call, and the CLI's call to the REAL setupMac is handed
+// the fake Mac and a Mac path for the shipped helper (this computer's real path is a Windows one); both put back after.
+async function cliOnMac(args, w = mac()) {
+  const cli = require('../dataverse-write');
+  const keep = { platform: FW.IO.platform, setupMac: FW.setupMac };
+  const realSetup = FW.setupMac;
+  FW.IO.platform = 'darwin';
+  FW.setupMac = (values, opts = {}) => realSetup(values, { ...opts, io: w.io, source: SHIPPED });
+  const o = console.log;
+  console.log = () => {};
+  try {
+    const code = await cli.runCli(args, noDeps);
+    return { code, out: cli.lastRun.output.join('\n'), w };
+  } finally { console.log = o; FW.IO.platform = keep.platform; FW.setupMac = keep.setupMac; }
+}
+const SETUP = ['flowwriter', 'setup', '--tenant', TENANT, '--client', CLIENT, '--thumbprint', THUMB];
+const tmpsIn = (d) => (fs.existsSync(d) ? fs.readdirSync(d).filter((f) => f.endsWith('.tmp')) : []);
+
+test('item 1: Mac setup prints the key check it passed, before the "Saved" line; a refused key prints no pass line', async () => {
+  clean();
+  const r = await cliOnMac(SETUP);
+  assert.equal(r.code, 0, r.out);
+  const pass = r.out.indexOf('Key checked in this Mac\'s login keychain: not exportable (extractable false, clear export refused, wrapped export refused (-25316)).');
+  assert.ok(pass >= 0, r.out);
+  assert.ok(pass < r.out.indexOf('Saved the flow writer for this computer'), 'the pass line comes first');
+  // the words come from what the helper answered, not a fixed string
+  clean();
+  const r2 = await cliOnMac(SETUP, mac({ exportOut: 'EXTRACTABLE=false\nCLEAR_EXPORT=refused (-25260)\nWRAPPED_EXPORT=refused (-25316)\n' }));
+  assert.equal(r2.code, 0, r2.out);
+  assert.match(r2.out, /not exportable \(extractable false, clear export refused \(-25260\), wrapped export refused \(-25316\)\)/);
+  clean();
+  const bad = await cliOnMac(SETUP, mac({ exportOut: 'EXTRACTABLE=true\nCLEAR_EXPORT=ALLOWED\nWRAPPED_EXPORT=ALLOWED\n' }));
+  assert.equal(bad.code, 1, bad.out);
+  assert.ok(!bad.out.includes('Key checked'), bad.out);
+  assert.match(bad.out, /REFUSED: flowwriter setup\. Nothing was saved\./);
+  assert.ok(!bad.out.includes('Nothing was saved to the settings'));
+  clean();
+});
+
+test('item 6: Mac setup that copied the helper and then could not save ends "Nothing was saved to the settings." and leaves no .tmp', async () => {
+  clean();
+  fs.mkdirSync(FW.configFile(), { recursive: true }); // a folder where the settings file goes: the save's rename fails
+  const r = await cliOnMac(SETUP);
+  const leftover = tmpsIn(path.dirname(FW.configFile()));
+  fs.rmSync(FW.configFile(), { recursive: true, force: true });
+  assert.equal(r.code, 1, r.out);
+  assert.match(r.out, /the helper was copied to .*but the settings were not saved/);
+  assert.match(r.out, /REFUSED: flowwriter setup\. Nothing was saved to the settings\./);
+  assert.ok(!/Nothing was saved\./.test(r.out));
+  assert.deepEqual(leftover, [], 'the failed save removed its temporary file');
+  clean();
+});
+
+test('item 6: saveConfig removes its .tmp when the rename fails (both systems) and throws the rename\'s own error', () => {
+  for (const io of [{ platform: 'win32' }, { platform: 'darwin' }]) {
+    clean();
+    fs.mkdirSync(FW.configFile(), { recursive: true });
+    let err;
+    try { FW.saveConfig({ tenant: TENANT, client: CLIENT, thumbprint: THUMB, helper: HELPER }, { io }); } catch (e) { err = e; }
+    const leftover = tmpsIn(path.dirname(FW.configFile()));
+    fs.rmSync(FW.configFile(), { recursive: true, force: true });
+    assert.ok(err && typeof err.code === 'string', `the rename's own error (${io.platform}): ${err && err.message}`);
+    assert.match(err.message, /rename/);
+    assert.deepEqual(leftover, [], io.platform);
+  }
+  clean();
+});
+
+test('item 6: installMacHelper removes its .tmp when the rename fails (no .copied); a read-back that fails after the rename carries .copied', () => {
+  clean();
+  const dest = path.join(binDir(), 'flowwriter-keychain.swift');
+  fs.mkdirSync(dest, { recursive: true }); // a folder where the helper goes: the rename fails
+  let err;
+  try { FW.installMacHelper({}); } catch (e) { err = e; }
+  const leftover = tmpsIn(binDir());
+  fs.rmSync(dest, { recursive: true, force: true });
+  assert.ok(err && !err.copied, err && err.message);
+  assert.deepEqual(leftover, []);
+  // the rename lands, then the read-back cannot read it
+  clean();
+  const realRead = fs.readFileSync;
+  fs.readFileSync = function (p, ...a) { if (String(p) === dest) throw Object.assign(new Error('EACCES: permission denied'), { code: 'EACCES' }); return realRead.call(fs, p, ...a); };
+  let after;
+  try { FW.installMacHelper({}); } catch (e) { after = e; } finally { fs.readFileSync = realRead; }
+  assert.ok(after && after.copied === true, after && after.message);
+  assert.match(after.message, /flowwriter-keychain\.swift.*Run flowwriter setup again/);
+  clean();
+});
+
+test('item 5: a Mac whose stored helper is not this release\'s is refused at load (so at plan), and flowwriter show flags it', async () => {
+  clean();
+  const macIo = { platform: 'darwin' };
+  const stale = { ...HELPER, sha256: 'b'.repeat(64) };
+  FW.saveConfig({ tenant: TENANT, client: FLOWWRITER.client, thumbprint: THUMB, helper: stale }, { io: macIo });
+  assert.throws(() => FW.loadConfig({ io: macIo }), /settings .* name a Mac helper that is not the one this toolkit release ships.*Run flowwriter setup again\./);
+  assert.equal(FW.loadConfig({ io: { platform: 'win32' } }).client, FLOWWRITER.client, 'Windows ignores a helper entry');
+  const show = await cliOnMac(['flowwriter', 'show']);
+  assert.equal(show.code, 1, show.out);
+  assert.match(show.out, /not the one this toolkit release ships.*Run flowwriter setup again/);
+  // doctor (status) reads the stored settings the same way: the reason and the fix, with no client (nothing is started)
+  const w = mac();
+  const st = FW.status({ io: w.io });
+  assert.equal(st.client, null);
+  assert.match(st.error, /^its settings could not be read \(.*not the one this toolkit release ships.*Run flowwriter setup again\.\)$/);
+  assert.equal(w.spawns.length, 0);
+  // the plan reads the client id the way the CLI does (flowWriterClientIdFor: loadConfig, null when it throws)
+  const clientIdFor = () => { try { const c = FW.loadConfig({ io: macIo }); return c ? c.client : null; } catch { return null; } };
+  const ACCESS = { people: { 'admin@example.org': { envs: { fedev: 'admin' } } }, service: { fedev: ['appadmin@example.org'] }, flowwriter: { fedev: [FLOWWRITER.client] } };
+  const ctx = { envs: ENVS, access: ACCESS, warnRows: 50, flowWriterClientId: clientIdFor, readEnv: () => { throw new Error('no dev read'); } };
+  const onJob = (dv) => C.validateComponentJob({ contract: 'sbrm-dv-job/1', kind: 'component', env: 'fedev', source: 'claude-session', reason: 'Turn it on as the flow writer.',
+    component: { set: 'workflows', id: IDS.flow, name: 'Add Soft Credit' }, mode: 'on', snapshot_hash: C.snapshot('workflows', dv.data.workflows[IDS.flow]).hash,
+    intent: { verb: 'on', component: 'flow', name: 'Add Soft Credit' }, act_as: 'flow_writer' }, { envs: ENVS }).job;
+  const dv = fakeComponentDv({ email: 'admin@example.org', host: HOST });
+  Object.assign(dv.data.workflows[IDS.flow], { statecode: 0, statuscode: 1 });
+  await assert.rejects(C.planComponent(dv, onJob(dv), ctx), (e) => e.name === 'PlanRefused' && /this computer has no flow writer set up, or its settings could not be read.*`flowwriter setup` \(again\)/.test(e.message));
+  // the same settings with this release's helper plan cleanly: the pin was the only reason
+  FW.saveConfig({ tenant: TENANT, client: FLOWWRITER.client, thumbprint: THUMB, helper: HELPER }, { io: macIo });
+  const dv2 = fakeComponentDv({ email: 'admin@example.org', host: HOST });
+  Object.assign(dv2.data.workflows[IDS.flow], { statecode: 0, statuscode: 1 });
+  const plan = await C.planComponent(dv2, onJob(dv2), ctx);
+  assert.ok(plan.act_as && plan.act_as.writer, 'planned as the flow writer');
+  clean();
+});
+
+test('item 4: a missing or unreadable Mac helper says to run flowwriter setup again, through status and the sign-in', async () => {
+  const gone = { ...CFG, helper: { ...HELPER, path: '/Users/daian/.sbrm-dataverse/bin/gone.swift' } };
+  const st = FW.status({ config: gone, io: mac().io });
+  assert.match(st.error, /helper was not found at \/Users\/daian\/\.sbrm-dataverse\/bin\/gone\.swift: run flowwriter setup again$/);
+  await assert.rejects(fw(mac(), gone).whoAmI(), /could not be read from the login keychain: the flow writer's helper was not found at .*gone\.swift: run flowwriter setup again$/);
+  const w = mac();
+  w.io.readFile = () => { throw Object.assign(new Error('nope'), { code: 'EACCES' }); };
+  assert.match(FW.status({ config: CFG, io: w.io }).error, /helper at .* could not be read \(EACCES\): run flowwriter setup again$/);
 });
 
 test('status on a Mac reports a helper that answers another protocol, or is stale, as an error', () => {

@@ -11,7 +11,8 @@
 //   snapshot <env> <set> <id>   read a view / form / sitemap / flow and its hash, for a component job (§10e)
 //   apply  <plan-id>... re-check, the approval (Claude Code prompt + ticket), write, read back, log (CONTRACT.md §5, §9)
 //   revert <plan-id> [env]  plan the undo of an applied plan (CONTRACT.md §10); apply it as usual
-//   doctor              the health check for this machine (DESIGN.md §7 D4, D4a)
+//   doctor [--apps a,b] the health check for this machine (DESIGN.md §7 D4, D4a); --apps names the apps the person USES
+//                       (a no-answer there fails), it does not narrow the check (`apps a,b` narrows the machine)
 //   report "<words>" [--plan <id>] [--env <env>]   the person says something is wrong (§7 D3)
 //   review [--days N] [--brief]                    Dylan's view of the whole toolkit (§7 D5)
 //   resolve <number> [<number> ...] <resolution> "<note>" [--fixed-in <version>]   Dylan closes open items (§7 D7; several at once on one prompt since 1.11.10)
@@ -725,6 +726,12 @@ function cmdFlowWriter(run, deps, args) {
     }
   }
   const helper = saved.helper;
+  // The key check a Mac setup passed, in the helper's own words (1.11.51, Daian's 12/7/26 pre-merge note: a pass printed
+  // nothing). Windows prints nothing new.
+  if (onMac) {
+    const k = saved.keyCheck;
+    console.log(`\nKey checked in this Mac's login keychain: not exportable (extractable ${k.extractable}, clear export ${k.clear}, wrapped export ${k.wrapped}).`);
+  }
   console.log(`\nSaved the flow writer for this computer (${saved.file}):`);
   console.log(`  tenant ${saved.config.tenant}, client id ${saved.config.client}, certificate thumbprint ${saved.config.thumbprint}`);
   if (onMac) {
@@ -912,7 +919,7 @@ function cmdDoctor(run, deps, args = []) {
   if (opt.apps) {
     apps = String(opt.apps === true ? '' : opt.apps).split(',').map((s) => s.trim()).filter(Boolean);
     const unknown = apps.filter((a) => !envs[a]);
-    if (!apps.length || unknown.length) throw new Refusal('usage', 'doctor', [`--apps takes app keys separated by commas; one or more of: ${Object.keys(envs).join(', ')}${unknown.length ? ` (unknown: ${unknown.join(', ')})` : ''}`], { exitCode: 2 });
+    if (!apps.length || unknown.length) throw new Refusal('usage', 'doctor', [`--apps takes app keys separated by commas, the apps you use: one that does not answer is a failure there, not a note; it does not narrow the check (\`apps <keys>\` does). One or more of: ${Object.keys(envs).join(', ')}${unknown.length ? ` (unknown: ${unknown.join(', ')})` : ''}`], { exitCode: 2 });
   }
   const dvs = {};
   const conn = (env) => dvs[env] || (dvs[env] = connect(run, deps, 'read', envs[env].host));
