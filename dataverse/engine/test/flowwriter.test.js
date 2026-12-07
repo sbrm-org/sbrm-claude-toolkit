@@ -477,6 +477,28 @@ test('the settings: three non-secret values in the store\'s config folder; damag
 
 // ---------- the CLI verbs ----------
 
+test('CLI: Windows flowwriter setup prints exactly its 1.11.49 lines (1.11.51 Mac changes leave Windows alone)', async () => {
+  const cli = require('../dataverse-write');
+  const quiet = async (fn) => { const o = console.log; console.log = () => {}; try { return await fn(); } finally { console.log = o; } };
+  const noDeps = { readConnection: () => { throw new Error('no connection expected'); }, eventConnection: () => { throw new Error('no events expected'); } };
+  const keep = FW.IO.platform;
+  FW.IO.platform = 'win32';
+  try {
+    assert.equal(await quiet(() => cli.runCli(['flowwriter', 'setup', '--tenant', TENANT, '--client', CLIENT, '--thumbprint', THUMB], noDeps)), 0);
+    assert.deepEqual(cli.lastRun.output, [
+      `\nSaved the flow writer for this computer (${FW.configFile()}):`,
+      `  tenant ${TENANT}, client id ${CLIENT}, certificate thumbprint ${THUMB}`,
+      '  These name the app and the certificate; they are not secrets. The private key stays in Windows.',
+      '  Check it: whoami <env> --as flowwriter\n',
+    ]);
+    // a bad value: the usage refusal, nothing saved
+    fs.rmSync(FW.configFile());
+    assert.equal(await quiet(() => cli.runCli(['flowwriter', 'setup', '--tenant', 'x', '--client', CLIENT, '--thumbprint', THUMB], noDeps)), 2);
+    assert.match(cli.lastRun.output.join('\n'), /REFUSED: flowwriter setup\. Nothing was saved\.\n/);
+    assert.equal(FW.loadConfig(), null);
+  } finally { FW.IO.platform = keep; }
+});
+
 test('CLI: flowwriter setup stores the three values; show prints them; whoami --as flowwriter reads WhoAmI as the app and leaks nothing', async () => {
   const cli = require('../dataverse-write');
   const quiet = async (fn) => { const o = console.log; console.log = () => {}; try { return await fn(); } finally { console.log = o; } };

@@ -3,6 +3,42 @@
 One line per release from 1.11.5. Earlier releases are described in their pull requests and squash commits
 (`git log -- dataverse hooks`).
 
+- **1.11.51** (2026-12-07: the pooled toolkit fixes after the Mac flow writer)
+  Nine items from the toolkit fix pool (Daian's 12/7/26 pre-merge notes and the 1.11.50 review's deferred findings).
+  - Mac `flowwriter setup` now prints the key check it passed, in the helper's own words ("Key checked in this Mac's
+    login keychain: not exportable (extractable false, clear export refused, wrapped export refused ...)"), before
+    the "Saved" line; it printed nothing on a pass. Mac only. (#6j7rQGp33v8xmxFJ)
+  - `doctor --apps` names the apps the person uses (a no-answer there is a failure, not a note); it never narrowed the
+    check, and is not changed to. Its refusal text, the engine's header and SKILL.md now say so, and that `apps <keys>`
+    is what narrows the machine. (#6j7rQHRQjRJRgXxr)
+  - **Windows wording change:** doctor's flow writer "settings could not be read" line now keeps up to 300 characters
+    on Windows too (it was 160, which cut "Run flowwriter setup again." off a real settings path); the Windows twin of
+    1.11.50's Mac fix. (#6j7r32JRxW4xj2HJ)
+  - On a Mac, "the flow writer's helper was not found" and "could not be read" now end ": run flowwriter setup again",
+    like the other helper errors, and SKILL.md lists a missing helper among the setup-fixable cases. (#6j7r333Px26rMc5J)
+  - A Mac whose stored helper is not this release's is refused when the settings are read, so a flow plan refuses
+    it before the approval (its general line: the flow writer's settings "could not be read ... run `flowwriter setup`
+    (again)") and `flowwriter show` names the reason; before, the plan passed and the sign-in refused it only after
+    the person had approved. `doctor` flagged it before too; its line now reads "settings could not be read (... not
+    the one this toolkit release ships ... Run flowwriter setup again.)", with no client, and starts nothing.
+    (#6j7r457rXPRV3R3J)
+  - The settings save and the Mac helper copy remove their temporary file when the write or rename fails, and throw
+    the original error unchanged (this also applies to the Windows settings save; its messages and exit codes are the
+    same). A Mac helper copy that lands and then cannot be read back says it was copied, so the refusal ends "Nothing
+    was saved to the settings", not "Nothing was saved"; that footer now has a test. (#6j7r463ppwVQ4p9r)
+  - SKILL.md no longer says the flow writer is "Donor App Dev only": it is set up in all four production apps and the
+    Donor App Dev since 12/4/26 (staged 12/7/26). JOBS.md's flow writer paragraph carried the same retired line and
+    said the connection share was unsettled (live tests T4/T5 settled it 11/30/26: refused without a "Can use" share,
+    passed with one); both are corrected. (#6j7v9w3CH3XjhQfJ)
+  - JOBS.md gives the order for a NEW flow on App Admin's connections where the flow writer is set up: create it Off
+    as the person, `on` with `"act_as": "flow_writer"`, then `own` to SBRM App Admin as the person; Power Automate
+    refuses the hand-over before the first turn-on (12/1/26, test B). Docs only. (#6j6PQM99JJC24m9J)
+  - A `securityrole` plan refuses two tables that resolve to the same privilege, naming both and the privilege, at
+    any depths (12/1/26 Dev: solutioncomponent's read IS solution's prvReadSolution, and Dataverse refused the add as
+    "duplicated" only after the role was made); a privilege Dataverse already gives every new role (its baseline,
+    e.g. sdkmessagefilter's prvReadSdkMessage) plans with a note saying it can be left out. (#6j6RxHF6GvCxRvgr)
+  Tests: `flowwriter_mac.test.js`, `flowwriter_darwin.test.js`, `flowwriter.test.js` (Windows setup output pinned
+  line for line), `commands.test.js`, `securityrole.test.js`.
 - **1.11.50** (2026-12-04: the flow writer on a Mac)
   Dylan, 12/4/26: "can we fix her signer so that she can write app admin flows?" Daian's Claude built and proved the
   Mac signer (flow-writer-mac-signer-handoff Part 5, PASSED on her Mac 12/4): a non-extractable RSA key made inside the

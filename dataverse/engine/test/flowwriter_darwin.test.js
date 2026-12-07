@@ -48,7 +48,14 @@ test('rawSign: the text goes on standard input and in no argument; the signature
 
 test('helper file missing: says so and starts nothing', () => {
   const io = fakeIo(ok(''), { file: null });
-  assert.throws(() => rawSign(io, settings(), INPUT), /helper was not found at \/Users\/x\/.sbrm-dataverse\/bin\/flowwriter-keychain\.swift/);
+  assert.throws(() => rawSign(io, settings(), INPUT), /helper was not found at \/Users\/x\/.sbrm-dataverse\/bin\/flowwriter-keychain\.swift: run flowwriter setup again$/);
+  assert.strictEqual(io.calls.length, 0);
+});
+
+test('helper file unreadable: says so with its code and the fix (1.11.51), starts nothing', () => {
+  const io = fakeIo(ok(''));
+  io.readFile = () => { throw Object.assign(new Error('nope'), { code: 'EACCES' }); };
+  assert.throws(() => fetchCertificate(io, settings()), /helper at \/Users\/x\/.sbrm-dataverse\/bin\/flowwriter-keychain\.swift could not be read \(EACCES\): run flowwriter setup again$/);
   assert.strictEqual(io.calls.length, 0);
 });
 

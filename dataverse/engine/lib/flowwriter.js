@@ -137,6 +137,11 @@ function loadConfig({ env, io = IO } = {}) {
   try { c = JSON.parse(fs.readFileSync(file, 'utf8')); } catch (e) { throw new Error(`the flow writer's settings (${file}) cannot be read: ${e.message}. Run flowwriter setup again.`); }
   const bad = validConfig(c, { onMac: isMac(io) });
   if (bad.length) throw new Error(`the flow writer's settings (${file}) are damaged (${bad.join('; ')}). Run flowwriter setup again.`);
+  // A Mac's stored helper must be THIS release's (1.11.51, pool card from review r3 F7): held here, so a flow plan, `flowwriter
+  // show` and the health check refuse it with the fix, not only the sign-in after the person has approved.
+  if (isMac(io) && String(c.helper.sha256).toLowerCase() !== MAC_HELPER_SHA256) {
+    throw new Error(`the flow writer's settings (${file}) name a Mac helper that is not the one this toolkit release ships (it was set up by another release). Run flowwriter setup again.`);
+  }
   const out = { tenant: c.tenant.toLowerCase(), client: c.client.toLowerCase(), thumbprint: c.thumbprint.toUpperCase(), saved: c.saved || null };
   if (isMac(io)) out.helper = helperOf(c);
   return out;
@@ -152,9 +157,20 @@ function saveConfig({ tenant, client, thumbprint, helper }, { env, now = new Dat
   const note = isMac(io)
     ? 'Non-secret: who the flow writer is, which login-keychain key signs for it, and the helper script that asks the keychain. The private key never leaves the keychain.'
     : 'Non-secret: who the flow writer is and which certificate in Cert:\\CurrentUser\\My signs for it. The private key never leaves Windows.';
-  fs.writeFileSync(tmp, JSON.stringify({ ...c, saved: now.toISOString(), _note: note }, null, 2), 'utf8');
-  fs.renameSync(tmp, file);
+  writeThenRename(tmp, file, JSON.stringify({ ...c, saved: now.toISOString(), _note: note }, null, 2), 'utf8');
   return { file, config: c };
+}
+
+// Write a temporary file and rename it into place; when either step fails the temporary file is removed and the
+// ORIGINAL error is thrown unchanged (1.11.51, pool card from review r3 F3/F8: a failed rename left a stray .tmp).
+function writeThenRename(tmp, dest, data, encoding) {
+  try {
+    fs.writeFileSync(tmp, data, encoding);
+    fs.renameSync(tmp, dest);
+  } catch (e) {
+    try { fs.rmSync(tmp, { force: true }); } catch { /* the original error is the one that matters */ }
+    throw e;
+  }
 }
 
 // `flowwriter setup` on a Mac: copy the helper this release ships into the store's bin folder and return the entry
@@ -173,9 +189,12 @@ function installMacHelper({ env, io = IO, source = MAC_HELPER_SOURCE } = {}) {
   const bytes = shippedMacHelper({ io, source });
   const dest = path.join(store.dir('bin', env), MAC_HELPER_FILE);
   const tmp = `${dest}.${process.pid}.${crypto.randomBytes(4).toString('hex')}.tmp`;
-  fs.writeFileSync(tmp, bytes);
-  fs.renameSync(tmp, dest);
-  const back = crypto.createHash('sha256').update(fs.readFileSync(dest)).digest('hex');
+  writeThenRename(tmp, dest, bytes);
+  // From here the copy is in place: a failure says so (.copied), so the refusal does not read "nothing was saved".
+  let back;
+  try { back = crypto.createHash('sha256').update(fs.readFileSync(dest)).digest('hex'); } catch (e) {
+    throw Object.assign(new Error(`the Mac helper was copied to ${dest} but could not be read back (${(e && e.code) || 'error'}); nothing was recorded. Run flowwriter setup again`), { copied: true });
+  }
   if (back !== MAC_HELPER_SHA256) throw Object.assign(new Error(`the Mac helper copied to ${dest} did not read back the same; nothing was recorded. Run flowwriter setup again`), { copied: true });
   return { path: dest, sha256: MAC_HELPER_SHA256, protocol: MAC_HELPER_PROTOCOL };
 }
@@ -183,14 +202,16 @@ function installMacHelper({ env, io = IO, source = MAC_HELPER_SOURCE } = {}) {
 // Whether the key the settings name is one the keychain will not export (Dylan 12/7/26, review F1: "Enforce at Mac
 // setup"). Fails closed, exactly as the helper's own check does: extractable must read "false" and both exports must
 // read "refused"; anything else (an exportable key, a missing or unknown answer, no such key) is a problem.
-//   -> null | the problem, in words
+//   -> { problem: null, passed: { extractable, clear, wrapped } } | { problem: the problem, in words }
+// `passed` is the helper's own answer, so setup can say what it checked (1.11.51, Daian's 12/7/26 pre-merge note: a
+// pass printed nothing).
 function macKeyProblem(io, settings) {
   let x;
   try { x = mac().exportCheck(io, settings); } catch (e) {
-    return `the flow writer's key (thumbprint ${settings.thumbprint}) could not be checked in the login keychain: ${e.message}`;
+    return { problem: `the flow writer's key (thumbprint ${settings.thumbprint}) could not be checked in the login keychain: ${e.message}` };
   }
-  if (x.extractable === 'false' && /^refused/.test(x.clear) && /^refused/.test(x.wrapped)) return null;
-  return `the flow writer's key (thumbprint ${settings.thumbprint}) is not locked in this Mac's keychain (extractable ${x.extractable || 'unknown'}, clear export ${x.clear || 'unknown'}, wrapped export ${x.wrapped || 'unknown'}); setup accepts only a key the keychain refuses to export in any form, as a key made by the helper's make verb is`;
+  if (x.extractable === 'false' && /^refused/.test(x.clear) && /^refused/.test(x.wrapped)) return { problem: null, passed: { extractable: x.extractable, clear: x.clear, wrapped: x.wrapped } };
+  return { problem: `the flow writer's key (thumbprint ${settings.thumbprint}) is not locked in this Mac's keychain (extractable ${x.extractable || 'unknown'}, clear export ${x.clear || 'unknown'}, wrapped export ${x.wrapped || 'unknown'}); setup accepts only a key the keychain refuses to export in any form, as a key made by the helper's make verb is` };
 }
 
 // `flowwriter setup` on a Mac (review F1 + F4, 12/7/26; Windows keeps saveConfig alone, unchanged). The three values
@@ -198,17 +219,17 @@ function macKeyProblem(io, settings) {
 // checked through the SHIPPED helper (it must exist and refuse every export); only then is the helper copied into the
 // store's bin folder and the settings saved. An error after the copy carries .copied, so the refusal does not say
 // nothing was written.
-//   -> { file, config, helper }
+//   -> { file, config, helper, keyCheck: { extractable, clear, wrapped } }   keyCheck: what the keychain answered
 function setupMac({ tenant, client, thumbprint }, { env, io = IO, now = new Date(), source = MAC_HELPER_SOURCE } = {}) {
   if (!isMac(io)) throw new Error('setupMac is for a Mac only');
   const c = { tenant: String(tenant || '').toLowerCase(), client: String(client || '').toLowerCase(), thumbprint: String(thumbprint || '').toUpperCase() };
   const bad = validConfig(c);
   if (bad.length) { const e = new Error(bad.join('; ')); e.usage = true; throw e; }
   shippedMacHelper({ io, source });
-  const problem = macKeyProblem(io, { thumbprint: c.thumbprint, helper: { path: source, sha256: MAC_HELPER_SHA256, protocol: MAC_HELPER_PROTOCOL } });
-  if (problem) throw new Error(problem);
+  const key = macKeyProblem(io, { thumbprint: c.thumbprint, helper: { path: source, sha256: MAC_HELPER_SHA256, protocol: MAC_HELPER_PROTOCOL } });
+  if (key.problem) throw new Error(key.problem);
   const helper = installMacHelper({ env, io, source });
-  try { return { ...saveConfig({ ...c, helper }, { env, now, io }), helper }; } catch (e) {
+  try { return { ...saveConfig({ ...c, helper }, { env, now, io }), helper, keyCheck: key.passed }; } catch (e) {
     throw Object.assign(new Error(`the helper was copied to ${helper.path}, but the settings were not saved (${e.message}). Run flowwriter setup again`), { copied: true });
   }
 }
@@ -559,9 +580,9 @@ const MAC_PROBE_TEXT = 'sbrm-doctor-probe.not-an-assertion';
 // Returns { set_up: false } | { set_up: true, client, notAfter, days } | { set_up: true, client, error }.
 function status({ config, io = IO, env, nowMs = Date.now() } = {}) {
   let cfg;
-  // On a Mac 300, not 160 (review F9, 12/7/26): at 160 a real settings path pushed "Run flowwriter setup again." off the
-  // end. Windows keeps 160 in this release (its messages unchanged); its twin is a toolkit fix pool item.
-  try { cfg = config === undefined ? loadConfig({ env, io }) : config; } catch (e) { return { set_up: true, client: null, error: `its settings could not be read (${String(e && e.message).slice(0, isMac(io) ? 300 : 160)})` }; }
+  // 300, not 160 (review F9, 12/7/26, a Mac from 1.11.50; Windows too from 1.11.51, its pool card): at 160 a real
+  // settings path pushed "Run flowwriter setup again." off the end.
+  try { cfg = config === undefined ? loadConfig({ env, io }) : config; } catch (e) { return { set_up: true, client: null, error: `its settings could not be read (${String(e && e.message).slice(0, 300)})` }; }
   if (!cfg) return { set_up: false };
   const bad = validConfig(cfg, { onMac: isMac(io) });
   if (bad.length) return { set_up: true, client: null, error: `its settings are damaged (${bad.join('; ')})` };

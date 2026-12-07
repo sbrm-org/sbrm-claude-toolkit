@@ -423,8 +423,23 @@ function resolvePrivileges(dv, entries, name) {
       rows.push({ table: e.table, access: a, depth_word: e.depth, depth, privilege_id: low(p.PrivilegeId), privilege_name: String(p.Name) });
     }
   }
+  // Two entries that resolve to ONE privilege (1.11.51, pool card; 12/1/26 Dev: solutioncomponent's read IS solution's
+  // prvReadSolution, and Dataverse refused the add "Privilege ... is duplicated" only AFTER the role was made). Keyed on
+  // the privilege alone, whatever the depths.
+  const seen = new Map();
+  const label = (r) => (r.named ? `the privilege ${r.privilege_name}` : `${r.access} on ${r.table}`);
+  for (const r of rows) {
+    const first = seen.get(r.privilege_id);
+    if (first) problems.push(`${label(first)} and ${label(r)} are the same privilege (${first.privilege_name}); Dataverse refuses a role that names one privilege twice, so ask for it once`);
+    else seen.set(r.privilege_id, r);
+  }
   return { rows, problems };
 }
+
+// A note for each asked privilege Dataverse already gives every new role (its baseline, KNOWN_BASELINE; 1.11.51, pool
+// card): the role holds it anyway, so it can be left out of the job.
+const baselineNotes = (rows) => rows.filter((r) => KNOWN_BASELINE.has(low(r.privilege_name)))
+  .map((r) => `${r.named ? `the privilege ${r.privilege_name}` : `${r.access} on ${r.table} is ${r.privilege_name}`}, which Dataverse already gives every new role (its baseline); the role holds it anyway, so it can be left out of the job`);
 
 const plural = (n, one, many) => `${n} ${n === 1 ? one : (many || `${one}s`)}`;
 // "12 people, 1 application user and 1 team": enabled holders only (disabled accounts are said separately).
@@ -461,7 +476,7 @@ function severityFor(plan, warnRows) {
     const gives = anyHolder(h) ? [`${holderText(h)}${appsText(h)} holding '${plan.name}' gain ${plan.privileges.map(plainPrivilege).join(', ')}; ${othersText(plan)}`] : [];
     return severity.assess({ count: plan.privileges.length, noun: 'privileges', gives }, { warnRows });
   }
-  return severity.assess({ count: plan.privileges.length, noun: 'privileges' }, { warnRows });
+  return severity.assess({ count: plan.privileges.length, noun: 'privileges', notes: baselineNotes(plan.privileges) }, { warnRows });
 }
 
 // "prvCreatesbrm_WaitlistCount" at Global -> "create on sbrm_waitlistcount (organization)" (round-2 review F25).

@@ -36,8 +36,9 @@ function helperPath(io, settings) {
   const read = io.readFile || fs.readFileSync;
   let bytes;
   try { bytes = read(h.path); } catch (e) {
-    if (e && e.code === 'ENOENT') throw new Error(`the flow writer's helper was not found at ${h.path}`);
-    throw new Error(`the flow writer's helper at ${h.path} could not be read (${(e && e.code) || 'error'})`);
+    // Both end with the fix (1.11.51, review r2 F9): setup copies the helper again.
+    if (e && e.code === 'ENOENT') throw new Error(`the flow writer's helper was not found at ${h.path}: run flowwriter setup again`);
+    throw new Error(`the flow writer's helper at ${h.path} could not be read (${(e && e.code) || 'error'}): run flowwriter setup again`);
   }
   if (crypto.createHash('sha256').update(bytes).digest('hex') !== String(h.sha256).toLowerCase()) {
     throw new Error(`the flow writer's helper at ${h.path} is not the one its settings name (it was changed or replaced): run flowwriter setup again`);

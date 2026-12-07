@@ -167,6 +167,39 @@ test('plan: a taken name, an unknown table, a depth the table cannot take, and a
   await refused(S.planSecurityRole(dvAs('nobody@example.org'), valid(job()), ctx()), /has read/, 'access_read');
 });
 
+// 1.11.51 (pool card, 12/1/26 Dev build 2: solutioncomponent's read IS solution's prvReadSolution; Dataverse refused the
+// add "Privilege ... is duplicated" AFTER the role was made). Two tables that resolve to ONE privilege are refused at
+// plan, naming both tables and the privilege, at any depths; a privilege Dataverse's baseline already gives is a note.
+test('plan: two tables that resolve to the same privilege are refused, naming both and the privilege (any depths)', async () => {
+  const dv = dvAs();
+  dv.data.tables.solutioncomponent = { LogicalName: 'solutioncomponent', EntitySetName: 'solutioncomponents', OwnershipType: 'OrganizationOwned', Privileges: [
+    { Name: 'prvReadsolution', PrivilegeId: pid('prvReadsolution'), PrivilegeType: 'Read', CanBeBasic: false, CanBeLocal: false, CanBeDeep: false, CanBeGlobal: true }] };
+  const two = [{ table: 'solution', access: ['read'], depth: 'organization' }, { table: 'solutioncomponent', access: ['read'], depth: 'organization' }];
+  await refused(S.planSecurityRole(dv, valid(job({ privileges: two, intent: { verb: 'securityrole', name: NAME, privileges: 2, writes: false } })), ctx()),
+    /read on solution and read on solutioncomponent are the same privilege \(prvReadsolution\)/, 'invalid_job');
+  assert.deepEqual(nonGets(dv), []);
+  // at different depths too (the check is on the privilege, not the privilege and depth)
+  const dv2 = dvAs();
+  dv2.data.tables.sbrm_odd = { LogicalName: 'sbrm_odd', EntitySetName: 'sbrm_odds', OwnershipType: 'UserOwned', Privileges: [
+    { Name: 'prvReadsbrm_guest', PrivilegeId: pid('prvReadsbrm_guest'), PrivilegeType: 'Read', CanBeBasic: true, CanBeLocal: true, CanBeDeep: true, CanBeGlobal: true }] };
+  const mixed = [{ table: 'sbrm_guest', access: ['read'], depth: 'user' }, { table: 'sbrm_odd', access: ['read'], depth: 'businessunit' }];
+  await refused(S.planSecurityRole(dv2, valid(job({ privileges: mixed, intent: { verb: 'securityrole', name: NAME, privileges: 2, writes: false } })), ctx()),
+    /read on sbrm_guest and read on sbrm_odd are the same privilege \(prvReadsbrm_guest\)/, 'invalid_job');
+});
+
+test('plan: a privilege Dataverse already gives every new role (its baseline) plans, with a note saying so', async () => {
+  const dv = dvAs();
+  dv.data.tables.sdkmessagefilter = { LogicalName: 'sdkmessagefilter', EntitySetName: 'sdkmessagefilters', OwnershipType: 'OrganizationOwned', Privileges: [
+    { Name: 'prvReadSdkMessage', PrivilegeId: pid('prvReadSdkMessage'), PrivilegeType: 'Read', CanBeBasic: false, CanBeLocal: false, CanBeDeep: false, CanBeGlobal: true }] };
+  const privileges = [{ table: 'sbrm_guest', access: ['read'], depth: 'organization' }, { table: 'sdkmessagefilter', access: ['read'], depth: 'organization' }];
+  const plan = await S.planSecurityRole(dv, valid(job({ privileges })), ctx());
+  assert.ok(plan.severity.lines.some((l) => /^Note: read on sdkmessagefilter is prvReadSdkMessage, which Dataverse already gives every new role/.test(l)), plan.severity.lines.join('\n'));
+  assert.equal(plan.severity.notes.length, 1);
+  // a plan with no baseline privilege carries no note
+  const plain = await S.planSecurityRole(dvAs(), valid(job()), ctx());
+  assert.deepEqual(plain.severity.notes, []);
+});
+
 // ---------- apply ----------
 
 test('apply: creates the role, reads the baseline, adds exactly the asked privileges at their depth, reads all back', async () => {

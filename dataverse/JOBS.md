@@ -125,7 +125,8 @@ It prints the `snapshot_hash` and saves the current definition to `~/.sbrm-datav
 - `mode`: `update`, `create` (with `solution` = an unmanaged SBRM solution's unique name; a new view needs
   `returnedtypecode`, `fetchxml` and `layoutxml`, a new form `objecttypecode` and `formxml`, a new flow
   `clientdata`, a new web resource `content` and `webresourcetype`, see below), and for flows only `on`, `off` and `own` (with `owner` = the new owner's systemuser id;
-  admin, since a flow acts as its owner); `delete` is admin, and never a flow that is On.
+  admin, since a flow acts as its owner; a NEW flow on App Admin's connections is handed over only AFTER its first
+  turn-on, see the order under `"act_as": "flow_writer"` below); `delete` is admin, and never a flow that is On.
   Every mode except `create` needs the `snapshot_hash` from `snapshot`.
 - `definition` holds only what changes: flows `clientdata` (+ `description`), views `fetchxml` /
   `layoutxml`, forms `formxml`, sitemaps `sitemapxml`. Every field a form names must exist on the table (a
@@ -154,12 +155,14 @@ It prints the `snapshot_hash` and saves the current definition to `~/.sbrm-datav
   environment variable first.
 - A flow plan prints who the flow RUNS AS (its connections' owner): say it to the person. Adding or
   swapping a connection, or changing the trigger of a flow that is On, is admin. Turning a flow On fails
-  unless the person owns its connections; the engine says who must do it.
+  unless the person owns its connections; the engine says who must do it (where the app lists a flow writer, an admin
+  sends the turn-on with `"act_as": "flow_writer"`, below).
 - **Admin only: `"act_as": "flow_writer"`** on a flow `update`, `on` or `off` (an existing cloud flow, category 5;
   never a classic workflow, business rule or action). Power Automate lets only the owner of a flow's connections save
   it or turn it on, so with this key the ONE write is sent with the "SBRM Toolkit Flow Writer" app's own sign-in, on
-  SBRM App Admin's connections (`flow_writer/PLAN.md`; whether Power Automate requires each one shared with the app is
-  what the live tests settle: never tell the person it does). The job never names anyone: the engine reads
+  SBRM App Admin's connections (`flow_writer/PLAN.md`; the flow's connection must be shared with the app, "Can use":
+  live tests T4/T5, 11/30/26, refused the app without the share and passed with it; setup shares each of App Admin's
+  connections once per app). The job never names anyone: the engine reads
   who owns the flow's connection references (ONE account, not the person, enabled, on the app's Write Access list with
   level `service` and not also as a person) and which app is the flow writer (ONE Write Access row with level
   `flowwriter` naming the app's client id; its application user must be enabled), and refuses unless this computer is
@@ -175,7 +178,16 @@ It prints the `snapshot_hash` and saves the current definition to `~/.sbrm-datav
   goes the same way only, from a computer with the flow writer set up and its certificate valid. `create` and `own` with `act_as` are
   not built yet and are refused. The 11/19 value `"connection_owner"` (Dataverse's on-behalf-of header) is retired:
   Power Automate judged the signed-in token, so a job carrying it is refused with a line naming `"flow_writer"`.
-  Donor App Dev only until Dylan says the live tests (PLAN.md T4-T6) passed. `whoami <env> --as flowwriter` checks
+  Set up in all four production apps and the Donor App Dev since 12/4/26 (`flow_writer/ROLLOUT.md`); where an app
+  lists no flow writer the plan says so.
+  **A NEW flow on App Admin's connections, where the flow writer is set up, goes in THIS order** (proven 11/30 and
+  12/1/26): (1) `create` it Off as the person (no `act_as`); (2) `on` with `"act_as": "flow_writer"`, its first
+  turn-on, sent as the app; (3) `own` to SBRM App Admin as the person (`owner` = App Admin's systemuser id). Never
+  `own` first: Power Automate refuses the hand-over of a flow that has never been turned on (12/1/26, test B,
+  ConnectionAuthorizationFailed), judging it like a turn-on by the person's own sign-in. Once App Admin owns it, later
+  update / on / off go with `act_as` (test B: an `off` as the flow writer on a flow App Admin owns landed). Where the
+  app lists no flow writer, the old way stands: create Off, App Admin turns it on once in the browser, then the toolkit.
+  `whoami <env> --as flowwriter` checks
   the setup (one fixed read as the app) and prints the verdict plan and apply would reach on the app user's security
   roles. Those roles (held directly or through a team) are read at plan and again at apply: never System
   Administrator anywhere; in a dev copy (Donor App Dev) anything else passes, System Customizer included; in every
