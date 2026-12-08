@@ -32,6 +32,10 @@ const IDS = {
   normal: '95d443f4-0000-0000-0000-000000000001',
   sa: '71f44b00-bdf1-eb11-94ee-000d3a339361',
   team: 'c1000000-0000-0000-0000-000000000001',
+  cm: '72a7d1ea-0000-0000-0000-000000000001',          // 1.11.52 "add": '#_ SBRM Case Management', held through a team
+  cmTeam: 'c1000000-0000-0000-0000-000000000002',
+  blake: 'a1000000-0000-0000-0000-000000000010',
+  gone: 'a1000000-0000-0000-0000-000000000011',        // a disabled team member
 };
 
 const guid = () => crypto.randomUUID();
@@ -115,6 +119,37 @@ function withNormal(d = data()) {
   return d;
 }
 
+// For "add" (1.11.52): '#_ SBRM Case Management' as live in HGS 12/8/26, held ONLY through the Entra team Homeless Case
+// Management (8 members there; two enabled and one disabled here). Tables as Dataverse names their privileges:
+// annotation's are prv*Note (read live 12/8 for a case manager: prvcreatenote), sbrm_hmisenrollment is organization-owned
+// (Global only), sharepointdocumentlocation is user-owned, and task is an activity whose privileges are the SHARED
+// prv*Activity (one privilege for every activity table).
+function namedMeta(logical, privName, ownership = 'UserOwned', { activity = false } = {}) {
+  const t = tableMeta(logical, ownership);
+  t.Privileges = t.Privileges.map((p) => {
+    const name = `prv${p.PrivilegeType}${privName}`;
+    return { ...p, Name: name, PrivilegeId: pid(name) };
+  });
+  if (activity) t.IsActivity = true;
+  return t;
+}
+function withCaseManagement(d = withNormal()) {
+  d.roles.push({ roleid: IDS.cm, name: '#_ SBRM Case Management', _parentrootroleid_value: IDS.cm, _businessunitid_value: IDS.rootBu, ismanaged: false });
+  d.roleprivs[IDS.cm] = ['prvReadsbrm_guest', 'prvWritesbrm_guest', 'prvReadsbrm_bednight'].map((n) => ({ name: n, depth: 'Global' }));
+  d.teams.push({ teamid: IDS.cmTeam, name: 'Homeless Case Management', teamtype: 2 });
+  d.teamroles.push({ team: IDS.cmTeam, role: IDS.cm });
+  d.systemusers.push(user(IDS.blake, 'Blake Wood', { accessmode: 0 }), user(IDS.gone, 'Former Staff', { accessmode: 0, isdisabled: true }));
+  d.members.push({ user: IDS.blake, team: IDS.cmTeam }, { user: IDS.tim, team: IDS.cmTeam }, { user: IDS.gone, team: IDS.cmTeam });
+  d.tables.sbrm_hmisenrollment = tableMeta('sbrm_hmisenrollment', 'OrganizationOwned');
+  d.tables.annotation = namedMeta('annotation', 'Note');
+  // Read live in HGS 12/8/26 (the plan refused businessunit): write and append take user or organization depth only.
+  d.tables.sharepointdocumentlocation = namedMeta('sharepointdocumentlocation', 'SharePointDocumentLocation');
+  d.tables.sharepointdocumentlocation.Privileges = d.tables.sharepointdocumentlocation.Privileges
+    .map((p) => (['Write', 'Append'].includes(p.PrivilegeType) ? { ...p, CanBeLocal: false, CanBeDeep: false } : p));
+  d.tables.task = namedMeta('task', 'Activity', 'UserOwned', { activity: true });
+  return d;
+}
+
 const same = (a, b) => String(a).toLowerCase() === String(b).toLowerCase();
 const pick = (rec, cols) => Object.fromEntries(cols.map((c) => [c, rec[c] === undefined ? null : rec[c]]));
 
@@ -169,6 +204,11 @@ function fakeIdentityDv({ email = 'admin@example.org', userId = IDS.me, d = data
         const rs = d.teamroles.filter((x) => same(x.team, m[1])).map((x) => find('roles', 'roleid', x.role));
         return { value: rs.map((r) => pick(r, m[2].split(','))) };
       }
+      // 1.11.52: a team's members (who gains what a team-held role is given).
+      if ((m = /^teams\(([0-9a-f-]{36})\)\/teammembership_association\?\$select=(.*)$/.exec(p))) {
+        const us = (d.members || []).filter((x) => same(x.team, m[1])).map((x) => find('systemusers', 'systemuserid', x.user));
+        return { value: us.map((u) => pick(u, m[2].split(','))) };
+      }
       if ((m = /^roles\(([0-9a-f-]{36})\)\/systemuserroles_association\?\$select=(.*)$/.exec(p))) {
         const us = d.userroles.filter((g) => same(g.role, m[1])).map((g) => find('systemusers', 'systemuserid', g.user));
         return { value: us.map((u) => pick(u, m[2].split(','))) };
@@ -177,8 +217,8 @@ function fakeIdentityDv({ email = 'admin@example.org', userId = IDS.me, d = data
         const ts = d.teamroles.filter((g) => same(g.role, m[1])).map((g) => find('teams', 'teamid', g.team));
         return { value: ts.map((t) => pick(t, m[2].split(','))) };
       }
-      if ((m = /^(roles|businessunits)\(([0-9a-f-]{36})\)\?\$select=(.*)$/.exec(p))) {
-        const idCol = m[1] === 'roles' ? 'roleid' : 'businessunitid';
+      if ((m = /^(roles|businessunits|teams)\(([0-9a-f-]{36})\)\?\$select=(.*)$/.exec(p))) {
+        const idCol = { roles: 'roleid', businessunits: 'businessunitid', teams: 'teamid' }[m[1]];
         const r = find(m[1], idCol, m[2]);
         if (!r) throw notFound();
         return { '@odata.etag': `W/"${r._v || 1}"`, ...pick(r, m[3].split(',')) };
@@ -315,4 +355,4 @@ const ACCESS = {
   },
 };
 
-module.exports = { fakeIdentityDv, data, withNormal, IDS, ENVS, ACCESS, BASELINE, pid };
+module.exports = { fakeIdentityDv, data, withNormal, withCaseManagement, IDS, ENVS, ACCESS, BASELINE, pid };

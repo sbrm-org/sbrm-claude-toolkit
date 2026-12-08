@@ -140,7 +140,7 @@ Verify the path on first use and say it in full whenever you hand the person a c
    you are changing. App changes: `kind: "schema"` (tables, columns, relationships, keys, choices),
    `kind: "component"` (a view, form, sitemap, flow or web resource), `kind: "setting"` (an environment variable's
    value), `kind: "role"` (who holds a security role), `kind: "appuser"` (an application user for a server job's
-   Entra app), `kind: "securityrole"` (a new SBRM security role, or privileges taken off one), `kind: "duperule"` (a
+   Entra app), `kind: "securityrole"` (a new SBRM security role, or privileges given to or taken off one), `kind: "duperule"` (a
    duplicate-detection rule) or `kind: "command"` (hide a built-in button), see below. Save it in `~/.sbrm-dataverse/jobs/`,
    never in a git folder (Recovery job files there are refused), with your file-writing tool, not a
    shell command: the guard blocks a shell line that writes into that folder, so `plan` goes in a
@@ -243,6 +243,13 @@ on its own. Never ask the person to run or paste a command.
   for about a minute on a widely held role, so run the apply in the background with a 10-minute timeout. A change in
   who holds the role between the plan and the apply is refused: plan again. Undo gives back exactly what came off;
   its "Gives access" line says who gains it.
+- **Giving privileges to an existing SBRM role** (`kind: "securityrole"` with `role` + `add`, admin, from 1.11.52;
+  JOBS.md): only privileges the role does not hold yet. Dylan's rule (12/8/26): create, write and append at
+  organization depth ONLY on an organization-owned table (the plan checks), plus write and append on Document
+  Locations by name (that table offers only user or organization); everywhere else businessunit or narrower;
+  delete, assign and share never wider than businessunit. Before the person approves, say in words who gains it (the
+  plan names a team's members) and each table that gets organization-wide create, write or append. Run the apply in the
+  background with a 10-minute timeout. Undo takes off exactly what was given.
 - **Hiding a built-in button** (`kind: "command"`, admin; JOBS.md): Deactivate, Activate or New, for one of SBRM's own
   tables in one model-driven app, in an SBRM solution. Tell the person it goes for EVERYONE in that app, admins
   included, and a role does not bring it back. After the apply, ask them to open the app and look. No publish is

@@ -234,6 +234,28 @@ test('the prompt names every privilege taken off an existing role, who holds it,
     "Give prvCreatesbrm_WaitlistCount (Global) back to the security role '#_ SBRM Normal' in the HGS apps; the role is held by 2 people, 1 application user and 1 team (an undo)");
 });
 
+test('the prompt for privileges given to an existing role puts the organization-wide writes first and names the team members (1.11.52)', () => {
+  const { approvalText } = require('../../guard/guard');
+  const store = require('../lib/store');
+  const put = (id, rec) => fs.writeFileSync(path.join(store.dir('plans'), `${id}.json`), JSON.stringify(rec));
+  // The 12/8/26 Case Management shape: held only through a team; HMIS organization-wide, notes at business unit.
+  put('20261208-150001-aaaaaaa1', { kind: 'securityrole', app: 'HGS apps', action: 'add', name: '#_ SBRM Case Management',
+    privileges: [
+      { access: 'read', table: 'sbrm_hmisenrollment', depth_word: 'organization' }, { access: 'write', table: 'sbrm_hmisenrollment', depth_word: 'organization' },
+      { access: 'append', table: 'sbrm_hmisenrollment', depth_word: 'organization' }, { access: 'create', table: 'annotation', depth_word: 'businessunit' }],
+    holders: { people: [], apps: [], teams: ['Homeless Case Management'], disabled: 0 },
+    members: [{ team: 'Homeless Case Management', people: ['Blake Wood', 'Tim Molloy'], disabled: 1 }],
+    severity: { lines: ["Gives access: 2 people (through the team Homeless Case Management: Blake Wood, Tim Molloy) holding '#_ SBRM Case Management' gain read on sbrm_hmisenrollment (organization)."] } });
+  const want = "Give 4 privileges to the security role '#_ SBRM Case Management' in the HGS apps; ORGANIZATION-WIDE (Dylan 12/8/26: organization-owned tables, and Document Locations by name): write sbrm_hmisenrollment, append sbrm_hmisenrollment; the role is held by 0 people, 0 application users and 1 team (team members: Homeless Case Management: Blake Wood, Tim Molloy (and 1 disabled)); read sbrm_hmisenrollment (organization), create annotation (businessunit). Gives access: 2 people (through the team Homeless Case Management: Blake Wood, Tim Molloy) holding '#_ SBRM Case Management' gain read on sbrm_hmisenrollment (organization).";
+  assert.equal(approvalText({ verb: 'apply', keys: ['20261208-150001-aaaaaaa1'] }), want);
+  // Nothing organization-wide: no such clause; and it is never read as a NEW role.
+  put('20261208-150002-aaaaaaa2', { kind: 'securityrole', app: 'HGS apps', action: 'add', name: '#_ SBRM Normal',
+    privileges: [{ access: 'read', table: 'contact', depth_word: 'organization' }], holders: { people: ['One'], apps: [], teams: [], disabled: 2 }, severity: { lines: [] } });
+  const plain = approvalText({ verb: 'apply', keys: ['20261208-150002-aaaaaaa2'] });
+  assert.equal(plain, "Give 1 privilege to the security role '#_ SBRM Normal' in the HGS apps; the role is held by 1 person, 0 application users and 0 teams (and 2 disabled accounts); read contact (organization)");
+  assert.doesNotMatch(plain, /Create the security role/);
+});
+
 test('a plan using the one-role exception is applied on its own; both guard models refuse it in a batch (1.11.48, review 12/1 r2)', () => {
   const G = require('../../guard/guard');
   const N = require('../../guard/guard_next');
