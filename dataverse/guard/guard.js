@@ -984,6 +984,20 @@ function describePlan(id) {
       head = rec.action === 'delete' ? `Delete the security role '${rec.name}' in the ${app}`
         : rec.action === 'remove' ? `Take ${ps.map((p) => `${p.access} on ${p.table} (${p.depth_word})`).join(', ')} off the security role '${rec.name}' in the ${app}; the role is held by ${n(h.people, 'person', 'people')}, ${n(h.apps, 'application user', 'application users')} and ${n(h.teams, 'team', 'teams')}`
         : rec.action === 'restore' ? `Give ${ps.map((p) => (typeof p.plain === 'string' ? p.plain : `${p.name} (${p.depth})`)).join(', ')} back to the security role '${rec.name}' in the ${app}; the role is held by ${n(h.people, 'person', 'people')}, ${n(h.apps, 'application user', 'application users')} and ${n(h.teams, 'team', 'teams')}`
+        // 1.11.52: privileges given to an existing role. Organization-wide create/write/append (Dylan 12/8/26, only on
+        // organization-owned tables) come FIRST so the prompt's cut can never hide them; then who gains it, team
+        // members by name, then the rest.
+        : rec.action === 'add' ? (() => {
+          const wide = ps.filter((p) => p && p.depth_word === 'organization' && ['create', 'write', 'append'].includes(p.access));
+          const rest = ps.filter((p) => !wide.includes(p));
+          // Review 12/8 F4: disabled accounts counted, in the team and directly holding the role.
+          const members = (Array.isArray(rec.members) ? rec.members : []).map((m) => `${m.team}: ${(m.people || []).join(', ') || 'no enabled member'}${m.disabled ? ` (and ${m.disabled} disabled)` : ''}`);
+          return `Give ${ps.length} privilege${ps.length === 1 ? '' : 's'} to the security role '${rec.name}' in the ${app}`
+            + `${wide.length ? `; ORGANIZATION-WIDE (Dylan 12/8/26: organization-owned tables, and Document Locations by name): ${wide.map((p) => `${p.access} ${p.table}`).join(', ')}` : ''}`
+            + `; the role is held by ${n(h.people, 'person', 'people')}, ${n(h.apps, 'application user', 'application users')} and ${n(h.teams, 'team', 'teams')}${h.disabled ? ` (and ${h.disabled} disabled account${h.disabled === 1 ? '' : 's'})` : ''}`
+            + `${members.length ? ` (team members: ${members.join('; ')})` : ''}`
+            + `; ${rest.map((p) => `${p.access} ${p.table} (${p.depth_word})`).join(', ') || 'nothing else'}`;
+        })()
         // 1.11.48: the one-role exception's privileges (write on flows, the two by name) come FIRST, flagged, so the
         // 900-character cut of the prompt can never hide them (review 12/1 F2, F3, F6, F14).
         : `Create the security role '${rec.name}' in the ${app}${rec.writes ? ' (WRITES)' : ' (read only)'}${exc.length ? `; ONE-ROLE EXCEPTION (Dylan 12/1/26): ${exc.map(priv).join(', ')}` : ''}: ${ps.filter((p) => !exc.includes(p)).map(priv).join(', ') || 'nothing else'}; plus the baseline Dataverse gives every role (Read on plug-ins, Read, Create and Write on SharePoint data)`;

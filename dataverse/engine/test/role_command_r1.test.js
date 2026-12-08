@@ -88,7 +88,9 @@ test('advisor 11/23: the privileges taken off are worked out again from the tabl
   const cases = [
     ['another privilege id under the same table and access', (p) => { p.privileges[0].privilege_id = FI.pid('prvReadrole'); }, /create on sbrm_guest is not the privilege the plan names/],
     ['another name', (p) => { p.privileges[0].privilege_name = 'prvCreatecontact'; }, /is not the privilege the plan names/],
-    ['a wider logged depth', (p) => { p.privileges[0].depth = 'Basic'; }, /does not hold prvCreatesbrm_guest at Basic now/],
+    // The shown depth edited with it (1.11.52 review r3 F1 refuses a row whose shown depth is not its depth, earlier).
+    ['a wider logged depth', (p) => { p.privileges[0].depth = 'Basic'; p.privileges[0].depth_word = 'user'; }, /does not hold prvCreatesbrm_guest at Basic now/],
+    ['a logged depth the prompt does not show', (p) => { p.privileges[0].depth = 'Basic'; }, /create on sbrm_guest is shown at organization but takes off user/],
   ];
   for (const [what, edit, re] of cases) {
     const dv = roleDv();

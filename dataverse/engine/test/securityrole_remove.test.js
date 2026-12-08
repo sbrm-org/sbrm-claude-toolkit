@@ -129,7 +129,7 @@ test('plan: reads only; each privilege at the depth the role holds it; holders a
   // Enabled people, enabled application users and teams are who is affected; a disabled account is only counted.
   // `ids`: every holder by id (a disabled account too), so a same-name swap is a change at apply (round-2 review F2).
   assert.deepEqual(plan.holders, { people: ['Tim Molloy'], apps: ['# sbrmapps - Mail Sorting Guide (Dataverse read)'], teams: ['Homeless Program'], disabled: 1,
-    ids: [IDS.tim, IDS.ourApp, IDS.offApp, `team:${IDS.team}`].sort() });
+    ids: [IDS.tim, IDS.ourApp, `${IDS.offApp}:disabled`, `team:${IDS.team}`].sort() });
   // System Administrator also gives Create (a person and an application user hold it in the fake); nothing else gives Append.
   const also = Object.fromEntries(plan.also_given.map((g) => [g.privilege_name, g.roles]));
   assert.deepEqual(also.prvCreatesbrm_guest, [{ name: 'System Administrator', managed: true, depth: 'Global', people: 1, apps: 1, teams: [] }]);
@@ -155,7 +155,7 @@ test('plan: reads only; each privilege at the depth the role holds it; holders a
   idle.data.teamroles = [];
   idle.data.userroles.push({ user: IDS.offApp, role: IDS.normal });
   const quiet = await S.planSecurityRole(idle, valid(job()), ctx());
-  assert.deepEqual(quiet.holders, { people: [], apps: [], teams: [], disabled: 1, ids: [IDS.offApp] });
+  assert.deepEqual(quiet.holders, { people: [], apps: [], teams: [], disabled: 1, ids: [`${IDS.offApp}:disabled`] });
   assert.deepEqual(quiet.severity.ends || [], []);
   assert.match(S.securityRoleSummary(quiet), /Held by: nobody/);
 });
@@ -308,6 +308,12 @@ test('revert: gives back exactly what the apply took off, at the depth it was he
   ]);
   const s = S.securityRoleSummary(undo);
   assert.match(s, /Give back 2 privileges to the security role '#_ SBRM Normal'/);
+  // 1.11.52 review r4 F1: the guard's prompt shows each row's `plain`; one that is not what the row gives is an edited
+  // plan, refused before the person is asked.
+  const shownWrong = undo.privileges.map((p, i) => (i ? p : { ...p, plain: 'read on sbrm_guest (user)' }));
+  await applyRefused(applied({ ...undo, privileges: shownWrong }, dv, { confirm: () => { throw new Error('asked'); } }),
+    /prvCreatesbrm_guest shown as "read on sbrm_guest \(user\)"/, 'plan_tampered');
+  assert.deepEqual(nonGets(dv), []);
   assert.match(s, /prvCreatesbrm_guest \(organization\)/);
   assert.match(s, /Not undone by revert/);
   const back = await applied(undo, dv);

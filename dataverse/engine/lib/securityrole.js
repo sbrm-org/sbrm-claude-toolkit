@@ -36,6 +36,18 @@
 // the depth it was held, while the role is still as the apply left it: the ONE place this kind adds write-class
 // access at organization depth, and only as a restore of a logged removal, named privilege by privilege in the prompt.
 // Never: a Microsoft (managed) role, System Administrator / Customizer, or the security and code tables.
+//
+// Action "add" (1.11.52; Dylan 12/8/26, "Can't we add this to be able to do this through the toolkit?" then "yes",
+// after a case manager's guest merge was refused for want of HMIS and note access): give privileges TO an existing SBRM
+// role, the mirror of "remove". Job: `role` + `add` ([{table, access, depth}]). Only privileges the role does not hold
+// (changing a depth is not built). The depth rule for an existing role (Dylan 12/8/26): create, write and append at
+// organization depth ONLY on an organization-owned table that takes no narrower depth (there is no narrower choice);
+// on every other table they go at businessunit or narrower; delete, assign and share at businessunit or narrower,
+// never wider. Read and appendto at any depth the table takes. Never the security and code tables, a Microsoft role, or
+// the Flow Writer role (made again, not edited). The plan names who gains it, a team's members included, and gives each
+// organization-wide create/write/append its own prompt line. Undo takes off exactly what the add gave, while the role
+// is as the add left it (it plans as a "remove"; that undo's undo is the existing "restore"). The new-role rule (no
+// write-class access at organization depth) is unchanged.
 
 const { whoAmI, accessFor, PlanRefused } = require('./resolve');
 const { resolveAccess } = require('./access');
@@ -49,9 +61,20 @@ const severity = require('./severity');
 const CONTRACT = 'sbrm-dv-job/1';
 const MAX_AGE_MS = 24 * 3600 * 1000;
 const MAX_TABLES = 50;
-const TOP_KEYS = new Set(['contract', 'kind', 'env', 'name', 'description', 'privileges', 'writes', 'role', 'remove', 'source', 'reason', 'intent']);
+const TOP_KEYS = new Set(['contract', 'kind', 'env', 'name', 'description', 'privileges', 'writes', 'role', 'remove', 'add', 'source', 'reason', 'intent']);
 const PRIV_KEYS = new Set(['table', 'access', 'depth', 'privilege']);
 const REMOVE_KEYS = new Set(['table', 'access']);
+const ADD_KEYS = new Set(['table', 'access', 'depth']);
+// "add" (Dylan 12/8/26): organization-wide only on an organization-owned table; delete, assign and share never wider
+// than businessunit.
+const ORG_ONLY_ON_ORG_TABLES = new Set(['create', 'write', 'append']);
+const NEVER_WIDE = new Set(['delete', 'assign', 'share']);
+// The one named exception (Dylan 12/8/26, "Org-wide, named exception"): Document Locations is user-owned but Dataverse
+// offers its write and append only at user or organization depth, and a guest merge must re-point every guest's rows.
+// A row is a pointer to a SharePoint folder; changing one touches neither the files nor their SharePoint permissions.
+// Write and append only, organization only, and only while the table still offers nothing between (checked live).
+const ORG_WIDE_BY_NAME = { sharepointdocumentlocation: new Set(['write', 'append']) };
+const WIDE = new Set(['parentchild', 'organization']);
 const NEW_ROLE_KEYS = ['name', 'description', 'privileges', 'writes'];
 // access word -> Dataverse PrivilegeType
 const ACCESS = { read: 'Read', create: 'Create', write: 'Write', delete: 'Delete', append: 'Append', appendto: 'AppendTo', assign: 'Assign', share: 'Share' };
@@ -111,6 +134,7 @@ function validateSecurityRoleJob(raw, { envs }) {
   if (typeof raw.source !== 'string' || !raw.source.trim()) err('"source" is required (script path, or "claude-session")');
   if (typeof raw.reason !== 'string' || !raw.reason.trim()) err('"reason" is required: one plain sentence on why');
   else if (raw.reason.length > 500 || /[\r\n]/.test(raw.reason)) err('"reason" must be one line, at most 500 characters');
+  if (raw.add !== undefined) return validateAddJob(raw, errors);
   if (has(raw, 'role') || has(raw, 'remove')) return validateRemoveJob(raw, errors);
   const name = typeof raw.name === 'string' ? raw.name.trim() : '';
   if (!oneLine(name, 100)) err('"name" must be the new role\'s name, one line, at most 100 characters');
@@ -233,6 +257,66 @@ function validateRemoveJob(raw, errors) {
   return { errors: [], job: { contract: CONTRACT, kind: 'securityrole', env: raw.env, action: 'remove', role, remove, source: raw.source.trim(), reason: raw.reason.trim(), intent } };
 }
 
+// The existing role an "add" or "remove" names: SBRM's own, never System Administrator / Customizer.
+function roleNameErrors(raw, err) {
+  const role = typeof raw.role === 'string' ? raw.role.trim() : '';
+  if (!oneLine(role, 100)) err('"role" must be the existing role\'s name, one line, at most 100 characters');
+  else if (NEVER_NAMED.has(low(role))) err(`"role" may not be ${role}`);
+  else if (!role.startsWith('#_ ')) err('"role" must be one of SBRM\'s own roles (named "#_ ..."); Microsoft\'s roles are changed by hand in the admin center');
+  return role;
+}
+
+// Giving privileges to an existing role (1.11.52): `role` + `add` only. `errors` already holds the common checks.
+function validateAddJob(raw, errors) {
+  const err = (m) => errors.push(m);
+  for (const k of NEW_ROLE_KEYS) if (has(raw, k)) err(`"${k}" belongs to a NEW role; giving privileges to an existing role uses "role" and "add" only`);
+  if (raw.remove !== undefined) err('one job either adds or removes privileges, not both: make two jobs');
+  const role = roleNameErrors(raw, err);
+  if (isFlowWriterRole(role)) err(`"role": the Flow Writer role is changed only by making it again (revert it, then a new job), never by adding to it`);
+  const add = [];
+  let orgWrites = 0;
+  if (!Array.isArray(raw.add) || raw.add.length < 1 || raw.add.length > MAX_TABLES) {
+    err(`"add" must list 1 to ${MAX_TABLES} tables, each {table, access, depth}`);
+  } else {
+    const seen = new Set();
+    raw.add.forEach((p, i) => {
+      const at = `add ${i + 1}`;
+      if (!obj(p)) { err(`${at}: must be an object {table, access, depth}`); return; }
+      for (const k of Object.keys(p)) if (!ADD_KEYS.has(k)) err(`${at}: unknown key "${k}"`);
+      const table = typeof p.table === 'string' ? p.table.trim().toLowerCase() : '';
+      if (!TABLE.test(table)) err(`${at}: "table" must be the table's logical name (e.g. sbrm_guest)`);
+      else if (seen.has(table)) err(`${at}: ${table} appears more than once (list every access for a table in one entry)`);
+      seen.add(table);
+      const access = Array.isArray(p.access) ? p.access.map((a) => String(a).toLowerCase()) : [];
+      if (!access.length || access.some((a) => !has(ACCESS, a)) || new Set(access).size !== access.length) {
+        err(`${at}: "access" must list one or more of ${Object.keys(ACCESS).join(', ')}, none twice`);
+      }
+      if (!has(DEPTH, p.depth)) err(`${at}: "depth" must be one of ${Object.keys(DEPTH).join(', ')}`);
+      // The depth rule (Dylan 12/8/26) as far as the file alone can tell; the table's ownership is checked at plan.
+      const never = access.filter((a) => NEVER_WIDE.has(a) || (ORG_ONLY_ON_ORG_TABLES.has(a) && p.depth === 'parentchild'));
+      if (WIDE.has(p.depth) && never.length) err(`${at}: ${never.join(', ')} at ${p.depth} depth is never given to an existing role; businessunit or narrower (Dylan 12/8/26)`);
+      if (PROTECTED.has(table)) err(`${at}: ${table} decides who can do what or runs code; its privileges are changed by hand in the admin center`);
+      if (p.depth === 'organization') orgWrites += access.filter((a) => ORG_ONLY_ON_ORG_TABLES.has(a)).length;
+      add.push({ table, access, depth: p.depth });
+    });
+  }
+  const intent = raw.intent;
+  const count = add.reduce((n, p) => n + p.access.length, 0);
+  if (!obj(intent)) err('"intent" is required: {verb: "securityrole", role, action: "add", privileges (how many), organization_writes (how many create, write or append at organization depth)}');
+  else if (!errors.length) {
+    const mism = [];
+    for (const k of Object.keys(intent)) if (!['verb', 'role', 'action', 'privileges', 'organization_writes'].includes(k)) mism.push(`unknown key "${k}"`);
+    if (intent.verb !== 'securityrole') mism.push(`verb says "${intent.verb}"; a security role change is "securityrole"`);
+    if (intent.action !== 'add') mism.push(`action says "${intent.action}"; giving privileges to a role is "add"`);
+    if (typeof intent.role !== 'string' || intent.role.trim() !== role) mism.push(`intent names the role "${intent.role}", the file "${role}"`);
+    if (intent.privileges !== count) mism.push(`intent says ${intent.privileges} privileges, the file adds ${count}`);
+    if (intent.organization_writes !== orgWrites) mism.push(`intent says ${intent.organization_writes} organization-wide create, write or append, the file asks for ${orgWrites}`);
+    if (mism.length) err(`intent does not match the job (the plan is refused, nothing is shown for approval): ${mism.join('; ')}`);
+  }
+  if (errors.length) return { errors };
+  return { errors: [], job: { contract: CONTRACT, kind: 'securityrole', env: raw.env, action: 'add', role, add, source: raw.source.trim(), reason: raw.reason.trim(), intent } };
+}
+
 // ---------- live reads ----------
 
 function rolesNamed(dv, name) {
@@ -315,7 +399,8 @@ function holdersDetail(dv, rootId) {
       const k = low(u.systemuserid);
       if (seen.has(k)) continue;
       seen.add(k);
-      ids.push(k);
+      // A disabled account marked (1.11.52 review r2 F3): two same-name holders swapping which one is enabled is a change.
+      ids.push(`${k}${u.isdisabled === true ? ':disabled' : ''}`);
       const name = String(u.fullname || u.systemuserid);
       if (u.isdisabled === true) disabled += 1;
       else if (u.applicationid) apps.push(name);
@@ -370,7 +455,9 @@ function privilegeName(dv, id) {
 // The table a privilege name is about ("prvCreatesbrm_WaitlistCount" -> "sbrm_waitlistcount"), or null.
 // The users table's privileges are named for "User", not "systemuser" (read live 11/23/26 in HGS: prvWriteUser; review
 // F15), so the name is mapped before the security and code tables are checked.
-const PRIVILEGE_TABLE_ALIAS = { user: 'systemuser' };
+// Notes are the table annotation, whose privileges are named prv*Note (read live 12/8/26 in HGS for a case manager:
+// prvcreatenote; 1.11.52).
+const PRIVILEGE_TABLE_ALIAS = { user: 'systemuser', note: 'annotation' };
 function privilegeTable(name) {
   const m = /^prv(?:Create|Read|Write|Delete|Assign|Share|AppendTo|Append)(.+)$/.exec(String(name));
   if (!m) return null;
@@ -461,6 +548,33 @@ function othersText(plan) {
   return `also given by ${andList(all.slice(0, 5).map(one))}${all.length > 5 ? ` and ${all.length - 5} more roles` : ''}`;
 }
 const appsText = (h) => ((h.apps || []).length ? ` (application users: ${h.apps.join(', ')})` : '');
+// "add" (1.11.52): who gains, people counted once whether they hold the role directly or through a team; "" for nobody.
+function gainersText(plan) {
+  const h = plan.holders || { people: [], apps: [], teams: [] };
+  const members = plan.members || [];
+  // Counted by account (1.11.52 review r3 F3): two enabled people with one name are two people. A team member who
+  // also holds the role directly is counted once.
+  const direct = new Set(h.ids || []);
+  const viaTeams = new Set(members.flatMap((m) => (m.ids || []).filter((k) => !k.endsWith(':disabled') && !direct.has(k))));
+  const people = { size: h.people.length + viaTeams.size };
+  const parts = [];
+  if (h.people.length) parts.push(`directly: ${h.people.join(', ')}`);
+  for (const m of members) parts.push(`through the team ${m.team}: ${m.people.join(', ') || 'no enabled member'}`);
+  if ((h.apps || []).length) parts.push(`application users: ${h.apps.join(', ')}`);
+  const counts = andList([people.size ? plural(people.size, 'person', 'people') : null, (h.apps || []).length ? plural(h.apps.length, 'application user') : null].filter(Boolean));
+  if (!counts) return '';
+  return `${counts} (${parts.join('; ')})`;
+}
+// The organization-wide create/write/append of an "add", by table, in the plan's order.
+function orgWide(plan) {
+  const by = new Map();
+  for (const r of plan.privileges) {
+    if (r.depth !== 'Global' || !ORG_ONLY_ON_ORG_TABLES.has(r.access)) continue;
+    if (!by.has(r.table)) by.set(r.table, []);
+    by.get(r.table).push(r.access);
+  }
+  return [...by];
+}
 const anyHolder = (h) => Boolean(h && (h.people.length || (h.apps || []).length || h.teams.length));
 function severityFor(plan, warnRows) {
   if (plan.action === 'delete') return severity.assess({ count: 1, noun: 'security roles', irreversible: [`deletes the role '${plan.name}'; re-creating it makes a new role with a new id`] }, { warnRows });
@@ -470,6 +584,13 @@ function severityFor(plan, warnRows) {
       ? [`${holderText(h)}${appsText(h)} holding '${plan.name}' lose ${plan.privileges.map((r) => `${r.access} on ${r.table}`).join(', ')} unless they hold another role giving it; ${othersText(plan)}`]
       : [];
     return severity.assess({ count: plan.privileges.length, noun: 'privileges', ends }, { warnRows });
+  }
+  if (plan.action === 'add') {
+    const gives = [];
+    const who = gainersText(plan);
+    if (who) gives.push(`${who} holding '${plan.name}' gain ${plan.privileges.map((r) => `${r.access} on ${r.table} (${r.depth_word})`).join(', ')}`);
+    for (const [t, accs] of orgWide(plan)) gives.push(`organization-wide ${accs.join(', ')} on ${t}, ${plan.privileges.some((r) => r.table === t && r.org_table) ? 'an organization-owned table' : 'the named exception for Document Locations'} (Dylan's 12/8/26 rule): everyone holding the role can change every row of it`);
+    return severity.assess({ count: plan.privileges.length, noun: 'privileges', gives }, { warnRows });
   }
   if (plan.action === 'restore') {
     const h = plan.holders;
@@ -491,6 +612,7 @@ function plainPrivilege(p) {
 function title(plan) {
   if (plan.action === 'delete') return `Delete the security role '${plan.name}' in the ${plan.app}`;
   if (plan.action === 'remove') return `Take ${plural(plan.privileges.length, 'privilege')} off the security role '${plan.name}' in the ${plan.app}`;
+  if (plan.action === 'add') return `Give ${plural(plan.privileges.length, 'privilege')} to the security role '${plan.name}' in the ${plan.app}`;
   if (plan.action === 'restore') return `Give back ${plural(plan.privileges.length, 'privilege')} to the security role '${plan.name}' in the ${plan.app}`;
   return `Create the security role '${plan.name}' in the ${plan.app} (${plan.privileges.length} privilege${plan.privileges.length === 1 ? '' : 's'}${plan.writes ? ', WRITES' : ', read only'})`;
 }
@@ -543,9 +665,100 @@ async function planRemove(dv, job, envInfo, identity, warnRows) {
   return plan;
 }
 
+// The depth rule for giving to an existing role (Dylan 12/8/26), against the table's live metadata `meta` and the
+// privilege row `p`. Returns a problem or null. Organization-wide create, write and append only on an organization-
+// owned table that takes no narrower depth; delete, assign and share never wider than businessunit (validate refuses
+// those from the file alone; checked again here because a plan file is data).
+function addDepthProblem(meta, p, table, access, depthWord) {
+  if (NEVER_WIDE.has(access) && WIDE.has(depthWord)) return `${access} on ${table} at ${depthWord} depth is never given to an existing role; businessunit or narrower (Dylan 12/8/26)`;
+  if (!ORG_ONLY_ON_ORG_TABLES.has(access) || !WIDE.has(depthWord)) return null;
+  const orgOnly = meta.ownership === 'OrganizationOwned' && !p.CanBeBasic && !p.CanBeLocal && !p.CanBeDeep;
+  if (depthWord === 'organization' && orgOnly) return null;
+  const named = has(ORG_WIDE_BY_NAME, table) && ORG_WIDE_BY_NAME[table].has(access) && !p.CanBeLocal && !p.CanBeDeep;
+  if (depthWord === 'organization' && named) return null;
+  return `${access} on ${table} at ${depthWord} depth: organization-wide create, write and append go only on organization-owned tables, and write and append on Document Locations by name (Dylan 12/8/26); ${table} takes businessunit or narrower`;
+}
+
+// Each entry of an "add" resolved against the table's metadata and the role as `held`: the table's OWN privilege (a
+// shared one, like every activity's prv*Activity, would reach other tables), a depth the table takes, the depth rule,
+// never one the role already holds. Returns { rows, problems }.
+function resolveAdd(dv, entries, role, held) {
+  const rows = [];
+  const problems = [];
+  for (const e of entries) {
+    const meta = tablePrivileges(dv, e.table);
+    if (!meta) { problems.push(`there is no table named ${e.table}`); continue; }
+    if (meta.set && APP_DEFINITION_SETS.has(meta.set)) { problems.push(`${e.table} is part of how the app itself is built (the toolkit's app-definition list); its privileges are changed by hand in the admin center`); continue; }
+    const depth = DEPTH[e.depth];
+    for (const a of e.access) {
+      const p = meta.privileges.find((x) => x.PrivilegeType === ACCESS[a]);
+      if (!p) { problems.push(`${e.table} has no ${a} privilege`); continue; }
+      if (privilegeTable(p.Name) !== e.table) { problems.push(`${a} on ${e.table} is the privilege ${p.Name}, which is not ${e.table}'s own (it covers other tables too); change it in the admin center`); continue; }
+      if (!p[CAN[depth]]) {
+        const ok = Object.entries(CAN).filter(([, flag]) => p[flag]).map(([d]) => WORD_FOR[d]);
+        problems.push(`${a} on ${e.table} cannot be given at ${e.depth} depth${meta.ownership === 'OrganizationOwned' ? ' (an organization-owned table)' : ''}; it allows ${ok.join(', ') || 'none'}`);
+        continue;
+      }
+      const rule = addDepthProblem(meta, p, e.table, a, e.depth);
+      if (rule) { problems.push(rule); continue; }
+      const h = held.find((x) => x.id === low(p.PrivilegeId));
+      if (h) { problems.push(`'${role}' already gives ${a} on ${e.table} (${WORD_FOR[h.depth] || h.depth}); this adds only privileges the role does not hold (changing a depth is not built)`); continue; }
+      rows.push({ table: e.table, access: a, depth_word: e.depth, depth, privilege_id: low(p.PrivilegeId), privilege_name: String(p.Name), org_table: meta.ownership === 'OrganizationOwned' });
+    }
+  }
+  return { rows, problems };
+}
+
+// The members of each team that holds the role (a team-held role reaches every member; measured 12/8/26: the Case
+// Management role is held ONLY through the Entra team Homeless Case Management): enabled people by name, disabled
+// accounts counted. `holders.ids` carries each team as "team:<id>".
+function teamMembers(dv, holdersRow) {
+  const out = [];
+  for (const k of holdersRow.ids || []) {
+    if (!k.startsWith('team:')) continue;
+    const teamId = k.slice(5);
+    const t = dv.get(`teams(${teamId})?$select=teamid,name`);
+    const people = [];
+    let disabled = 0;
+    const ids = [];
+    for (const u of dv.get(`teams(${teamId})/teammembership_association?$select=systemuserid,fullname,isdisabled`).value || []) {
+      // `ids` (review 12/8 F3): every member by account id, so a member swapped for another account of the same name,
+      // or one disabled account for another, is a change.
+      ids.push(`${low(u.systemuserid)}${u.isdisabled === true ? ':disabled' : ''}`);
+      if (u.isdisabled === true) disabled += 1;
+      else people.push(String(u.fullname || u.systemuserid));
+    }
+    out.push({ team: String((t && t.name) || teamId), people: people.sort(), disabled, ids: ids.sort() });
+  }
+  return out.sort((a, b) => a.team.localeCompare(b.team));
+}
+
+async function planAdd(dv, job, envInfo, identity, warnRows) {
+  const app = envInfo.name;
+  const found = editableRole(dv, job.role);
+  if (found.problem) throw new PlanRefused([found.problem], 'invalid_job');
+  const root = found.root;
+  if (isFlowWriterRole(String(root.name))) throw new PlanRefused(['the Flow Writer role is changed only by making it again, never by adding to it'], 'invalid_job');
+  const roleId = low(root.roleid);
+  const held = rolePrivileges(dv, roleId);
+  const { rows, problems } = resolveAdd(dv, job.add, String(root.name), held);
+  if (problems.length) throw new PlanRefused(problems, 'invalid_job');
+  const plan = {
+    contract: CONTRACT, kind: 'securityrole', env: job.env, host: envInfo.host, app, mode: 'securityrole', action: 'add',
+    name: String(root.name), role_id: roleId, unit: { id: low(root._businessunitid_value) }, privileges: rows,
+    before: held.map(({ name, id, depth }) => ({ name, id, depth })),
+    source: job.source, reason: job.reason, intent: job.intent, identity: identity.me, access: identity.level,
+    cli_version: dv.cliVersion || null, need: 'admin', refused: [], reverts_plan_id: null,
+  };
+  Object.assign(plan, disclosure(dv, plan));
+  plan.severity = severityFor(plan, warnRows);
+  return plan;
+}
+
 async function planSecurityRole(dv, job, { envs, access, warnRows = severity.DEFAULT_WARN_ROWS }) {
   const envInfo = envs[job.env];
   if (job.action === 'remove') return planRemove(dv, job, envInfo, admin(dv, job.env, envInfo.name, access), warnRows);
+  if (job.action === 'add') return planAdd(dv, job, envInfo, admin(dv, job.env, envInfo.name, access), warnRows);
   const app = envInfo.name;
   const identity = admin(dv, job.env, app, access);
   const problems = [];
@@ -625,6 +838,18 @@ function securityRoleSummary(plan) {
       '  Still given by other roles (anyone holding one keeps it at that role\'s depth, since privileges add up):', ...alsoLines(plan),
       '  People already signed in may keep it until they sign out and back in.', '',
       '  Can be undone with revert (it gives these privileges back at the same depth, while the role is as this leaves it).');
+  } else if (plan.action === 'add') {
+    const h = plan.holders || { people: [], apps: [], teams: [], disabled: 0 };
+    const wide = orgWide(plan);
+    out.push('  Giving:', ...editLines(plan),
+      ...(wide.length ? [`  ORGANIZATION-WIDE (Dylan 12/8/26: organization-owned tables, and Document Locations by name): ${wide.map(([t, accs]) => `${accs.join(', ')} on ${t}`).join('; ')}.`,
+        '  Everyone holding the role can change every row of those tables.'] : []),
+      `  Held by: ${holderText(h)}${h.teams.length ? ` (teams: ${h.teams.join(', ')})` : ''}`,
+      ...((plan.members || []).length ? ['  Team members who gain it:', ...plan.members.map((m) => `    ${m.team}: ${m.people.join(', ') || 'no enabled member'}${m.disabled ? ` (and ${plural(m.disabled, 'disabled account')})` : ''}`)] : []),
+      ...((h.apps || []).length ? [`  Application users holding it: ${h.apps.join(', ')}`] : []),
+      ...(h.disabled ? [`  ${plural(h.disabled, 'disabled account')} also hold${h.disabled === 1 ? 's' : ''} it directly.`] : []),
+      '  People already signed in may need to sign out and back in before it takes effect.', '',
+      '  Can be undone with revert (it takes off exactly these privileges, while the role is as this leaves it).');
   } else if (plan.action === 'restore') {
     // The same disclosure as a removal (review F13, requirement 6): giving back ADDS access for everyone holding the role.
     const h = plan.holders || { people: [], apps: [], teams: [], disabled: 0 };
@@ -651,7 +876,13 @@ function securityRoleDetail(plan, { id } = {}) {
   if (id) out.push(`Plan: ${id}`);
   if (plan.reverts_plan_id) out.push(`Undoes plan: ${plan.reverts_plan_id}`);
   out.push(`Access needed: admin (a security role decides what someone can see and change); ${plan.identity.fullname} has ${plan.access}`, '');
-  if (plan.action === 'remove' || plan.action === 'restore') {
+  if (plan.action === 'add') {
+    out.push(`Role: ${plan.role_id} (business unit ${plan.unit.id})`);
+    for (const r of plan.privileges) out.push(`  add ${r.privilege_name} at ${r.depth} (${r.privilege_id})`);
+    const h = plan.holders || { people: [], apps: [], teams: [] };
+    out.push(`Held by: ${h.people.join(', ') || 'no person directly'}${(h.apps || []).length ? `; application users: ${h.apps.join(', ')}` : ''}${h.teams.length ? `; teams: ${h.teams.join(', ')}` : ''}${h.disabled ? `; disabled accounts: ${h.disabled}` : ''}`);
+    if ((plan.members || []).length) out.push(`Team members: ${plan.members.map((m) => `${m.team}: ${m.people.join(', ') || 'none enabled'}; disabled: ${m.disabled}`).join(' | ')}`);
+  } else if (plan.action === 'remove' || plan.action === 'restore') {
     out.push(`Role: ${plan.role_id}`);
     if (plan.action === 'remove') {
       for (const r of plan.privileges) out.push(`  remove ${r.privilege_name} (held at ${r.depth}; ${r.privilege_id})`);
@@ -709,7 +940,22 @@ function planShapeProblems(plan) {
     else {
       for (const r of plan.privileges) {
         if (!obj(r) || !GUID.test(String(r.privilege_id)) || !has(ACCESS, r.access) || !CAN[r.depth]) { bad.push('a privilege row that is not one a plan makes'); break; }
+        // The prompt shows depth_word (1.11.52 review r3 F1): it must name the depth the row takes off.
+        if (r.depth_word !== (WORD_FOR[r.depth] || r.depth)) { bad.push(`${r.access} on ${r.table} is shown at ${r.depth_word} but takes off ${WORD_FOR[r.depth] || r.depth}`); break; }
         if (PROTECTED.has(r.table)) { bad.push(`${r.access} on ${r.table}`); break; }
+      }
+    }
+  } else if (plan && plan.action === 'add') {
+    // 1.11.52. Organization-wide create/write/append rows are re-proven against live metadata at apply (addRowsProblem);
+    // here a row is only ever one resolveAdd makes, and delete/assign/share never wider than businessunit.
+    if (!GUID.test(String(plan.role_id)) || !obj(plan.unit) || !GUID.test(String(plan.unit.id)) || !Array.isArray(plan.before) || !obj(plan.holders) || !Array.isArray(plan.members)) bad.push('no role or before state');
+    if (isFlowWriterRole(plan.name)) bad.push('the Flow Writer role');
+    if (!Array.isArray(plan.privileges) || !plan.privileges.length) bad.push('no privileges');
+    else {
+      for (const r of plan.privileges) {
+        if (!obj(r) || typeof r.table !== 'string' || !TABLE.test(r.table) || !GUID.test(String(r.privilege_id)) || !has(ACCESS, r.access) || DEPTH[r.depth_word] !== r.depth) { bad.push('a privilege row that is not one a plan makes'); break; }
+        if (PROTECTED.has(r.table)) { bad.push(`${r.access} on ${r.table}`); break; }
+        if (NEVER_WIDE.has(r.access) && WIDE.has(r.depth_word)) { bad.push(`${r.access} at ${r.depth_word} depth`); break; }
       }
     }
   } else if (plan && plan.action === 'restore') {
@@ -723,6 +969,8 @@ function planShapeProblems(plan) {
         if (!obj(p) || !GUID.test(String(p.id)) || !CAN[p.depth] || typeof p.name !== 'string') { bad.push('a privilege row that is not one a plan makes'); break; }
         const t = privilegeTable(p.name);
         if (!t || PROTECTED.has(t)) { bad.push(`${p.name}`); break; }
+        // The guard's prompt shows `plain` (1.11.52 review r4 F1): it must be what this row gives.
+        if (p.plain !== undefined && p.plain !== plainPrivilege(p)) { bad.push(`${p.name} shown as "${p.plain}"`); break; }
       }
     }
   } else bad.push(`the action "${plan && plan.action}"`);
@@ -744,6 +992,7 @@ async function applySecurityRole(plan, deps, { id, file, fs }) {
   const c = { id, file, fs, confirm, now };
   if (plan.action === 'delete') return applyDelete(plan, dv, me, acc, c);
   if (plan.action === 'remove') return applyRemove(plan, dv, me, acc, c);
+  if (plan.action === 'add') return applyAdd(plan, dv, me, acc, c);
   if (plan.action === 'restore') return applyRestore(plan, dv, me, acc, c);
   return applyCreate(plan, dv, me, acc, c);
 }
@@ -753,7 +1002,9 @@ async function applySecurityRole(plan, deps, { id, file, fs }) {
 function editChecks(dv, plan, expect, { revertOf = null } = {}) {
   const r = readRole(dv, plan.role_id);
   if (!r) return { problem: `the role '${plan.name}' is gone`, code: 'snapshot_moved' };
-  if (!same(r.name, plan.name)) return { problem: `the role ${plan.role_id} is now named '${r.name}', not '${plan.name}'`, code: 'snapshot_moved' };
+  // Exactly, case included (1.11.52 review r3 F2): a case-only rename could otherwise turn a role into the Flow Writer
+  // role, whose exception is matched case and all, after the plan was checked against the old name.
+  if (String(r.name) !== plan.name) return { problem: `the role ${plan.role_id} is now named '${r.name}', not '${plan.name}'`, code: 'snapshot_moved' };
   if (!isRoot(r)) return { problem: `'${r.name}' ${plan.role_id} is a business unit's copy, not the role itself`, code: 'not_permitted' };
   if (r.ismanaged || NEVER_NAMED.has(low(r.name)) || !String(r.name).startsWith('#_ ')) return { problem: `'${r.name}' is not one of SBRM's own "#_ " roles`, code: 'not_permitted' };
   const now = rolePrivileges(dv, plan.role_id).map(({ name, id, depth }) => ({ name, id, depth }));
@@ -768,7 +1019,8 @@ const canon = (x) => JSON.stringify(x);
 function viewNow(dv, plan, acc, warnRows) {
   const view = { ...plan, ...disclosure(dv, plan), access: acc.level };
   view.severity = severityFor(view, warnRows);
-  if (canon(view.holders) !== canon(plan.holders) || canon(view.also_given) !== canon(plan.also_given) || severity.grew(plan.severity, view.severity)) {
+  if (canon(view.holders) !== canon(plan.holders) || canon(view.also_given) !== canon(plan.also_given) || canon(view.members) !== canon(plan.members)
+    || severity.grew(plan.severity, view.severity)) {
     refuse(`who holds the role '${plan.name}', or which other roles give these privileges, changed since the plan (now held by ${holderText(view.holders)}), so the approval was for another picture.`, 'snapshot_moved');
   }
   return view;
@@ -833,6 +1085,83 @@ function applyRemove(plan, dv, me, acc, { id, file, fs, confirm, now }) {
     }
   }
   row.changes = [{ label: 'Security role', old_text: `${plan.name}: ${removed.map((p) => p.name).join(', ')}`, new_text: row.outcome === 'written' ? 'taken off' : row.outcome }];
+  fs.rmSync(file, { force: true });
+  const ok = row.outcome === 'written' ? 1 : 0;
+  const outcome = ok ? 'applied' : 'applied with problems';
+  return { entry: { ...base, outcome, rows: [row] }, outcome, person: me, dv, written: ok, rows: [row], left_out: [] };
+}
+
+// Each privilege the add gives, worked out again from the table's metadata and the role as read now (nothing a plan
+// says about itself decides what is written): the same id and name for that table and access, the depth still allowed
+// and still within the 12/8/26 rule, not held now. Returns a problem and its code, or null.
+function addRowsProblem(dv, plan, held) {
+  const entries = [];
+  for (const r of plan.privileges) {
+    let e = entries.find((x) => x.table === r.table);
+    if (!e) { e = { table: r.table, access: [], depth: r.depth_word }; entries.push(e); }
+    if (e.depth !== r.depth_word) return { problem: `the plan gives ${r.table} two depths`, code: 'plan_tampered' };
+    if (e.access.includes(r.access)) return { problem: `the plan names ${r.access} on ${r.table} twice`, code: 'plan_tampered' };
+    e.access.push(r.access);
+  }
+  const again = resolveAdd(dv, entries, plan.name, held);
+  if (again.problems.length) return { problem: `since the plan: ${again.problems.join('; ')}`, code: 'snapshot_moved' };
+  for (const r of plan.privileges) {
+    const own = again.rows.find((x) => x.table === r.table && x.access === r.access);
+    if (!own || own.privilege_id !== low(r.privilege_id) || own.privilege_name !== r.privilege_name || own.depth !== r.depth) return { problem: `${r.access} on ${r.table} is not the privilege the plan names`, code: 'plan_tampered' };
+  }
+  return null;
+}
+
+function applyAdd(plan, dv, me, acc, { id, file, fs, confirm, now }) {
+  const c = editChecks(dv, plan, plan.before);
+  if (c.problem) refuse(`${c.problem}.`, c.code);
+  if (!same(c.role._businessunitid_value, plan.unit.id)) refuse(`'${plan.name}' is in another business unit than the plan read.`, 'snapshot_moved');
+  const rowsBad = addRowsProblem(dv, plan, c.now);
+  if (rowsBad) refuse(`${rowsBad.problem}.`, rowsBad.code);
+  const view = viewNow(dv, plan, acc, plan.severity && plan.severity.warn_rows);
+  const answer = confirm({ summaryText: securityRoleSummary(view), detailText: securityRoleDetail(view, { id }), title: `SBRM: approve giving privileges to this security role in the ${plan.app}?` });
+  const base = baseEntry(plan, me, id, now, view);
+  if (!answer.approved) return { entry: { ...base, outcome: 'cancelled', note: answer.note || null, rows: [] }, outcome: 'cancelled', person: me, dv, written: 0, rows: [], left_out: [] };
+  // The prompt can wait minutes: after the Yes, everything checked before it is checked again (review 12/8 F1): the
+  // role and its business unit, every privilege against live metadata and the depth rule, who holds it and the team
+  // members by account.
+  const again = editChecks(dv, plan, plan.before);
+  if (again.problem) refuse(`Something changed while the approval was waiting: ${again.problem}.`, again.code);
+  if (!same(again.role._businessunitid_value, plan.unit.id)) refuse(`Something changed while the approval was waiting: '${plan.name}' is in another business unit than the plan read.`, 'snapshot_moved');
+  const rowsAgain = addRowsProblem(dv, plan, again.now);
+  if (rowsAgain) refuse(`Something changed while the approval was waiting: ${rowsAgain.problem}.`, rowsAgain.code);
+  const still = disclosure(dv, plan);
+  if (canon(still.holders) !== canon(view.holders) || canon(still.members) !== canon(view.members)) {
+    refuse(`Something changed while the approval was waiting: who holds the role '${plan.name}', or the members of a team holding it, changed (now held by ${holderText(still.holders)}).`, 'snapshot_moved');
+  }
+
+  const added = plan.privileges.map((r) => ({ name: r.privilege_name, id: low(r.privilege_id), depth: r.depth }));
+  // The log keeps action, role, before and after for the undo (log.js KEEP_FOR_UNDO): what was added is after - before.
+  const row = { name: `'${plan.name}'`, action: 'add', id: plan.role_id, role: { name: plan.name }, unit: plan.unit, before: { privileges: plan.before }, after: null, added, held_by: heldBy(view), members: view.members };
+  const want = [...plan.before, ...added];
+  const judge = (got) => {
+    if (sameSet(got, want)) return 'written';
+    const gotK = new Set(got.map(pkey));
+    const wantK = new Set(want.map(pkey));
+    const missing = want.filter((p) => !gotK.has(pkey(p)));
+    const extra = got.filter((p) => !wantK.has(pkey(p)));
+    return `read-back mismatch:${missing.length ? ` ${missing.map((p) => `${p.name} (${p.depth}) missing`).join(', ')}` : ''}${extra.length ? ` unexpected ${extra.map((p) => `${p.name} (${p.depth})`).join(', ')}` : ''}`;
+  };
+  try {
+    dv.addRolePrivileges(plan.role_id, added.map((p) => ({ PrivilegeId: p.id, Depth: p.depth, BusinessUnitId: plan.unit.id })));
+    const got = rolePrivileges(dv, plan.role_id).map(({ name, id: pid, depth }) => ({ name, id: pid, depth }));
+    row.after = { privileges: got };
+    row.outcome = judge(got);
+  } catch (e) {
+    row.outcome = `failed: ${e.message}`;
+    try { row.after = { privileges: rolePrivileges(dv, plan.role_id).map(({ name, id: pid, depth }) => ({ name, id: pid, depth })) }; } catch { row.after = null; }
+    // The one call landed but lost its answer: the read-back decides, never the error.
+    if (row.after && judge(row.after.privileges) === 'written') {
+      row.outcome = 'written';
+      row.notes = [`the call's answer was lost (${String(e.message).slice(0, 160)}), but the role reads back exactly as asked`];
+    }
+  }
+  row.changes = [{ label: 'Security role', old_text: `${plan.name}: without ${added.map((p) => p.name).join(', ')}`, new_text: row.outcome === 'written' ? 'given' : row.outcome }];
   fs.rmSync(file, { force: true });
   const ok = row.outcome === 'written' ? 1 : 0;
   const outcome = ok ? 'applied' : 'applied with problems';
@@ -955,7 +1284,7 @@ function applyCreate(plan, dv, me, acc, { id, file, fs, confirm, now }) {
 function deleteChecks(dv, plan, { revertOf }) {
   const r = readRole(dv, plan.role_id);
   if (!r) return { problem: `the role '${plan.name}' is already gone`, code: 'nothing_to_undo' };
-  if (!same(r.name, plan.name)) return { problem: `the role ${plan.role_id} is now named '${r.name}', not '${plan.name}'${revertOf ? `, so it changed since plan ${revertOf}` : ''}`, code: 'snapshot_moved' };
+  if (String(r.name) !== plan.name) return { problem: `the role ${plan.role_id} is now named '${r.name}', not '${plan.name}'${revertOf ? `, so it changed since plan ${revertOf}` : ''}`, code: 'snapshot_moved' };
   if (r.ismanaged) return { problem: `'${r.name}' is a Microsoft (managed) role; it is never deleted here`, code: 'not_permitted' };
   if (r._parentrootroleid_value && !same(r._parentrootroleid_value, r.roleid)) return { problem: `'${r.name}' ${plan.role_id} is a business unit's copy, not the role itself`, code: 'not_permitted' };
   const h = holders(dv, plan.role_id);
@@ -1012,6 +1341,7 @@ async function planSecurityRoleRevert(dv, entry, ctx) {
   }
   const r = (entry.rows || [])[0];
   if (obj(r) && r.action === 'remove') return planRestore(dv, entry, r, ctx);
+  if (obj(r) && r.action === 'add') return planUnadd(dv, entry, r, ctx);
   if (obj(r) && r.action === 'restore') throw new PlanRefused(['giving privileges back is not undone here: take them off again with a new job'], 'nothing_to_undo');
   if (!obj(r) || r.action === 'delete') throw new PlanRefused(['a deleted role is not brought back here: re-create it with a new job'], 'nothing_to_undo');
   if (r.action !== 'create' || !obj(r.role) || !oneLine(r.role.name, 100) || !String(r.role.name).startsWith('#_ ')) throw new PlanRefused(['that log entry has no valid role or action'], 'invalid_job');
@@ -1081,14 +1411,79 @@ function planRestore(dv, entry, r, ctx) {
   return plan;
 }
 
+// Undo of an "add" (1.11.52): take off exactly what that apply gave (its read-back minus its before), while the role
+// holds exactly what that read-back showed. It plans as a "remove" (same apply, same prompt), so undoing THIS undo is
+// the existing restore. A log entry is data: what it says was given must be privileges off the security and code
+// tables, each still that privilege, none whose depth the add changed.
+const ACCESS_OF = { Create: 'create', Read: 'read', Write: 'write', Delete: 'delete', Assign: 'assign', Share: 'share', AppendTo: 'appendto', Append: 'append' };
+function planUnadd(dv, entry, r, ctx) {
+  if (!GUID.test(String(r.id)) || !obj(r.role) || !oneLine(r.role.name, 100) || !String(r.role.name).startsWith('#_ ') || NEVER_NAMED.has(low(r.role.name))) {
+    throw new PlanRefused(['that log entry has no valid role'], 'invalid_job');
+  }
+  if (!obj(r.before) || !Array.isArray(r.before.privileges) || !r.before.privileges.every(goodPriv)) throw new PlanRefused(['that log entry has no valid list of what the role held before'], 'invalid_job');
+  if (!obj(r.after) || !Array.isArray(r.after.privileges) || !r.after.privileges.every(goodPriv)) {
+    throw new PlanRefused(["that log entry has no read-back of the role's privileges, so it cannot show nothing changed since; an admin takes them off by hand"], 'invalid_job');
+  }
+  for (const p of r.after.privileges) {
+    const b = r.before.privileges.find((x) => same(x.id, p.id));
+    if (b && b.depth !== p.depth) throw new PlanRefused([`${p.name} changed depth in that change (${b.depth} to ${p.depth}); an add never changes a depth, so an admin settles it by hand`], 'invalid_job');
+  }
+  const given = r.after.privileges.filter((p) => !r.before.privileges.some((b) => same(b.id, p.id)));
+  if (!given.length) throw new PlanRefused(['that change gave nothing (the role reads back as it was); there is nothing to undo'], 'nothing_to_undo');
+  // Review 12/8 F2: `before` and `after` are both data, so a before list missing a privilege the role already held would
+  // make it look given. Each privilege taken off must also be one the apply SENT (the row's `added`, at that depth); a
+  // partial add (some sent privileges did not land) still undoes what did land (review r2 F2). An entry edited in
+  // every field alike is not caught here: the undo's own prompt names each privilege it takes off (review r2 F1).
+  if (!Array.isArray(r.added) || !r.added.every(goodPriv)) throw new PlanRefused(['that log entry has no valid list of what the add gave; an admin takes the privileges off by hand'], 'invalid_job');
+  const gk = (p) => `${low(p.id)}|${p.depth}`;
+  const sent = new Set(r.added.map(gk));
+  const unsent = given.filter((p) => !sent.has(gk(p)));
+  if (unsent.length) {
+    throw new PlanRefused([`that log entry's read-back minus its before names ${unsent.map((p) => p.name).join(', ')}, which the add did not send; an admin settles it by hand`], 'invalid_job');
+  }
+  const rows = [];
+  for (const p of given) {
+    const t = privilegeTable(p.name);
+    const m = /^prv(Create|Read|Write|Delete|Assign|Share|AppendTo|Append)/.exec(String(p.name));
+    if (!CAN[p.depth]) throw new PlanRefused([`that log entry gives ${p.name} the depth "${p.depth}"`], 'invalid_job');
+    if (!t || !m || PROTECTED.has(t)) throw new PlanRefused([`${p.name} is on a security or code table; it is never taken off here by an undo`], 'invalid_job');
+    rows.push({ table: t, access: ACCESS_OF[m[1]], privilege_id: low(p.id), privilege_name: p.name, depth: p.depth, depth_word: WORD_FOR[p.depth] || p.depth });
+  }
+  const { envs, access, warnRows = severity.DEFAULT_WARN_ROWS } = ctx;
+  const envInfo = envs[entry.env];
+  const app = envInfo.name;
+  const identity = admin(dv, entry.env, app, access);
+  const plan = {
+    contract: CONTRACT, kind: 'securityrole', env: entry.env, host: envInfo.host, app, mode: 'securityrole', action: 'remove',
+    name: r.role.name.trim(), role_id: low(r.id), unit: { id: null }, privileges: rows,
+    before: r.after.privileges.map((p) => ({ name: p.name, id: low(p.id), depth: p.depth })),
+    source: `revert ${entry.plan_id}`,
+    reason: `Undo plan ${entry.plan_id} ("${entry.headline}", by ${entry.person ? entry.person.fullname : 'unknown'}).`.replace(/[\r\n]+/g, ' ').slice(0, 500),
+    intent: { verb: 'securityrole', role: r.role.name.trim(), action: 'remove', privileges: rows.length }, identity: identity.me, access: identity.level,
+    cli_version: dv.cliVersion || null, need: 'admin', refused: [], reverts_plan_id: entry.plan_id,
+  };
+  const c = editChecks(dv, plan, plan.before, { revertOf: entry.plan_id });
+  if (c.problem) throw new PlanRefused([c.problem], c.code);
+  plan.unit.id = low(c.role._businessunitid_value);
+  const rowsBad = removeRowsProblem(dv, plan, c.now);
+  if (rowsBad) throw new PlanRefused([rowsBad], 'invalid_job');
+  Object.assign(plan, disclosure(dv, plan));
+  plan.severity = severityFor(plan, warnRows);
+  return plan;
+}
+
 // Who holds the role and which other roles give each privilege, read live (plan, and again at apply before the prompt:
 // review F12, requirement 4). For a removal and for its undo alike.
 function disclosure(dv, plan) {
   const privs = plan.action === 'restore' ? plan.privileges.map((p) => ({ privilege_name: p.name, privilege_id: p.id })) : plan.privileges;
-  return {
-    holders: holdersDetail(dv, plan.role_id),
-    also_given: privs.map((r) => ({ privilege_name: r.privilege_name, roles: alsoGiven(dv, r.privilege_id, plan.role_id) })),
-  };
+  const out = { holders: holdersDetail(dv, plan.role_id) };
+  // "add" (1.11.52): a team-held role reaches every member, so the prompt names them (a remove's or restore's plan
+  // shape is unchanged). An add never reads which OTHER roles give each privilege: who gains it is what the person
+  // approves, and that read is one call per role copy (measured 12/8/26 in HGS: 12 privileges, notes among them, ran
+  // past 10 minutes and was cut off).
+  if (plan.action === 'add') out.members = teamMembers(dv, out.holders);
+  else out.also_given = privs.map((r) => ({ privilege_name: r.privilege_name, roles: alsoGiven(dv, r.privilege_id, plan.role_id) }));
+  return out;
 }
 
 module.exports = {

@@ -3,6 +3,37 @@
 One line per release from 1.11.5. Earlier releases are described in their pull requests and squash commits
 (`git log -- dataverse hooks`).
 
+- **1.11.52** (2026-12-08: giving privileges to an existing SBRM security role)
+  `kind: "securityrole"` takes a third action, `add` (`role` + `add: [{table, access, depth}]`), the mirror of
+  `remove` (1.11.43), so a role edit goes through the approval prompt and lands in the Write Log instead of the admin
+  center (Dylan 12/8/26: "Can't we add this to be able to do this through the toolkit?"). First use: case managers
+  given what a guest merge needs (HMIS tables, notes, document locations). Shipped the same day, on its own: a staff
+  member was blocked, and it relaxes a rule.
+  - **Rule (Dylan 12/8/26):** on an existing role, create, write and append at organization depth only on an
+    organization-owned table that takes no narrower depth; businessunit or narrower on every other table; delete, assign
+    and share never wider than businessunit. One named exception (Dylan 12/8/26): write and append on Document Locations
+    at organization depth, because that user-owned table offers only user or organization and a merge must re-point
+    every guest's rows; only while the table still offers nothing between. A NEW role's rule (no organization-wide create/write/delete/assign/share)
+    is unchanged.
+  - Only privileges the role does not hold (changing a depth is not built); the security and code tables, the
+    app-definition list, shared activity privileges and the Flow Writer role are refused.
+  - The plan and the prompt name who gains it, a team-held role's members by name; each organization-wide
+    create/write/append gets its own line and comes first in the guard's headline. Apply proves every privilege again
+    from live metadata and refuses any change in the role, its holders or the team members since the plan.
+  - An add does not read which OTHER roles give each privilege (a removal still does): measured live 12/8/26, that read
+    ran past 10 minutes for 12 privileges with notes among them; without it the same plan took 29 seconds.
+  - After the Yes, apply checks everything again that it checked before the prompt (the role and its business unit,
+    every privilege against live metadata and the rule, who holds it, the team members by account id), so a change
+    made while the prompt waited is refused (review 12/8 F1, F3).
+  - Undo takes off exactly what the add gave (planned as a removal, so that undo is itself undoable). The log row keeps
+    `added` (log.js trimming keeps it too), and the undo takes off only privileges the add sent, so a partial add undoes
+    what landed (review 12/8 F2, r2 F2). The undo's own prompt names every privilege it takes off.
+  - A role's direct holders are compared by account with disabled ones marked, so two same-name accounts swapping which
+    one is enabled is a change (removals too; review r2 F3). The prompt counts people by account too (r3 F3).
+  - A role renamed only in case since the plan is a change, for every role edit (r3 F2), and a removal plan whose
+    shown depth is not the depth it takes off is refused as edited (r3 F1). So is a restore plan (the undo of a removal)
+    whose privilege is shown in other words than the privilege it gives back (r4 F1).
+  - Notes (`annotation`, privileges `prv*Note`) can now be named in a removal too.
 - **1.11.51** (2026-12-07: the pooled toolkit fixes after the Mac flow writer)
   Nine items from the toolkit fix pool (Daian's 12/7/26 pre-merge notes and the 1.11.50 review's deferred findings).
   - Mac `flowwriter setup` now prints the key check it passed, in the helper's own words ("Key checked in this Mac's

@@ -429,6 +429,44 @@ its New button disappears for everyone who holds that role.
 - Undo: `revert` gives back exactly what the read-back showed gone, at the depth it was held, only while the role is
   still as that apply left it. Its prompt names who holds the role and the other roles, like the removal's, since giving
   back adds access for every holder. Giving back is not itself undone: take them off again with a new job.
+- Notes (table `annotation`) can be named from 1.11.52: Dataverse calls their privileges `prv*Note`.
+
+### Giving privileges to an existing SBRM role (admin, from 1.11.52)
+
+The same kind with `role` and `add`: e.g. give case managers what a guest merge needs (Dylan 12/8/26).
+
+```json
+{ "contract": "sbrm-dv-job/1", "kind": "securityrole", "env": "hgs", "role": "#_ SBRM Case Management",
+  "add": [ { "table": "sbrm_hmisenrollment", "access": ["read", "write", "append"], "depth": "organization" },
+           { "table": "annotation", "access": ["create", "write", "append"], "depth": "businessunit" },
+           { "table": "sharepointdocumentlocation", "access": ["write", "append"], "depth": "organization" } ],
+  "source": "claude-session", "reason": "Case managers merge duplicate guests themselves.",
+  "intent": { "verb": "securityrole", "role": "#_ SBRM Case Management", "action": "add", "privileges": 8, "organization_writes": 4 } }
+```
+
+- `role` as for a removal (SBRM's own `#_ ` roles only), and never `#_ toolkit Flow Writer` (that one is made again,
+  not added to).
+- `add`: one entry per table, `access` as above and one `depth` for the entry. Only privileges the role does NOT hold
+  now: a privilege it already gives, at any depth, is refused (changing a depth is not built).
+- **The depth rule for an existing role (Dylan 12/8/26):** create, write and append at `organization` only on an
+  organization-owned table that takes no narrower depth (the plan checks the table's metadata, and apply checks it
+  again); on every other table they go at `businessunit` or narrower. **One named exception (Dylan 12/8/26):**
+  write and append on Document Locations (`sharepointdocumentlocation`) may go at `organization`, because that
+  user-owned table offers only `user` or `organization` and a guest merge must re-point every guest's rows (a row is a
+  pointer to a SharePoint folder, not the files). Only while the table still offers nothing between; create stays
+  refused there. Delete, assign and share never wider than `businessunit`. Read and appendto at any depth the table takes. The security and code tables, a table on the
+  app-definition list, and a privilege shared by several tables (activities) are refused.
+- `intent.privileges` counts every access on every table; `intent.organization_writes` counts the create, write and
+  append at `organization` depth, so the sentence told to the person names them.
+- **Read the plan to the person before they approve.** It names who gains the privileges: people holding the role
+  directly, and for a role held through a team, that team's members by name (disabled accounts counted apart). Each
+  table given organization-wide create/write/append gets its own line, and the guard's prompt puts them first.
+- Apply works out every privilege again from the table and the role as they are now, and reads who holds the role and
+  the team members again: any change from the plan is refused, so make a new plan. The read-back must show the role as
+  it was plus exactly the privileges given. People already signed in may need to sign out and back in.
+- Undo: `revert` takes off exactly what the add gave (its read-back minus what the role held before), only while the
+  role is still as that apply left it. It plans and applies as a removal, so that undo is itself undone by giving them
+  back.
 
 ## Hiding a built-in button: `kind: "command"` (admin, from 1.11.43)
 
