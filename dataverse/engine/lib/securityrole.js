@@ -52,7 +52,7 @@
 const { whoAmI, accessFor, PlanRefused } = require('./resolve');
 const { resolveAccess } = require('./access');
 const { ApplyRefused } = require('./apply');
-const { planTooOld, STALE_TEXT } = require('./store');
+const { planTooOld, STALE_TEXT, spendPlanFile } = require('./store');
 const { DataverseError } = require('./cli');
 const { GUID } = require('./contract');
 const { atLeast } = require('./levels');
@@ -387,14 +387,14 @@ function holders(dv, rootId) {
 // 12 were disabled accounts and 1 an application user, so "25 people lose it" overstated who is affected): enabled
 // people, enabled application users (an integration that loses a privilege stops working), teams, and how many
 // disabled accounts also hold it. Only an account READ as disabled counts as disabled.
-function holdersDetail(dv, rootId) {
+function holdersDetail(dv, rootId, copies = null) {
   const people = [];
   const apps = [];
   const teams = [];
   const seen = new Set();
   let disabled = 0;
   const ids = [];
-  for (const rid of roleCopies(dv, rootId)) {
+  for (const rid of copies || roleCopies(dv, rootId)) {
     for (const u of dv.get(`roles(${rid})/systemuserroles_association?$select=systemuserid,fullname,isdisabled,applicationid`).value || []) {
       const k = low(u.systemuserid);
       if (seen.has(k)) continue;
@@ -423,10 +423,78 @@ function rootRolesNamed(dv, name) {
 // anyone holding one of them keeps the privilege after it is taken off this role, at THAT role's depth (review F22: a
 // role giving it at user depth keeps it for their own records only). privilegedepthmask read live 11/23/26 in HGS.
 const MASK = { 1: 'Basic', 2: 'Local', 4: 'Deep', 8: 'Global' };
-function alsoGiven(dv, privilegeId, exceptRootId) {
+// One memo per plan, shared by every privilege's read (pool #6j86r2GV4MwFjMHJ, 12/12/26): each role row and each root's
+// holders are read once. Without it a removal read them once per role COPY per privilege, and a 12-privilege plan with
+// notes among them ran past 10 minutes live in HGS (12/8/26). Reads only; never kept past the plan.
+function alsoGivenMemo() {
+  return { role: new Map(), holders: new Map() };
+}
+function memoRole(dv, memo, id) {
+  const k = low(id);
+  if (!memo.role.has(k)) memo.role.set(k, readRole(dv, id));
+  return memo.role.get(k);
+}
+function memoHolders(dv, memo, root) {
+  const k = low(root);
+  if (!memo.holders.has(k)) memo.holders.set(k, holdersDetail(dv, root, memo.copies && memo.copies.get(k)));
+  return memo.holders.get(k);
+}
+
+// Batched reads (same pool card; measured live 12/12/26: with the memo alone, the undo of the 14-privilege Case
+// Management add still made 106 GETs at about a second each, 111 s, because each GET is one CLI call). Before the
+// per-privilege loop: every privilege's rows, then every role row they name, then every root's copies, each in one
+// read per OR_CHUNK ids (`a or b`, read live in HGS 12/12/26: one read of two privileges returned 21 rows = 6 + 15). A
+// chunk whose answer says there is more (@odata.nextLink) is left out, and alsoGiven reads it one at a time as before.
+// Same answer either way (test: chunk 1 against the batch). Reads only.
+const OR_CHUNK = 20;
+const ROLE_COLS = 'roleid,name,_parentrootroleid_value,_businessunitid_value,ismanaged';
+function chunked(list, n) {
+  const out = [];
+  for (let i = 0; i < list.length; i += n) out.push(list.slice(i, i + n));
+  return out;
+}
+const anyOf = (col, ids) => enc(ids.map((id) => `${col} eq ${id}`).join(' or '));
+function prefetchAlsoGiven(dv, privilegeIds, memo, { chunk = OR_CHUNK } = {}) {
+  memo.rpc = memo.rpc || new Map();
+  memo.copies = memo.copies || new Map();
+  for (const part of chunked([...new Set(privilegeIds.map(low))].filter((id) => !memo.rpc.has(id)), chunk)) {
+    const r = dv.get(`roleprivilegescollection?$select=roleid,privilegeid,privilegedepthmask&$filter=${anyOf('privilegeid', part)}`);
+    if (r['@odata.nextLink']) continue;
+    const by = new Map(part.map((id) => [id, []]));
+    for (const row of r.value || []) { const k = low(row.privilegeid); if (by.has(k)) by.get(k).push(row); }
+    for (const [k, rows] of by) memo.rpc.set(k, rows);
+  }
+  const readRoles = (ids) => {
+    for (const part of chunked(ids, chunk)) {
+      const r = dv.get(`roles?$select=${ROLE_COLS}&$filter=${anyOf('roleid', part)}`);
+      if (r['@odata.nextLink']) continue;
+      const got = new Map((r.value || []).map((x) => [low(x.roleid), x]));
+      for (const id of part) memo.role.set(id, got.get(id) || null); // not there = gone, as readRole's null
+    }
+  };
+  readRoles([...new Set([...memo.rpc.values()].flat().map((x) => low(x.roleid)))].filter((id) => !memo.role.has(id)));
+  const roots = [...new Set([...memo.role.values()].filter(Boolean).map((r) => low(r._parentrootroleid_value || r.roleid)))];
+  readRoles(roots.filter((id) => !memo.role.has(id)));
+  // Each root's copies, root first (roleCopies' shape, review F30).
+  for (const part of chunked(roots.filter((id) => !memo.copies.has(id)), chunk)) {
+    const r = dv.get(`roles?$select=roleid,_parentrootroleid_value&$filter=${anyOf('_parentrootroleid_value', part)}`);
+    if (r['@odata.nextLink']) continue;
+    const by = new Map(part.map((id) => [id, [id]]));
+    for (const x of r.value || []) {
+      const ids = by.get(low(x._parentrootroleid_value));
+      if (ids && !ids.includes(low(x.roleid))) ids.push(low(x.roleid));
+    }
+    for (const [k, ids] of by) memo.copies.set(k, ids);
+  }
+}
+
+function alsoGiven(dv, privilegeId, exceptRootId, memo = alsoGivenMemo()) {
   const roots = new Map();
-  for (const rp of dv.get(`roleprivilegescollection?$select=roleid,privilegedepthmask&$filter=${enc(`privilegeid eq ${privilegeId}`)}`).value || []) {
-    const r = readRole(dv, rp.roleid);
+  const pk = low(privilegeId);
+  const rpRows = memo.rpc && memo.rpc.has(pk) ? memo.rpc.get(pk)
+    : (dv.get(`roleprivilegescollection?$select=roleid,privilegedepthmask&$filter=${enc(`privilegeid eq ${privilegeId}`)}`).value || []);
+  for (const rp of rpRows) {
+    const r = memoRole(dv, memo, rp.roleid);
     if (!r) continue;
     const root = low(r._parentrootroleid_value || r.roleid);
     if (same(root, exceptRootId) || roots.has(root)) continue;
@@ -434,8 +502,8 @@ function alsoGiven(dv, privilegeId, exceptRootId) {
   }
   const out = [];
   for (const [root, depth] of roots) {
-    const r = readRole(dv, root);
-    const h = holdersDetail(dv, root);
+    const r = memoRole(dv, memo, root);
+    const h = memoHolders(dv, memo, root);
     out.push({ name: r ? String(r.name) : root, managed: Boolean(r && r.ismanaged), depth, people: h.people.length, apps: h.apps.length, teams: h.teams });
   }
   return out.sort((a, b) => a.name.localeCompare(b.name));
@@ -539,13 +607,57 @@ const holderText = (h) => andList([
 
 // The severity lines are what Claude Code's prompt shows besides the headline (round-2 review F14, F6), so each one
 // carries its own facts: who is affected, the application users by name, and every other role giving the privilege.
+// Pool #6j4f9FMR4fFQG6fJ (12/12/26): one merged list read as if a role giving only ONE of the privileges gave them all
+// (live HGS 11/23). When every privilege has the same other roles, one list as before; otherwise one clause per set of
+// roles ("create on a and read on b: also given by X; write on c: no other role gives it"). The line goes into Claude
+// Code's prompt, which the guard cuts at 900 characters (guard.js askPerson), so this part keeps to OTHERS_MAX: three
+// roles a clause, then one, then as many clauses as fit and the count of privileges left to the plan's details. On a
+// removal of many privileges the cut falls before this part anyway (the headline and the "lose" list name each one;
+// measured 12/12/26 on a 14-privilege undo: this part would start near character 1,180), so the prompt shows only
+// what is lost and the other roles are in the plan's details.
+const OTHERS_MAX = 420;
+function privLabel(name) {
+  const m = /^prv(Create|Read|Write|Delete|Assign|Share|AppendTo|Append)(.+)$/.exec(String(name));
+  return m ? `${m[1].toLowerCase()} on ${privilegeTable(name)}` : String(name);
+}
 function othersText(plan) {
-  const seen = new Map();
-  for (const g of plan.also_given || []) for (const r of g.roles) if (!seen.has(r.name)) seen.set(r.name, r);
-  const all = [...seen.values()];
-  if (!all.length) return 'no other role gives it';
   const one = (r) => `${r.name}${r.depth ? ` (${WORD_FOR[r.depth] || r.depth})` : ''}`;
-  return `also given by ${andList(all.slice(0, 5).map(one))}${all.length > 5 ? ` and ${all.length - 5} more roles` : ''}`;
+  const groups = new Map();
+  for (const g of plan.also_given || []) {
+    const k = JSON.stringify(g.roles.map(one).sort());
+    if (!groups.has(k)) groups.set(k, { labels: [], roles: g.roles });
+    groups.get(k).labels.push(privLabel(g.privilege_name));
+  }
+  if (groups.size <= 1) {
+    const seen = new Map();
+    for (const g of plan.also_given || []) for (const r of g.roles) if (!seen.has(r.name)) seen.set(r.name, r);
+    const all = [...seen.values()];
+    if (!all.length) return 'no other role gives it';
+    // Same OTHERS_MAX as the clauses below (1.11.53 C1 review F1): five names, then three, then one, the rest counted.
+    const listOf = (n) => `also given by ${andList(all.slice(0, n).map(one))}${all.length > n ? ` and ${all.length - n} more roles` : ''}`;
+    for (const n of [5, 3]) {
+      const text = listOf(n);
+      if (text.length <= OTHERS_MAX) return text;
+    }
+    return listOf(1);
+  }
+  const list = (roles, n) => (roles.length ? `also given by ${andList(roles.slice(0, n).map(one))}${roles.length > n ? ` and ${roles.length - n} more roles` : ''}` : 'no other role gives it');
+  const clauses = (n) => [...groups.values()].map((g) => ({ text: `${andList(g.labels)}: ${list(g.roles, n)}`, count: g.labels.length }));
+  for (const n of [3, 1]) {
+    const text = clauses(n).map((c) => c.text).join('; ');
+    if (text.length <= OTHERS_MAX) return text;
+  }
+  const all = clauses(1);
+  const tail = (left) => `the other roles for ${plural(left, 'more privilege')}: see the plan's details`;
+  const shown = [];
+  let left = all.reduce((s, c) => s + c.count, 0);
+  for (const c of all) {
+    const next = [...shown, c.text].join('; ');
+    if (`${next}; ${tail(left - c.count)}`.length > OTHERS_MAX) break;
+    shown.push(c.text);
+    left -= c.count;
+  }
+  return [...shown, tail(left)].join('; ');
 }
 const appsText = (h) => ((h.apps || []).length ? ` (application users: ${h.apps.join(', ')})` : '');
 // "add" (1.11.52): who gains, people counted once whether they hold the role directly or through a team; "" for nobody.
@@ -657,7 +769,10 @@ async function planRemove(dv, job, envInfo, identity, warnRows) {
     contract: CONTRACT, kind: 'securityrole', env: job.env, host: envInfo.host, app, mode: 'securityrole', action: 'remove',
     name: String(root.name), role_id: roleId, unit: { id: low(root._businessunitid_value) }, privileges: rows,
     before: held.map(({ name, id, depth }) => ({ name, id, depth })),
-    holders: holdersDetail(dv, roleId), also_given: rows.map((r) => ({ privilege_name: r.privilege_name, roles: alsoGiven(dv, r.privilege_id, roleId) })),
+    holders: holdersDetail(dv, roleId), also_given: ((memo) => {
+      prefetchAlsoGiven(dv, rows.map((r) => r.privilege_id), memo);
+      return rows.map((r) => ({ privilege_name: r.privilege_name, roles: alsoGiven(dv, r.privilege_id, roleId, memo) }));
+    })(alsoGivenMemo()),
     source: job.source, reason: job.reason, intent: job.intent, identity: identity.me, access: identity.level,
     cli_version: dv.cliVersion || null, need: 'admin', refused: [], reverts_plan_id: null,
   };
@@ -935,7 +1050,8 @@ function planShapeProblems(plan) {
   } else if (plan && plan.action === 'delete') {
     if (!GUID.test(String(plan.role_id)) || !Array.isArray(plan.expect_privileges)) bad.push('no role or before state');
   } else if (plan && plan.action === 'remove') {
-    if (!GUID.test(String(plan.role_id)) || !Array.isArray(plan.before) || !obj(plan.holders)) bad.push('no role or before state');
+    // 1.11.53 review F6: a unit is required, as for add and restore, so the unit check below is never passed by omission.
+    if (!GUID.test(String(plan.role_id)) || !obj(plan.unit) || !GUID.test(String(plan.unit.id)) || !Array.isArray(plan.before) || !obj(plan.holders)) bad.push('no role or before state');
     if (!Array.isArray(plan.privileges) || !plan.privileges.length) bad.push('no privileges');
     else {
       for (const r of plan.privileges) {
@@ -1042,18 +1158,40 @@ function removeRowsProblem(dv, plan, held) {
 
 const heldBy = (v) => ({ people: v.holders.people, apps: v.holders.apps || [], teams: v.holders.teams, disabled: v.holders.disabled || 0 });
 
+// A removal or restore is in the role's business unit the plan read (pool #6j86qx78rRx5P9QJ). Strict since 1.11.53
+// (review F6): both shapes require a unit GUID, so a plan without one counts as moved rather than skipping the check.
+const unitMoved = (role, plan) => !(plan.unit && plan.unit.id) || !same(role._businessunitid_value, plan.unit.id);
+
+// After the Yes (pool #6j86qx78rRx5P9QJ, 12/12/26; the add's review 12/8 F1 fix carried to remove and restore): who
+// holds the role and the members of each team holding it, by account, read again and compared with the read taken
+// just before the prompt. Not the other roles giving each privilege: that read is the slow one (59 s live on a
+// 14-privilege undo) and what it shows does not change what is written.
+function stillSameHolders(dv, plan, view, membersAtPrompt) {
+  const holders = holdersDetail(dv, plan.role_id);
+  if (canon(holders) !== canon(view.holders) || canon(teamMembers(dv, holders)) !== canon(membersAtPrompt)) {
+    refuse(`Something changed while the approval was waiting: who holds the role '${plan.name}', or the members of a team holding it, changed (now held by ${holderText(holders)}).`, 'snapshot_moved');
+  }
+}
+
 function applyRemove(plan, dv, me, acc, { id, file, fs, confirm, now }) {
   const c = editChecks(dv, plan, plan.before);
   if (c.problem) refuse(`${c.problem}.`, c.code);
+  if (unitMoved(c.role, plan)) refuse(`'${plan.name}' is in another business unit than the plan read.`, 'snapshot_moved');
   const rowsBad = removeRowsProblem(dv, plan, c.now);
   if (rowsBad) refuse(`${rowsBad}.`, 'plan_tampered');
   const view = viewNow(dv, plan, acc, plan.severity && plan.severity.warn_rows);
+  const membersAtPrompt = teamMembers(dv, view.holders);
   const answer = confirm({ summaryText: securityRoleSummary(view), detailText: securityRoleDetail(view, { id }), title: `SBRM: approve taking privileges off this security role in the ${plan.app}?` });
   const base = baseEntry(plan, me, id, now, view);
   if (!answer.approved) return { entry: { ...base, outcome: 'cancelled', note: answer.note || null, rows: [] }, outcome: 'cancelled', person: me, dv, written: 0, rows: [], left_out: [] };
-  // The prompt can wait minutes: the role is read again after the Yes.
+  // The prompt can wait minutes: after the Yes, the role, its business unit, every privilege against live metadata,
+  // who holds it and the team members are checked again.
   const again = editChecks(dv, plan, plan.before);
   if (again.problem) refuse(`Something changed while the approval was waiting: ${again.problem}.`, again.code);
+  if (unitMoved(again.role, plan)) refuse(`Something changed while the approval was waiting: '${plan.name}' is in another business unit than the plan read.`, 'snapshot_moved');
+  const rowsAgain = removeRowsProblem(dv, plan, again.now);
+  if (rowsAgain) refuse(`Something changed while the approval was waiting: ${rowsAgain}.`, 'snapshot_moved');
+  stillSameHolders(dv, plan, view, membersAtPrompt);
 
   const removed = plan.privileges.map((r) => ({ name: r.privilege_name, id: r.privilege_id, depth: r.depth }));
   // `held_by` (round-2 review F20): who held the role at the approval, kept in the log (the plan file is deleted).
@@ -1085,10 +1223,10 @@ function applyRemove(plan, dv, me, acc, { id, file, fs, confirm, now }) {
     }
   }
   row.changes = [{ label: 'Security role', old_text: `${plan.name}: ${removed.map((p) => p.name).join(', ')}`, new_text: row.outcome === 'written' ? 'taken off' : row.outcome }];
-  fs.rmSync(file, { force: true });
+  const planLeft = spendPlanFile(file, fs);
   const ok = row.outcome === 'written' ? 1 : 0;
   const outcome = ok ? 'applied' : 'applied with problems';
-  return { entry: { ...base, outcome, rows: [row] }, outcome, person: me, dv, written: ok, rows: [row], left_out: [] };
+  return { plan_left: planLeft, entry: { ...base, outcome, rows: [row] }, outcome, person: me, dv, written: ok, rows: [row], left_out: [] };
 }
 
 // Each privilege the add gives, worked out again from the table's metadata and the role as read now (nothing a plan
@@ -1162,22 +1300,26 @@ function applyAdd(plan, dv, me, acc, { id, file, fs, confirm, now }) {
     }
   }
   row.changes = [{ label: 'Security role', old_text: `${plan.name}: without ${added.map((p) => p.name).join(', ')}`, new_text: row.outcome === 'written' ? 'given' : row.outcome }];
-  fs.rmSync(file, { force: true });
+  const planLeft = spendPlanFile(file, fs);
   const ok = row.outcome === 'written' ? 1 : 0;
   const outcome = ok ? 'applied' : 'applied with problems';
-  return { entry: { ...base, outcome, rows: [row] }, outcome, person: me, dv, written: ok, rows: [row], left_out: [] };
+  return { plan_left: planLeft, entry: { ...base, outcome, rows: [row] }, outcome, person: me, dv, written: ok, rows: [row], left_out: [] };
 }
 
 function applyRestore(plan, dv, me, acc, { id, file, fs, confirm, now }) {
   const c = editChecks(dv, plan, plan.expect_privileges, { revertOf: plan.reverts_plan_id });
   if (c.problem) refuse(`${c.problem}.`, c.code);
   for (const p of plan.privileges) if (privilegeName(dv, p.id) !== p.name) refuse(`the privilege ${p.id} is not ${p.name}.`, 'plan_tampered');
+  if (unitMoved(c.role, plan)) refuse(`'${plan.name}' is in another business unit than the plan read.`, 'snapshot_moved');
   const view = viewNow(dv, plan, acc, plan.severity && plan.severity.warn_rows);
+  const membersAtPrompt = teamMembers(dv, view.holders);
   const answer = confirm({ summaryText: securityRoleSummary(view), detailText: securityRoleDetail(view, { id }), title: `SBRM: approve giving privileges back to this security role in the ${plan.app}?` });
   const base = baseEntry(plan, me, id, now, view);
   if (!answer.approved) return { entry: { ...base, outcome: 'cancelled', note: answer.note || null, rows: [] }, outcome: 'cancelled', person: me, dv, written: 0, rows: [], left_out: [] };
   const again = editChecks(dv, plan, plan.expect_privileges, { revertOf: plan.reverts_plan_id });
   if (again.problem) refuse(`Something changed while the approval was waiting: ${again.problem}.`, again.code);
+  if (unitMoved(again.role, plan)) refuse(`Something changed while the approval was waiting: '${plan.name}' is in another business unit than the plan read.`, 'snapshot_moved');
+  stillSameHolders(dv, plan, view, membersAtPrompt);
 
   const added = plan.privileges.map((p) => ({ name: p.name, id: low(p.id), depth: p.depth }));
   const row = { name: `'${plan.name}'`, action: 'restore', id: plan.role_id, role: { name: plan.name }, before: { privileges: plan.expect_privileges }, after: null, added, held_by: heldBy(view) };
@@ -1199,10 +1341,10 @@ function applyRestore(plan, dv, me, acc, { id, file, fs, confirm, now }) {
     }
   }
   row.changes = [{ label: 'Security role', old_text: `${plan.name}: without ${added.map((p) => p.name).join(', ')}`, new_text: row.outcome === 'written' ? 'given back' : row.outcome }];
-  fs.rmSync(file, { force: true });
+  const planLeft = spendPlanFile(file, fs);
   const ok = row.outcome === 'written' ? 1 : 0;
   const outcome = ok ? 'applied' : 'applied with problems';
-  return { entry: { ...base, outcome, rows: [row] }, outcome, person: me, dv, written: ok, rows: [row], left_out: [] };
+  return { plan_left: planLeft, entry: { ...base, outcome, rows: [row] }, outcome, person: me, dv, written: ok, rows: [row], left_out: [] };
 }
 
 function baseEntry(plan, me, id, now, view) {
@@ -1275,10 +1417,10 @@ function applyCreate(plan, dv, me, acc, { id, file, fs, confirm, now }) {
     }
   }
   row.changes = [{ label: 'Security role', old_text: 'none', new_text: roleId ? `${plan.name} (${asked.length} asked, ${row.after && row.after.privileges ? row.after.privileges.length : '?'} held)` : 'not made' }];
-  fs.rmSync(file, { force: true });
+  const planLeft = spendPlanFile(file, fs);
   const ok = row.outcome === 'written' ? 1 : 0;
   const outcome = ok ? 'applied' : 'applied with problems';
-  return { entry: { ...base, outcome, rows: [row] }, outcome, person: me, dv, written: ok, rows: [row], left_out: [] };
+  return { plan_left: planLeft, entry: { ...base, outcome, rows: [row] }, outcome, person: me, dv, written: ok, rows: [row], left_out: [] };
 }
 
 function deleteChecks(dv, plan, { revertOf }) {
@@ -1320,10 +1462,10 @@ function applyDelete(plan, dv, me, acc, { id, file, fs, confirm, now }) {
     try { row.after = { exists: Boolean(readRole(dv, plan.role_id)) }; } catch { row.after = null; }
   }
   row.changes = [{ label: 'Security role', old_text: plan.name, new_text: row.after && row.after.exists === false ? 'deleted' : 'still there' }];
-  fs.rmSync(file, { force: true });
+  const planLeft = spendPlanFile(file, fs);
   const ok = row.outcome === 'written' ? 1 : 0;
   const outcome = ok ? 'applied' : 'applied with problems';
-  return { entry: { ...base, outcome, rows: [row] }, outcome, person: me, dv, written: ok, rows: [row], left_out: [] };
+  return { plan_left: planLeft, entry: { ...base, outcome, rows: [row] }, outcome, person: me, dv, written: ok, rows: [row], left_out: [] };
 }
 
 // ---------- revert ----------
@@ -1482,11 +1624,15 @@ function disclosure(dv, plan) {
   // approves, and that read is one call per role copy (measured 12/8/26 in HGS: 12 privileges, notes among them, ran
   // past 10 minutes and was cut off).
   if (plan.action === 'add') out.members = teamMembers(dv, out.holders);
-  else out.also_given = privs.map((r) => ({ privilege_name: r.privilege_name, roles: alsoGiven(dv, r.privilege_id, plan.role_id) }));
+  else {
+    const memo = alsoGivenMemo(); // one memo across the privileges (pool #6j86r2GV4MwFjMHJ)
+    prefetchAlsoGiven(dv, privs.map((r) => r.privilege_id), memo);
+    out.also_given = privs.map((r) => ({ privilege_name: r.privilege_name, roles: alsoGiven(dv, r.privilege_id, plan.role_id, memo) }));
+  }
   return out;
 }
 
 module.exports = {
   validateSecurityRoleJob, planSecurityRole, securityRoleSummary, securityRoleDetail, applySecurityRole, planSecurityRoleRevert,
-  planShapeProblems, PROTECTED, WRITE_CLASS,
+  planShapeProblems, PROTECTED, WRITE_CLASS, alsoGiven, alsoGivenMemo, prefetchAlsoGiven, othersText,
 };

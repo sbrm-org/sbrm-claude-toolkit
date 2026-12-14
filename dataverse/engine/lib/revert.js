@@ -31,22 +31,56 @@ function parseEntry(text) {
 
 // The applied entry for a plan id from this environment's log table, or null. An applied entry is
 // keyed by the bare plan id (a cancel carries a -cHHMMSS suffix and wrote nothing).
+// Pool #6j4f678wvGpHWGpJ (12/12/26; blind review 11/23 round-2 F1): an undo plans from the row's entry, and staff hold
+// Create on the Write Log, so the row must also be the ENGINE's: every row of the entry created (createdby, stamped by
+// Dataverse, never by the writer) by the person the entry names, and not before the entry's time (10 minutes of clock
+// skew). No upper bound: a row that could not be written is parked and lands at a later apply (measured 12/12/26 over
+// 1,504 live rows in the five apps: no creator mismatch outside the imported history, none created early, one landed
+// 6 days late). ⚠ Residual: a person who types a row naming THEMSELVES passes; the stronger check (the creator holds the
+// level that kind of apply needs) is a design call left to Dylan.
+const LOG_SKEW_MS = 10 * 60 * 1000;
+function rowsMadeBy(entry, rows, planId) {
+  const who = String((entry && entry.person && entry.person.systemuserid) || '').toLowerCase();
+  const t = Date.parse(entry && entry.time);
+  for (const r of rows) {
+    if (!who || String(r._createdby_value || '').toLowerCase() !== who) {
+      throw new PlanRefused([`the Write Log row for plan ${planId} was not created by the person its entry names, so it is not the engine's record and nothing is undone from it`], 'nothing_to_undo');
+    }
+    const c = Date.parse(r.createdon);
+    if (!Number.isFinite(t) || !Number.isFinite(c) || c < t - LOG_SKEW_MS) {
+      throw new PlanRefused([`the Write Log row for plan ${planId} was created before the time its entry gives, so it is not the engine's record and nothing is undone from it`], 'nothing_to_undo');
+    }
+  }
+}
+
 function findEntry(dv, planId) {
+  // 1.11.53 C1 review F4: two rows are asked for, so a second row carrying the same key is seen and refused rather
+  // than one picked by Dataverse's order (measured 12/14/26 over all five apps: none today).
   const rowOf = (key) => {
     const filter = encodeURIComponent(`sbrm_planid eq '${key}'`);
-    return (dv.get(`${LOG_SET}?$select=sbrm_planid,sbrm_entry&$filter=${filter}`).value || [])[0] || null;
+    const rows = dv.get(`${LOG_SET}?$select=sbrm_planid,sbrm_entry,createdon,_createdby_value&$filter=${filter}&$top=2`).value || [];
+    if (rows.length > 1) throw new PlanRefused([`more than one Write Log row carries the key ${key}, so it is not clear which is the engine's record and nothing is undone`], 'nothing_to_undo');
+    return rows[0] || null;
   };
   const row = rowOf(planId);
   if (!row) return null;
   const first = parseEntry(row.sbrm_entry);
-  if (first.log_trimmed !== 'split') return first;
+  // Split or not (round 2 F1: the split branch had no such check), the entry must name the plan it was found under.
+  const otherPlan = () => new PlanRefused([`the Write Log row for plan ${planId} holds an entry that names another plan, so nothing is undone from it`], 'nothing_to_undo');
+  if (first.plan_id !== planId) throw otherPlan();
+  if (first.log_trimmed !== 'split') {
+    rowsMadeBy(first, [row], planId);
+    return first;
+  }
   // An entry split across Write Log rows (lib/log.js fitRows, ruled 10/23): every part present, numbered, and from
   // this plan, or nothing is undone.
   const n = first.parts;
   if (!Number.isInteger(n) || n < 1 || n > MAX_PARTS || first.part !== 1 || typeof first.chunk !== 'string') throw new PlanRefused([`the Write Log entry for plan ${planId} says it is split, but its part numbering is damaged`], 'nothing_to_undo');
   const chunks = [first.chunk];
+  const rows = [row];
   for (let k = 2; k <= n; k += 1) {
     const r = rowOf(`${planId}-p${k}`);
+    if (r) rows.push(r);
     if (!r) throw new PlanRefused([`part ${k} of ${n} of the Write Log entry for plan ${planId} is missing, so it cannot be undone from the log. The full entry is in the writer's local log on the computer that applied it (~/.sbrm-dataverse/log/).`], 'nothing_to_undo');
     const p = parseEntry(r.sbrm_entry);
     if (p.plan_id !== first.plan_id || p.part !== k || p.parts !== n || typeof p.chunk !== 'string') {
@@ -54,7 +88,10 @@ function findEntry(dv, planId) {
     }
     chunks.push(p.chunk);
   }
-  return JSON.parse(chunks.join(''));
+  const whole = JSON.parse(chunks.join(''));
+  if (!whole || whole.plan_id !== planId) throw otherPlan();
+  rowsMadeBy(whole, rows, planId);
+  return whole;
 }
 
 function localStamp(iso) {

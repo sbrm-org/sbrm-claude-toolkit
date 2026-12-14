@@ -309,6 +309,23 @@ test('every apply clears its own marker, applied or refused', () => {
   assert.deepEqual(fs.readdirSync(pending).filter((f) => f.startsWith('inflight--')), []);
 });
 
+// 1.11.53 C1 review round 3 F1: the env search swallowed every findEntry refusal, so an undo with no env named and no
+// local entry said "no applied entry for plan X", hiding a duplicate or forged Write Log row behind a false statement.
+test('an undo with no env named reports why a Write Log row was refused, not that there is no entry', () => {
+  const dv = fakeDv();
+  const { code } = go(['apply', planId(dv)], deps(dv));
+  assert.equal(code, 0);
+  const LOG = 'sbrm_dataversewritelogs';
+  const row = Object.values(dv.data[LOG]).find((r) => /^\d{8}-\d{6}-[0-9a-f]{8}$/.test(r.sbrm_planid));
+  const other = '20261007-000000-0000abcd'; // a valid id with no local log entry on this machine
+  dv.data[LOG]['dddddddd-0000-0000-0000-0000000000a3'] = { ...row, sbrm_planid: other }; // its entry still names the original
+  const { code: undo, run } = go(['revert', other], deps(dv));
+  assert.notEqual(undo, 0);
+  const out = run.output.join('\n');
+  assert.match(out, /names another plan/, out);
+  assert.doesNotMatch(out, /no applied entry/);
+});
+
 test('the real CLI refuses apply and resolve with a substitute Dataverse CLI named (final re-verify)', () => {
   const { spawnSync } = require('child_process');
   const engine = path.join(__dirname, '..', 'dataverse-write.js');

@@ -120,4 +120,16 @@ function planTooOld(plan, now, maxAgeMs) {
   return !Number.isFinite(age) || age < -FUTURE_TOLERANCE_MS || age > maxAgeMs;
 }
 
-module.exports = { home, dir, accountHome, canonical, planHash, planKey, savePlan, loadPlan, PLAN_ID, planTooOld, STALE_TEXT };
+// Removing a plan file AFTER its write must never throw past the entry (1.11.51 C1 review F1, pool #6j7vQgw2p7j4VHJr):
+// force silences ENOENT only, so an EACCES/EPERM here threw after a completed write, the caller never got the entry,
+// no Write Log row was written and the CLI said "Nothing was written". Returns null, or a note the CLI prints.
+function spendPlanFile(file, fsMod = fs) {
+  try {
+    fsMod.rmSync(file, { force: true });
+    return null;
+  } catch (e) {
+    return `the plan file could not be removed (${(e && (e.code || e.message)) || 'unknown error'}): ${file}. This apply has already run (its result is above); delete that file by hand and do not apply it again (plan again if anything is still missing).`;
+  }
+}
+
+module.exports = { spendPlanFile, home, dir, accountHome, canonical, planHash, planKey, savePlan, loadPlan, PLAN_ID, planTooOld, STALE_TEXT };

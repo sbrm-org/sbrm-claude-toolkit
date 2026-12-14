@@ -15,7 +15,7 @@ const HOME = fs.mkdtempSync(path.join(os.tmpdir(), 'sbrmdv-secrole-rm-'));
 process.env.SBRM_DV_HOME = path.join(HOME, 'store');
 
 const S = require('../lib/securityrole');
-const { fakeIdentityDv, withNormal, IDS, ENVS, ACCESS, pid } = require('./fake_identity');
+const { fakeIdentityDv, withNormal, withCaseManagement, IDS, ENVS, ACCESS, pid } = require('./fake_identity');
 
 const ROLE = '#_ SBRM Normal';
 const dvAs = (email = 'admin@example.org', over = {}) => fakeIdentityDv({ email, d: withNormal(), ...over });
@@ -136,7 +136,7 @@ test('plan: reads only; each privilege at the depth the role holds it; holders a
   assert.deepEqual(also.prvAppendsbrm_guest, []);
   // The prompt shows only the headline and these lines (round-2 review F14): the application users by name and every
   // other role giving the privileges are IN the line, never "listed below".
-  assert.deepEqual(plan.severity.ends, ["1 person, 1 application user and 1 team (application users: # sbrmapps - Mail Sorting Guide (Dataverse read)) holding '#_ SBRM Normal' lose create on sbrm_guest, append on sbrm_guest unless they hold another role giving it; also given by System Administrator (organization)"]);
+  assert.deepEqual(plan.severity.ends, ["1 person, 1 application user and 1 team (application users: # sbrmapps - Mail Sorting Guide (Dataverse read)) holding '#_ SBRM Normal' lose create on sbrm_guest, append on sbrm_guest unless they hold another role giving it; create on sbrm_guest: also given by System Administrator (organization); append on sbrm_guest: no other role gives it"]);
   const s = S.securityRoleSummary(plan);
   assert.match(s, /Take 2 privileges off the security role '#_ SBRM Normal' in the HGS apps/);
   assert.match(s, /sbrm_guest: create \(organization\)/);
@@ -275,6 +275,7 @@ test('apply: refused when the role moved since the plan or while the approval wa
   const fresh = { ...plan, created: new Date().toISOString() };
   const tamper = [
     { role_id: 'x' }, { before: undefined }, { holders: undefined }, { privileges: [] },
+    { unit: undefined }, { unit: { id: '' } }, { unit: { id: 'x' } },              // 1.11.53 review F6: a unit is required, as for add
     { privileges: [{ ...plan.privileges[0], privilege_id: 'x' }] },
     { privileges: [{ ...plan.privileges[0], access: 'peek' }] },
     { privileges: [{ ...plan.privileges[0], depth: 'Everything' }] },
@@ -461,4 +462,211 @@ test('the log keeps what the undo reads when an entry is too big for one row: th
   const undo = await S.planSecurityRoleRevert(dv, json, ctx());
   assert.equal(undo.action, 'restore');
   assert.deepEqual(undo.privileges.map((p) => p.name), ['prvCreatesbrm_guest']);
+});
+
+// Pool #6j86r2GV4MwFjMHJ (12/12/26): the "also given by other roles" read was one role read + one holder read per role
+// COPY per privilege, so a removal touching privileges almost every role gives (notes) ran past 10 minutes live in HGS
+// (12/8/26). Now each role is read once and each root's holders once, across every privilege of the plan; the answer
+// is the same.
+test('plan: the also-given read reads each other role once and each root\'s holders once, across privileges', async () => {
+  const d = withCaseManagement();
+  d.roleprivs[IDS.mailRoleChild] = [{ name: 'prvReadsbrm_guest', depth: 'Basic' }]; // a business unit COPY gives it
+  const dv = fakeIdentityDv({ email: 'admin@example.org', d });
+  const plan = await S.planSecurityRole(dv, valid(job({ remove: [{ table: 'sbrm_guest', access: ['create', 'read', 'write'] }] })), ctx());
+  const also = Object.fromEntries(plan.also_given.map((g) => [g.privilege_name, g.roles.map((r) => r.name)]));
+  assert.deepEqual(also.prvCreatesbrm_guest, ['System Administrator']);
+  assert.deepEqual([...also.prvReadsbrm_guest].sort(), ['#_ SBRM Case Management', '#_ sbrmapps Mail Guide (read)', 'System Administrator'].sort());
+  assert.deepEqual(also.prvWritesbrm_guest, ['#_ SBRM Case Management']);
+  const sa = plan.also_given.find((g) => g.privilege_name === 'prvReadsbrm_guest').roles.find((r) => r.name === 'System Administrator');
+  assert.deepEqual(sa, { name: 'System Administrator', managed: true, depth: 'Global', people: 1, apps: 1, teams: [] }, 'same answer as before');
+  const gets = dv.calls.filter((c) => c.method === 'GET').map((c) => c.path);
+  for (const [who, id] of [['System Administrator', IDS.sa], ['Case Management', IDS.cm], ['Mail Guide root', IDS.mailRole], ['Mail Guide copy', IDS.mailRoleChild]]) {
+    const reads = gets.filter((p) => p.startsWith(`roles(${id})?$select=`)).length;
+    assert.ok(reads <= 1, `${who}: the role row was read ${reads} times`);
+    const held = gets.filter((p) => p.startsWith(`roles(${id})/systemuserroles_association`)).length;
+    assert.ok(held <= 1, `${who}: its holders were read ${held} times`);
+  }
+  for (const [who, root] of [['System Administrator', IDS.sa], ['Case Management', IDS.cm], ['Mail Guide', IDS.mailRole]]) {
+    const copies = gets.filter((p) => p.startsWith('roles?$select=roleid&$filter=') && decodeURIComponent(p).includes(root)).length;
+    assert.equal(copies, 0, `${who}: its copies were listed one root at a time (${copies})`);
+  }
+  // Batched (live 12/12/26: 106 GETs at about a second each, 111 s): the privilege rows in ONE read, the role rows and
+  // every root's copies each in one read; no single-role read of another role at all.
+  assert.equal(gets.filter((p) => p.startsWith('roleprivilegescollection')).length, 1, 'one read for the rows of every privilege');
+  for (const id of [IDS.sa, IDS.cm, IDS.mailRole, IDS.mailRoleChild]) {
+    assert.equal(gets.filter((p) => p.startsWith(`roles(${id})?$select=`)).length, 0, `${id}: read one role at a time`);
+  }
+  const batched = gets.filter((p) => p.startsWith('roles?$select=') && / or /.test(decodeURIComponent(p)));
+  assert.ok(batched.length >= 1 && batched.length <= 3, `role rows and copies in a few batched reads, got ${batched.length}`);
+});
+
+test('plan: a small batch size gives the same also-given answer, in more reads (the chunking)', async () => {
+  const build = () => { const d = withCaseManagement(); d.roleprivs[IDS.mailRoleChild] = [{ name: 'prvReadsbrm_guest', depth: 'Basic' }]; return fakeIdentityDv({ email: 'admin@example.org', d }); };
+  const j = valid(job({ remove: [{ table: 'sbrm_guest', access: ['create', 'read', 'write'] }] }));
+  const one = build();
+  const plan = await S.planSecurityRole(one, j, ctx());
+  const small = build();
+  const ids = plan.privileges.map((r) => r.privilege_id);
+  const memo = S.alsoGivenMemo();
+  S.prefetchAlsoGiven(small, ids, memo, { chunk: 1 });
+  assert.equal(memo.rpc.size, 3, 'every privilege prefetched, none skipped between chunks');
+  const again = plan.privileges.map((r) => ({ privilege_name: r.privilege_name, roles: S.alsoGiven(small, r.privilege_id, plan.role_id, memo) }));
+  assert.deepEqual(again, plan.also_given);
+  assert.equal(small.calls.filter((c) => c.path.startsWith('roleprivilegescollection')).length, 3, 'one read per privilege at chunk 1');
+});
+
+test('apply: the also-given re-read at apply is memoized too (each other role read at most once per check)', async () => {
+  const d = withCaseManagement();
+  d.roleprivs[IDS.mailRoleChild] = [{ name: 'prvReadsbrm_guest', depth: 'Basic' }];
+  const dv = fakeIdentityDv({ email: 'admin@example.org', d });
+  const plan = await S.planSecurityRole(dv, valid(job({ remove: [{ table: 'sbrm_guest', access: ['create', 'read', 'write'] }] })), ctx());
+  const from = dv.calls.length;
+  const { res } = await applied(plan, dv);
+  assert.equal(res.outcome, 'applied', JSON.stringify(res.entry && res.entry.rows));
+  const gets = dv.calls.slice(from).filter((c) => c.method === 'GET').map((c) => c.path);
+  // apply re-reads the disclosure once (measured 12/12: 3 privilege reads, 1 System Administrator read): one read of any role
+  assert.equal(gets.filter((p) => p.startsWith('roleprivilegescollection')).length, 1, 'apply re-reads the rows of every privilege in one read');
+  for (const [who, id] of [['System Administrator', IDS.sa], ['Case Management', IDS.cm]]) {
+    const reads = gets.filter((p) => p.startsWith(`roles(${id})?$select=`)).length;
+    assert.ok(reads <= 1, `${who}: read ${reads} times during apply`);
+    const held = gets.filter((p) => p.startsWith(`roles(${id})/systemuserroles_association`)).length;
+    assert.ok(held <= 1, `${who}: holders read ${held} times during apply`);
+  }
+});
+
+test('plan: a batched answer that pages (@odata.nextLink) is not trusted; those privileges are read one at a time', async () => {
+  const d = withCaseManagement();
+  const dv = fakeIdentityDv({ email: 'admin@example.org', d });
+  const plain = await S.planSecurityRole(fakeIdentityDv({ email: 'admin@example.org', d: withCaseManagement() }),
+    valid(job({ remove: [{ table: 'sbrm_guest', access: ['create', 'read', 'write'] }] })), ctx());
+  const get = dv.get.bind(dv);
+  dv.get = (p, o) => {
+    const r = get(p, o);
+    return p.startsWith('roleprivilegescollection') && decodeURIComponent(p).includes(' or ') ? { ...r, '@odata.nextLink': 'https://x/next' } : r;
+  };
+  const plan = await S.planSecurityRole(dv, valid(job({ remove: [{ table: 'sbrm_guest', access: ['create', 'read', 'write'] }] })), ctx());
+  assert.deepEqual(plan.also_given, plain.also_given, 'same answer');
+  const rpc = dv.calls.filter((c) => c.path.startsWith('roleprivilegescollection'));
+  assert.equal(rpc.length, 4, 'the paged batch, then one read per privilege');
+});
+
+test('plan: a root whose parent-root reads null still counts its own holders in the batched copies (review F30)', async () => {
+  const d = withCaseManagement();
+  d.roles.find((r) => r.roleid === IDS.sa)._parentrootroleid_value = null;
+  const dv = fakeIdentityDv({ email: 'admin@example.org', d });
+  const plan = await S.planSecurityRole(dv, valid(job({ remove: [{ table: 'sbrm_guest', access: ['create'] }] })), ctx());
+  const sa = plan.also_given[0].roles.find((r) => r.name === 'System Administrator');
+  assert.deepEqual(sa, { name: 'System Administrator', managed: true, depth: 'Global', people: 1, apps: 1, teams: [] });
+});
+
+// Pool #6j86qx78rRx5P9QJ (12/12/26), the add's 12/8 F1 fix carried to remove and restore: the prompt can wait minutes,
+// so after the Yes everything checked before it is checked again: who holds the role, the members of a team holding
+// it (by account), the role's business unit, and (remove) each privilege against the table's live metadata.
+const WAITS = [
+  ['a team holding the role gained a member', (d) => { d.data.members.push({ user: IDS.me, team: IDS.team }); },
+    /Something changed while the approval was waiting: who holds the role '#_ SBRM Normal', or the members of a team holding it, changed/],
+  ['a person was given the role', (d) => { d.data.userroles.push({ user: IDS.me, role: IDS.normal }); },
+    /Something changed while the approval was waiting: who holds the role '#_ SBRM Normal', or the members of a team holding it, changed/],
+  ['the role moved business unit', (d) => { d.data.roles.find((r) => r.roleid === IDS.normal)._businessunitid_value = IDS.childBu; },
+    /Something changed while the approval was waiting: '#_ SBRM Normal' is in another business unit than the plan read/],
+];
+
+test('apply (remove): a change while the approval waited to holders, team members, business unit or the table metadata stops the write', async () => {
+  const removeWaits = [...WAITS, ['the table metadata names another privilege', (d) => {
+    const p = d.data.tables.sbrm_guest.Privileges.find((x) => x.Name === 'prvCreatesbrm_guest');
+    p.PrivilegeId = 'dddddddd-0000-0000-0000-000000000001';
+  }, /Something changed while the approval was waiting: create on sbrm_guest is not the privilege the plan names/]];
+  for (const [what, change, re] of removeWaits) {
+    const dv = dvAs();
+    const plan = await S.planSecurityRole(dv, valid(job()), ctx());
+    await applyRefused(applied(plan, dv, { confirm: () => { change(dv); return { approved: true }; } }), re, 'snapshot_moved').catch((e) => { throw new Error(`${what}: ${e.message}`); });
+    assert.deepEqual(nonGets(dv), [], what);
+  }
+  // The same changes made BEFORE the prompt are refused before anyone is asked (not a team's members: a removal's plan
+  // and prompt name the teams, not their members, so the members are read just before the prompt and compared after).
+  const BEFORE = [/^who holds the role '#_ SBRM Normal'.* changed since the plan/, /^'#_ SBRM Normal' is in another business unit than the plan read/];
+  for (const [i, [what, change]] of WAITS.slice(1).entries()) {
+    const dv = dvAs();
+    const plan = await S.planSecurityRole(dv, valid(job()), ctx());
+    change(dv);
+    const before = BEFORE[i];
+    await applyRefused(applied(plan, dv, { confirm: () => { throw new Error('asked first'); } }), before, 'snapshot_moved').catch((e) => { throw new Error(`${what}: ${e.message}`); });
+  }
+});
+
+test('apply (restore): a change while the approval waited to holders, team members or business unit stops the write', async () => {
+  for (const [what, change, re] of WAITS) {
+    const dv = dvAs();
+    const { res } = await applied(await S.planSecurityRole(dv, valid(job()), ctx()), dv);
+    const undo = await S.planSecurityRoleRevert(dv, entryFrom(res), ctx());
+    dv.calls.length = 0;
+    await applyRefused(applied(undo, dv, { confirm: () => { change(dv); return { approved: true }; } }), re, 'snapshot_moved').catch((e) => { throw new Error(`${what}: ${e.message}`); });
+    assert.deepEqual(nonGets(dv), [], what);
+  }
+});
+
+test('apply (restore): a role that moved business unit after the undo was planned is refused before the prompt', async () => {
+  const dv = dvAs();
+  const { res } = await applied(await S.planSecurityRole(dv, valid(job()), ctx()), dv);
+  const undo = await S.planSecurityRoleRevert(dv, entryFrom(res), ctx());
+  assert.ok(undo.unit && undo.unit.id, 'the undo plan names the unit');
+  dv.data.roles.find((r) => r.roleid === IDS.normal)._businessunitid_value = IDS.childBu;
+  dv.calls.length = 0;
+  await applyRefused(applied(undo, dv, { confirm: () => { throw new Error('asked first'); } }), /^'#_ SBRM Normal' is in another business unit than the plan read/, 'snapshot_moved');
+  assert.deepEqual(nonGets(dv), []);
+});
+
+// Pool #6j4f9FMR4fFQG6fJ (12/12/26): the prompt's "also given by" was ONE merged list, so a removal of two privileges
+// where a role gives only one read as if that role's holders kept both (live HGS 11/23: Meal Volunteer and a Hotfix
+// role gave create on sbrm_mealcount but not on sbrm_waitlistcount). One clause per set of roles when they differ.
+test('plan: the prompt names the other roles per privilege when they differ, and one merged list when they do not', async () => {
+  const d = withNormal();
+  d.roleprivs[IDS.mailRoleChild] = [{ name: 'prvReadsbrm_guest', depth: 'Basic' }];
+  const dv = fakeIdentityDv({ email: 'admin@example.org', d });
+  const plan = await S.planSecurityRole(dv, valid(job({ remove: [{ table: 'sbrm_guest', access: ['create', 'read'] }] })), ctx());
+  assert.deepEqual(plan.severity.lines, ["Ends access: 1 person and 1 team holding '#_ SBRM Normal' lose create on sbrm_guest, read on sbrm_guest unless they hold another role giving it; create on sbrm_guest: also given by System Administrator (organization); read on sbrm_guest: also given by #_ sbrmapps Mail Guide (read) (organization) and System Administrator (organization)."]);
+  // Two privileges with the same other roles (here none): one list, as before.
+  const same = await S.planSecurityRole(dvAs(), valid(job({ remove: [{ table: 'sbrm_guest', access: ['write', 'append'] }] })), ctx());
+  assert.match(same.severity.lines[0], /lose write on sbrm_guest, append on sbrm_guest unless they hold another role giving it; no other role gives it\.$/);
+});
+
+test('othersText: privileges with the same roles share a clause, none named says so, and a long list stays inside the prompt cut', () => {
+  const SA = { name: 'System Administrator', depth: 'Global' };
+  const mk = (pairs) => ({ also_given: pairs.map(([n, roles]) => ({ privilege_name: n, roles })) });
+  assert.equal(S.othersText(mk([['prvCreatesbrm_guest', [SA]], ['prvAppendsbrm_guest', [SA]], ['prvReadsbrm_guest', []]])),
+    'create on sbrm_guest and append on sbrm_guest: also given by System Administrator (organization); read on sbrm_guest: no other role gives it');
+  // Two roles in a different order are the same set.
+  const B = { name: '#_ B', depth: 'Local' };
+  assert.equal(S.othersText(mk([['prvCreatesbrm_guest', [SA, B]], ['prvReadsbrm_guest', [B, SA]]])), 'also given by System Administrator (organization) and #_ B (businessunit)');
+  // 14 privileges, each with its own six long-named roles: the line is cut to fit, and says where the rest is.
+  const long = (i) => Array.from({ length: 6 }, (_, j) => ({ name: `#_ SBRM A Rather Long Role Name Number ${i}-${j}`, depth: 'Basic' }));
+  const text = S.othersText(mk(Array.from({ length: 14 }, (_, i) => [`prvCreatesbrm_table${i}`, long(i)])));
+  assert.ok(text.length <= 420, `${text.length} characters`);
+  assert.match(text, /^create on sbrm_table0: also given by #_ SBRM A Rather Long Role Name Number 0-0 \(user\) and 5 more roles; /);
+  assert.match(text, /; the other roles for \d+ more privileges: see the plan's details$/);
+  const shown = (text.match(/: also given by /g) || []).length;
+  assert.ok(text.endsWith(`the other roles for ${14 - shown} more privileges: see the plan's details`), text);
+});
+
+test('othersText: too long at three roles a clause but not at one, every privilege keeps its clause at one role each', () => {
+  const mk = (pairs) => ({ also_given: pairs.map(([n, roles]) => ({ privilege_name: n, roles })) });
+  const long = (i) => Array.from({ length: 6 }, (_, j) => ({ name: `#_ SBRM A Rather Long Role Name Number ${i}-${j}`, depth: 'Basic' }));
+  const text = S.othersText(mk(Array.from({ length: 3 }, (_, i) => [`prvCreatesbrm_table${i}`, long(i)])));
+  assert.equal(text, [0, 1, 2].map((i) => `create on sbrm_table${i}: also given by #_ SBRM A Rather Long Role Name Number ${i}-0 (user) and 5 more roles`).join('; '));
+});
+
+// 1.11.53 C1 review F1: the one-list case (every privilege has the same other roles) kept up to five names with no cap,
+// so five 90-character role names ran past OTHERS_MAX. It now keeps to 420 too: five names, then three, then one.
+test('othersText: one shared list keeps to 420 characters as well, naming fewer roles and counting the rest', () => {
+  const mk = (pairs) => ({ also_given: pairs.map(([n, roles]) => ({ privilege_name: n, roles })) });
+  const wide = Array.from({ length: 6 }, (_, j) => ({ name: `#_ SBRM ${'Very Long Role Name '.repeat(4)}${j}`.slice(0, 90), depth: 'Global' }));
+  const one = S.othersText(mk([['prvCreatesbrm_guest', wide]]));
+  assert.ok(one.length <= 420, `${one.length} characters`);
+  assert.match(one, /^also given by .+ and \d+ more roles$/);
+  const shown = one.slice('also given by '.length).split(/, | and (?!\d+ more)/).filter((s) => !/^\d+ more roles$/.test(s)).length;
+  const counted = Number(/ and (\d+) more roles$/.exec(one)[1]);
+  assert.equal(shown + counted, 6, one);
+  // Short names: unchanged, all five shown.
+  const SA = { name: 'System Administrator', depth: 'Global' };
+  assert.equal(S.othersText(mk([['prvReadsbrm_guest', [SA]]])), 'also given by System Administrator (organization)');
 });

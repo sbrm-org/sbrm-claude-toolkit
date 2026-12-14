@@ -180,3 +180,24 @@ test('envs.json: both donor-app environments list exactly the pledge link', () =
   for (const k of ['donorapp', 'fedev']) assert.deepEqual(linksFor(envs[k], 'msnfp_transactions'), ['msnfp_DonorCommitmentId'], k);
   for (const k of ['hgs', 'recovery', 'soberliving']) assert.equal(envs[k].closed_year_links, undefined, k);
 });
+
+// Pool #6j7qf52xrXPQ95mJ (12/12/26): the mutation pass 1.11.49 skipped found six rules no test held. Each below.
+test('changeProblem: a lock is not dated ahead, adds ONE entry, and a lock or reopen leaves the other entries as they were', () => {
+  const { changeProblem } = require('../lib/closedyear');
+  const open = '{"closed_through":"2025-09-30","locked_on":{}}';
+  const now = Date.parse('2026-12-14T23:10:00Z');
+  assert.match(changeProblem(open, '{"closed_through":"2026-09-30","locked_on":{"FY26":"2026-12-15T00:10:00Z"}}', now), /not now/, 'an hour ahead');
+  assert.equal(changeProblem(open, '{"closed_through":"2026-09-30","locked_on":{"FY26":"2026-12-14T23:14:00Z"}}', now), null, 'four minutes ahead (clock skew) is accepted');
+  assert.match(changeProblem(open, '{"closed_through":"2026-09-30","locked_on":{"FY25":"2025-12-01","FY26":"2026-12-14T23:05:00Z"}}', now), /adds ONE locked_on entry/, 'a lock that also adds an older entry');
+  const fy26 = '"FY26":"2026-12-03T19:12:00Z"';
+  const lock27 = Date.parse('2027-12-01T10:05:00Z');
+  assert.equal(changeProblem(`{"closed_through":"2026-09-30","locked_on":{${fy26}}}`, `{"closed_through":"2027-09-30","locked_on":{${fy26},"FY27":"2027-12-01T10:00:00Z"}}`, lock27), null, 'FY27 locked, FY26 kept');
+  assert.match(changeProblem(`{"closed_through":"2026-09-30","locked_on":{${fy26}}}`, '{"closed_through":"2027-09-30","locked_on":{"FY26":"2026-12-04T19:12:00Z","FY27":"2027-12-01T10:00:00Z"}}', lock27), /leaves the earlier ones exactly as they were/, 'a lock that moves FY26');
+  const both = `{"closed_through":"2027-09-30","locked_on":{${fy26},"FY27":"2027-12-01T10:00:00Z"}}`;
+  assert.equal(changeProblem(both, `{"closed_through":"2026-09-30","locked_on":{${fy26}}}`, lock27), null, 'a clean FY27 reopen');
+  assert.match(changeProblem(both, '{"closed_through":"2026-09-30","locked_on":{"FY26":"2026-12-04T19:12:00Z"}}', lock27), /removes its locked_on entry and leaves the others exactly as they were/, 'a reopen that moves FY26');
+});
+
+test('parse: closed_through is a Sep 30', () => {
+  assert.throws(() => parse('{"closed_through":"2026-06-30","locked_on":{"FY26":"2026-12-03T19:12:00Z"}}'), (e) => e instanceof ClosedYearUnavailable && /must be a Sep 30/.test(e.message));
+});

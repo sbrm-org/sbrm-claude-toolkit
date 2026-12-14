@@ -25,7 +25,7 @@ const { whoAmI, accessFor, PlanRefused } = require('./resolve');
 const { GUID } = require('./contract');
 const { resolveAccess } = require('./access');
 const { ApplyRefused } = require('./apply');
-const { planTooOld, STALE_TEXT } = require('./store');
+const { planTooOld, STALE_TEXT, spendPlanFile } = require('./store');
 const { DataverseError, isTimeout } = require('./cli');
 const { atLeast } = require('./levels');
 const severity = require('./severity');
@@ -2477,14 +2477,14 @@ async function applySchema(plan, deps, { id, file, fs }) {
     if (fp !== s.expect) moved.push(`${s.name}: changed since the plan`);
   }
   if (moved.length) {
-    fs.rmSync(file, { force: true });
+    spendPlanFile(file, fs); // nothing was written: a left file only refuses again
     throw new ApplyRefused(['the app changed since the plan, so nothing was written. Make a new plan:', ...moved.map((m) => `  ${m}`)].join('\n'), 'snapshot_moved');
   }
   // What the pop-up shows is rendered again from the requests and live reads; a plan whose stored lines or
   // "old -> new" differ from what its requests would do is refused (10/7 blind re-verify).
   const { out: unlike, rendered } = renderMismatch(dv, plan.steps, { publisher: plan.solution.publisher });
   if (unlike.length) {
-    fs.rmSync(file, { force: true });
+    spendPlanFile(file, fs); // nothing was written: a left file only refuses again
     throw new ApplyRefused(['this plan shows something other than what it would send. Nothing was written. Make a new plan:', ...unlike.map((m) => `  ${m}`)].join('\n'), 'plan_tampered');
   }
   // The rules every plan obeys (managed, locked, max length, the plan's own solution, unmanaged and under
@@ -2495,7 +2495,7 @@ async function applySchema(plan, deps, { id, file, fs }) {
     ...stepRuleProblems(dv, plan.steps, plan.solution.uniquename),
   ];
   if (rules.length) {
-    fs.rmSync(file, { force: true });
+    spendPlanFile(file, fs); // nothing was written: a left file only refuses again
     throw new ApplyRefused(['this change breaks a rule every change here follows. Nothing was written:', ...rules.map((r) => `  ${r}`)].join('\n'), 'not_permitted');
   }
   // The level the STEPS need, from their requests and live reads (never the plan's admin_only).
@@ -2510,14 +2510,14 @@ async function applySchema(plan, deps, { id, file, fs }) {
   const grewCounts = [...facts].filter(([s, f]) => typeof s.count === 'number' && (f.count === null || f.count > s.count))
     .map(([s, f]) => `${s.name}: ${rowsText(s.count)} at plan, ${rowsText(f.count)} now`);
   if (grewCounts.length || severity.grew(plan.severity, sevNow)) {
-    fs.rmSync(file, { force: true });
+    spendPlanFile(file, fs); // nothing was written: a left file only refuses again
     throw new ApplyRefused(['this change is more serious than the plan the person was told about. Nothing was written. Make a new plan:', ...grewCounts.map((g) => `  ${g}`)].join('\n'), 'severity_grew');
   }
 
   // A new alternate key over values that already repeat cannot build its index: refused, re-checked here.
   const dupes = plan.steps.filter((s) => stepKind(s) === 'key.create').map((s) => keyDupesText(dv, plan.steps, s)).filter(Boolean);
   if (dupes.length) {
-    fs.rmSync(file, { force: true });
+    spendPlanFile(file, fs); // nothing was written: a left file only refuses again
     throw new ApplyRefused(['the data changed since the plan, so nothing was written:', ...dupes.map((d) => `  ${d}`)].join('\n'), 'snapshot_moved');
   }
 
@@ -2544,7 +2544,7 @@ async function applySchema(plan, deps, { id, file, fs }) {
       if (fp !== s.expect) late.push(`${s.name}: changed while the approval was open`);
     }
     if (late.length) {
-      fs.rmSync(file, { force: true });
+      spendPlanFile(file, fs); // nothing was written: a left file only refuses again
       throw new ApplyRefused(['a choice changed, or could not be re-read, after the approval, so nothing was written. Make a new plan:', ...[...new Set(late)].map((m) => `  ${m}`)].join('\n'), 'snapshot_moved');
     }
   }
@@ -2599,13 +2599,13 @@ async function applySchema(plan, deps, { id, file, fs }) {
     if (r.ok && r.index_status === 'Pending') row.outcome = 'pending (index building)';
     else row.outcome = r.ok ? 'written' : capText(`read-back mismatch: ${r.why}`, OUTCOME_MAX);
   }
-  fs.rmSync(file, { force: true });
+  const planLeft = spendPlanFile(file, fs);
   const written = rows.filter((r) => r.outcome === 'written').length;
   const clean = written === rows.length && (!publish || publish.outcome === 'published');
   const outcome = clean ? 'applied' : 'applied with problems';
   const entry = { ...base, outcome, rows, publish };
   if (stoppedAt !== null) entry.note = 'stopped at the 25-minute limit for one run; run the same job again to finish';
-  return { entry, outcome, person: me, dv, written, rows, left_out: plan.refused };
+  return { plan_left: planLeft, entry, outcome, person: me, dv, written, rows, left_out: plan.refused };
 }
 
 // ---------- revert (CONTRACT.md §10, DESIGN.md §10e) ----------

@@ -24,7 +24,7 @@
 const { whoAmI, accessFor, PlanRefused } = require('./resolve');
 const { resolveAccess, flowWriters, FLOW_WRITER_ROLE } = require('./access');
 const { ApplyRefused } = require('./apply');
-const { planTooOld, STALE_TEXT } = require('./store');
+const { planTooOld, STALE_TEXT, spendPlanFile } = require('./store');
 const { DataverseError } = require('./cli');
 const { GUID } = require('./contract');
 const { atLeast } = require('./levels');
@@ -452,10 +452,10 @@ async function applyRole(plan, deps, { id, file, fs }) {
     }
     return row;
   });
-  fs.rmSync(file, { force: true });
+  const planLeft = spendPlanFile(file, fs);
   const ok = out.filter((r) => r.outcome === 'written').length;
   const outcome = ok === out.length ? 'applied' : 'applied with problems';
-  return { entry: { ...base, outcome, rows: out }, outcome, person: me, dv, written: ok, rows: out, left_out: plan.refused || [] };
+  return { plan_left: planLeft, entry: { ...base, outcome, rows: out }, outcome, person: me, dv, written: ok, rows: out, left_out: plan.refused || [] };
 }
 
 // ---------- revert ----------

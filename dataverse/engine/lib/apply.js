@@ -18,7 +18,7 @@ const { whoAmI, accessFor, same, display } = require('./resolve');
 const { resolveAccess, TOOLKIT_SETS, LOG_TABLES, APP_DEFINITION_SETS } = require('./access');
 const { BIND_VALUE } = require('./contract');
 const { DataverseError, isTimeout } = require('./cli');
-const { loadPlan, planTooOld, STALE_TEXT } = require('./store');
+const { loadPlan, planTooOld, STALE_TEXT, spendPlanFile } = require('./store');
 const { summary, detail, headline } = require('./render');
 const { writeEntry } = require('./log');
 const closedYear = require('./closedyear');
@@ -89,14 +89,35 @@ function recheck(dv, plan, row, fyLock = null) {
   return {};
 }
 
+// A rename the app's own flow makes seconds after a create (pool #6j79CCwWWVFV53Fr, 12/12/26): in the Donor App a flow
+// running as SBRM App Admin renames a CONTACT's solicit-code row to "<Full Name> - No Mail " (trailing space) 1 to 11
+// seconds after create (donor-app-context docs/schema_notes.md; plans 20261204-135812-0723ed4b, 20261204-133648-2d4631df
+// were logged as problems for it). Accepted only for that table, column and form, on a create bound to a contact whose
+// link reads back right; anything else is still a mismatch. Account rows are not renamed by it.
+// The rename is accepted only when what was WRITTEN was itself a No Mail code (1.11.53 C1 review F3): a code written as
+// another kind that reads back in this form is a mismatch. The full name is not compared (the engine does not read the
+// contact, and the flow writes the contact's own full name, middle name included).
+const FLOW_RENAME = { table: 'sbrm_donorsolicitcodes', column: 'sbrm_donorsolicitcodename', bind: 'sbrm_DonorId_contact@odata.bind', form: /^\S.* - No Mail $/, written: /^\S.* - No Mail ?$/ };
+function flowRenamed(plan, row, key, back) {
+  const f = FLOW_RENAME;
+  const link = plan.columns[f.bind];
+  return plan.mode === 'create' && plan.table === f.table && key === f.column && typeof row.body[f.bind] === 'string' && Boolean(link)
+    && typeof row.body[key] === 'string' && f.written.test(row.body[key])
+    && same(back[link.read_key], expectedValue(link, row.body[f.bind])) && typeof back[plan.columns[key].read_key] === 'string'
+    && f.form.test(back[plan.columns[key].read_key]);
+}
+
 function readBack(dv, plan, row, rid, opts) {
   const back = dv.get(`${plan.table}(${rid})?$select=${plan.verify.map((v) => v.read_key).join(',')}`, opts);
   const after = Object.fromEntries(Object.entries(back).filter(([k]) => !k.includes('@')));
+  const renamed = [];
   const bad = Object.keys(row.body).filter((key) => {
     const col = plan.columns[key];
-    return !same(back[col.read_key], expectedValue(col, row.body[key]));
+    if (same(back[col.read_key], expectedValue(col, row.body[key]))) return false;
+    if (flowRenamed(plan, row, key, back)) { renamed.push(col.label); return false; }
+    return true;
   }).map((key) => plan.columns[key].label);
-  return { rid, after, bad };
+  return { rid, after, bad, renamed };
 }
 
 function writeRow(dv, plan, row, etag) {
@@ -186,8 +207,9 @@ function writeOne(dv, plan, row, etag, now, sleep, clock) {
 }
 
 function applyPlan(id, deps) {
-  const { access, connect, confirm, now = new Date(), env = process.env, sleep = defaultSleep, clock = Date.now } = deps;
-  const { record: plan, file, intact } = loadPlan(id, { env });
+  const { access, connect, confirm, now = new Date(), env = process.env, sleep = defaultSleep, clock = Date.now, fs: fsMod = fs } = deps;
+  // `loaded` (pool #6j3P6hpjQpwcCRCr): the dispatcher's own read, whose app and server it checked; one read, never two.
+  const { record: plan, file, intact } = deps.loaded || loadPlan(id, { env });
   if (!intact) throw new ApplyRefused('this plan file was changed after it was made. Make a new plan.', 'plan_tampered');
   if (planTooOld(plan, now, MAX_AGE_MS)) throw new ApplyRefused(STALE_TEXT, 'stale_plan');
   // A delete plan made by an earlier toolkit (1.10.x) within the last day: records are never deleted now.
@@ -248,18 +270,18 @@ function applyPlan(id, deps) {
     view.severity = severity.assess({ count: view.rows.length, noun: plan.severity.noun, lasting: plan.severity.lasting, irreversible: plan.severity.irreversible, unproven: plan.severity.unproven }, { warnRows: plan.severity.warn_rows });
     if (severity.grew(plan.severity, view.severity)) throw new ApplyRefused('this change is bigger or more serious now than when it was planned. Make a new plan.', 'severity_grew');
   }
-  return finishApply({ plan, view, standing, moved, me, dv, confirm, now, file, sleep, clock, fyLock });
+  return finishApply({ plan, view, standing, moved, me, dv, confirm, now, file, sleep, clock, fyLock, fsMod });
 }
 
 // Steps 2 and 3: the approval, then write, read back, log, consume.
-function finishApply({ plan, view, standing, moved, me, dv, confirm, now, file, sleep = defaultSleep, clock = Date.now, fyLock = null }) {
+function finishApply({ plan, view, standing, moved, me, dv, confirm, now, file, sleep = defaultSleep, clock = Date.now, fyLock = null, fsMod = fs }) {
   const base = {
     time: now.toISOString(), plan_id: plan.id, person: me, env: plan.env, app: plan.app, table: plan.table,
     mode: plan.mode, source: plan.source, reason: plan.reason, approval: 'prompt', left_out: view.refused,
     reverts_plan_id: plan.reverts_plan_id || null, // a revert's log row names the plan it undoes (§10)
   };
   if (!standing.length) {
-    fs.rmSync(file, { force: true });
+    spendPlanFile(file, fsMod); // nothing was written: a left file only refuses again
     throw new ApplyRefused(['every row changed since the plan, nothing to write:', ...moved.map((m) => `  ${m.name}: ${m.why}`)].join('\n'), 'every_row_moved');
   }
 
@@ -296,14 +318,15 @@ function finishApply({ plan, view, standing, moved, me, dv, confirm, now, file, 
       out.outcome = outcome;
       if (rid) out.id = rid;
     }
-    if (note) out.note = note;
+    const renamedNote = w && w.renamed && w.renamed.length ? `${w.renamed.join(', ')} reads back as the app's own flow renames it seconds after a create, not as written` : null;
+    if (note || renamedNote) out.note = [note, renamedNote].filter(Boolean).join('; ');
     rows.push(out);
   }
-  fs.rmSync(file, { force: true });
+  const planLeft = spendPlanFile(file, fsMod);
   const written = rows.filter((r) => r.outcome === 'written').length;
   const entry = { ...base, headline: headline(view), outcome: written === rows.length ? 'applied' : 'applied with problems', rows };
   const logged = writeEntry(entry, dv);
-  return { outcome: entry.outcome, written, failed: rows.length - written, left_out: view.refused, logged, rows, person: me };
+  return { plan_left: planLeft, outcome: entry.outcome, written, failed: rows.length - written, left_out: view.refused, logged, rows, person: me };
 }
 
-module.exports = { applyPlan, ApplyRefused, recheck, expectedValue };
+module.exports = { applyPlan, ApplyRefused, recheck, expectedValue, readBack };

@@ -20,7 +20,7 @@
 const { whoAmI, accessFor, PlanRefused } = require('./resolve');
 const { resolveAccess } = require('./access');
 const { ApplyRefused } = require('./apply');
-const { planTooOld, STALE_TEXT } = require('./store');
+const { planTooOld, STALE_TEXT, spendPlanFile } = require('./store');
 const { DataverseError } = require('./cli');
 const { GUID } = require('./contract');
 const { atLeast } = require('./levels');
@@ -338,10 +338,10 @@ async function applyAppUser(plan, deps, { id, file, fs }) {
       }
     } catch { /* leave after as it is */ }
   }
-  fs.rmSync(file, { force: true });
+  const planLeft = spendPlanFile(file, fs);
   const ok = row.outcome === 'written' ? 1 : 0;
   const outcome = ok ? 'applied' : 'applied with problems';
-  return { entry: { ...base, outcome, rows: [row] }, outcome, person: me, dv, written: ok, rows: [row], left_out: [] };
+  return { plan_left: planLeft, entry: { ...base, outcome, rows: [row] }, outcome, person: me, dv, written: ok, rows: [row], left_out: [] };
 }
 
 // ---------- revert ----------

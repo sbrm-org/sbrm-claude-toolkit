@@ -27,7 +27,7 @@
 const { whoAmI, accessFor, PlanRefused } = require('./resolve');
 const { resolveAccess } = require('./access');
 const { ApplyRefused } = require('./apply');
-const { planTooOld, STALE_TEXT } = require('./store');
+const { planTooOld, STALE_TEXT, spendPlanFile } = require('./store');
 const { DataverseError } = require('./cli');
 const { GUID } = require('./contract');
 const { atLeast } = require('./levels');
@@ -573,10 +573,10 @@ async function applyDupeRule(plan, deps, { id, file, fs }) {
     if (row.after && !row.after.published) row.outcome += '. The rule is UNPUBLISHED now: nobody gets its duplicate warning until it is fixed (revert puts the before back)';
     else if (!row.after && row.steps.includes('unpublished')) row.outcome += '. The rule was UNPUBLISHED and could not be read back: read it, then turn it back on with mode "on" (revert needs a read-back)';
   }
-  fs.rmSync(file, { force: true });
+  const planLeft = spendPlanFile(file, fs);
   const ok = /^written/.test(row.outcome);
   const outcome = ok ? 'applied' : 'applied with problems';
-  return { entry: { ...base, outcome, rows: [row] }, outcome, person: me, dv, written: ok ? 1 : 0, rows: [row], left_out: [] };
+  return { plan_left: planLeft, entry: { ...base, outcome, rows: [row] }, outcome, person: me, dv, written: ok ? 1 : 0, rows: [row], left_out: [] };
 }
 
 // ---------- revert ----------

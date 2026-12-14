@@ -22,7 +22,7 @@
 const { whoAmI, accessFor, PlanRefused } = require('./resolve');
 const { resolveAccess } = require('./access');
 const { ApplyRefused } = require('./apply');
-const { planTooOld, STALE_TEXT } = require('./store');
+const { planTooOld, STALE_TEXT, spendPlanFile } = require('./store');
 const { DataverseError } = require('./cli');
 const { GUID } = require('./contract');
 const { atLeast } = require('./levels');
@@ -344,10 +344,10 @@ async function applySetting(plan, deps, { id, file, fs }) {
     else row.outcome = `failed: ${e.message}`;
     try { const rb = readValueRow(dv, s.value_id); row.after = rb ? { value: rb.value === undefined ? null : rb.value } : null; } catch { row.after = null; }
   }
-  fs.rmSync(file, { force: true });
+  const planLeft = spendPlanFile(file, fs);
   const ok = row.outcome === 'written';
   const outcome = ok ? 'applied' : 'applied with problems';
-  return { entry: { ...base, outcome, rows: [row] }, outcome, person: me, dv, written: ok ? 1 : 0, rows: [row], left_out: [] };
+  return { plan_left: planLeft, entry: { ...base, outcome, rows: [row] }, outcome, person: me, dv, written: ok ? 1 : 0, rows: [row], left_out: [] };
 }
 
 // ---------- revert ----------

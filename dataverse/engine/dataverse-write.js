@@ -386,6 +386,7 @@ async function applyMergeCmd(run, deps, id, record, file) {
     ? `\nLogged in Dataverse: Dataverse Write Log row "${logged.key}"${record.kind === 'merge' ? ' (both records in full as they were, and every moved record)' : ` (undoes plan ${record.reverts_plan_id})`}.`
     : `\nNOT logged in Dataverse yet (${logged.error || 'unknown error'}). The row is parked on this machine and retried at the next apply here.`);
   console.log(`Local copy: ${logged.local}\n`);
+  { const pl = planLeftLine(res); if (pl) console.log(`${pl}\n`); }
   if (!logged.rowOk) events.record(run, { kind: 'parked', code: 'parked', headline: `Write Log row for merge plan ${id} could not be written: ${logged.error || 'unknown error'}` });
   return res.outcome === 'applied' ? 0 : 1;
 }
@@ -409,6 +410,7 @@ async function applyAppCmd(run, deps, id, record, file, app) {
     ? `\nLogged in Dataverse: Dataverse Write Log row "${logged.key}"${record.reverts_plan_id ? ` (undoes plan ${record.reverts_plan_id})` : ''}.`
     : `\nNOT logged in Dataverse yet (${logged.error || 'unknown error'}). The row is parked on this machine and retried at the next apply here.`);
   console.log(`Local copy: ${logged.local}\n`);
+  { const pl = planLeftLine(res); if (pl) console.log(`${pl}\n`); }
   if (!logged.rowOk) events.record(run, { kind: 'parked', code: 'parked', headline: `Write Log row for plan ${id} could not be written: ${logged.error || 'unknown error'}` });
   return res.outcome === 'applied' ? 0 : 1;
 }
@@ -428,11 +430,18 @@ function readLocal(id) {
 function locate(run, deps, id, envs) {
   const local = readLocal(id);
   if (local && envs[local.env]) return { env: local.env, local };
+  // A refused row (duplicate key, entry naming another plan, wrong creator) is kept and reported when no env has a good
+  // entry (1.11.53 review round 3 F1): swallowing it told the person no applied entry existed, hiding the row.
+  let refused = null;
   for (const env of Object.keys(envs)) {
     let entry = null;
-    try { entry = findEntry(connect(run, deps, 'read', envs[env].host), id); } catch { entry = null; }
+    try { entry = findEntry(connect(run, deps, 'read', envs[env].host), id); } catch (e) {
+      if (e instanceof PlanRefused && !refused) refused = e;
+      entry = null;
+    }
     if (entry) return { env, entry };
   }
+  if (refused) throw refused;
   return null;
 }
 
@@ -540,7 +549,9 @@ function applyAny(run, deps, id) {
     if (!intact) throw new ApplyRefused('this plan file was changed after it was made. Make a new plan.', 'plan_tampered');
     return applyAppCmd(run, deps, id, record, file, app);
   }
-  const res = applyPlan(id, { access, connect: (host) => connect(run, deps, 'write', host), confirm: deps.confirm });
+  // The record applied is the one read above, whose app and server were just checked (pool #6j3P6hpjQpwcCRCr, the
+  // 1.11.39 F1 sibling): applyPlan reading the file again could apply a copy whose server was never checked.
+  const res = applyPlan(id, { access, connect: (host) => connect(run, deps, 'write', host), confirm: deps.confirm, loaded: { record, intact, file } });
   // A delete apply is async (its linked-record re-check reads in parallel); everything else is not.
   return res && typeof res.then === 'function' ? res.then((r) => reportApply(run, id, r)) : reportApply(run, id, res);
 }
@@ -597,6 +608,11 @@ function reportGuardDown(run) {
   }
 }
 
+// A plan file left behind after a write (store.spendPlanFile): the write and its log stand; say so plainly.
+function planLeftLine(r) {
+  return r && r.plan_left ? `WARNING: ${r.plan_left}` : '';
+}
+
 function reportApply(run, id, res) {
   run.person = res.person || run.person;
   run.wroteLog = true; // the Write Log entry is this outcome's record (applied, with problems, or cancelled)
@@ -611,6 +627,7 @@ function reportApply(run, id, res) {
     : `\nNOT logged in Dataverse yet (${res.logged.error || 'unknown error'}). The row is parked on this machine and retried at the next apply here.`);
   if (res.logged.flushed) console.log(`Also landed ${res.logged.flushed} earlier parked log row(s).`);
   console.log(`Local copy: ${res.logged.local}\n`);
+  { const pl = planLeftLine(res); if (pl) console.log(`${pl}\n`); }
   if (!res.logged.rowOk) {
     events.record(run, { kind: 'parked', code: 'parked', headline: `Write Log row for plan ${id} could not be written: ${res.logged.error || 'unknown error'}` });
   }
@@ -1433,4 +1450,4 @@ if (require.main === module) {
     });
 }
 
-module.exports = { main: runCli, runCli, runBatch, Refusal, lastRun: null };
+module.exports = { main: runCli, runCli, runBatch, Refusal, planLeftLine, lastRun: null };

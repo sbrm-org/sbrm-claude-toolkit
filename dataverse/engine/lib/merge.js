@@ -28,7 +28,7 @@ const severity = require('./severity');
 const { loadTable, label } = require('./meta');
 const { GUID } = require('./contract');
 const { ApplyRefused } = require('./apply');
-const { planTooOld, STALE_TEXT } = require('./store');
+const { planTooOld, STALE_TEXT, spendPlanFile } = require('./store');
 const closedYear = require('./closedyear');
 
 const CONTRACT = 'sbrm-dv-job/1';
@@ -492,7 +492,7 @@ async function applyMerge(plan, deps, { id, file, fs }) {
   }
   const view = { ...plan, pairs: standing, refused: [...plan.refused, ...moved] };
   if (!standing.length) {
-    fs.rmSync(file, { force: true });
+    spendPlanFile(file, fs); // nothing was written: a left file only refuses again
     throw new ApplyRefused(['every pair changed since the plan, nothing to merge:', ...moved.map((m) => `  ${m.name}: ${m.why}`)].join('\n'), 'every_row_moved');
   }
   if (plan.severity) {
@@ -528,9 +528,9 @@ async function applyMerge(plan, deps, { id, file, fs }) {
     }
     rows.push(out);
   }
-  fs.rmSync(file, { force: true });
+  const planLeft = spendPlanFile(file, fs);
   const written = rows.filter((r) => r.outcome === 'written').length;
-  return { entry: { ...base, outcome: written === rows.length ? 'applied' : 'applied with problems', rows }, outcome: written === rows.length ? 'applied' : 'applied with problems', person: me, dv, written, rows, left_out: view.refused };
+  return { plan_left: planLeft, entry: { ...base, outcome: written === rows.length ? 'applied' : 'applied with problems', rows }, outcome: written === rows.length ? 'applied' : 'applied with problems', person: me, dv, written, rows, left_out: view.refused };
 }
 
 // ---------- undo (the rebuild, DESIGN.md §8c + §8f) ----------
@@ -706,7 +706,7 @@ async function applyUnmerge(plan, deps, { id, file, fs }) {
     }
   }
   if (!steps.length) {
-    fs.rmSync(file, { force: true });
+    spendPlanFile(file, fs); // nothing was written: a left file only refuses again
     throw new ApplyRefused(['everything changed since the plan, nothing to undo:', ...leftOut.map((m) => `  ${m.name}: ${m.why}`)].join('\n'), 'every_row_moved');
   }
   const view = { ...plan, refused: [...plan.refused, ...leftOut] };
@@ -737,10 +737,10 @@ async function applyUnmerge(plan, deps, { id, file, fs }) {
     }
     rows.push(out);
   }
-  fs.rmSync(file, { force: true });
+  const planLeft = spendPlanFile(file, fs);
   const written = rows.filter((r) => r.outcome === 'written').length;
   const outcome = written === rows.length ? 'applied' : 'applied with problems';
-  return { entry: { ...base, outcome, rows }, outcome, person: me, dv, written, rows, left_out: view.refused };
+  return { plan_left: planLeft, entry: { ...base, outcome, rows }, outcome, person: me, dv, written, rows, left_out: view.refused };
 }
 
 module.exports = {
