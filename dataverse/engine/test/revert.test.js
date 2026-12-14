@@ -368,7 +368,7 @@ test('past the most parts allowed, the row keeps ids and outcomes only, and undo
   const texts = fitRows(entry, undefined, { maxParts: 1 });
   assert.equal(texts.length, 1);
   const dv = fakeDv();
-  dv.data[LOG] = { 'dddddddd-0000-0000-0000-000000000099': { sbrm_planid: entry.plan_id, sbrm_entry: texts[0] } };
+  dv.data[LOG] = { 'dddddddd-0000-0000-0000-000000000099': { sbrm_planid: entry.plan_id, sbrm_entry: texts[0], _createdby_value: IDS.me, createdon: entry.time } };
   const got = findEntry(dv, entry.plan_id);
   assert.equal(got.log_trimmed, 'rows');
   assert.throws(() => planRevert(dv, got, { envs: ENVS, access: ACCESS }), (e) => e instanceof PlanRefused && /too large .* local log/.test(e.message + e.reasons.join(' ')));
@@ -447,4 +447,96 @@ test('the revert module cannot write: it never imports the write connection', ()
   const src = fs.readFileSync(path.join(__dirname, '..', 'lib', 'revert.js'), 'utf8');
   assert.ok(!/require\(['"]\.\/write['"]\)/.test(src));
   assert.ok(!/require\(['"]\.\/apply['"]\)/.test(src));
+});
+
+// Pool #6j4f678wvGpHWGpJ (12/12/26; blind review 11/23 round-2 F1): staff hold Create on the Write Log, so an undo
+// plans only from a row Dataverse stamped as created by the person the entry names, and not before the entry's time.
+test('a Write Log row not created by the person its entry names, or created before its time, is not undone from', () => {
+  const OTHER = '77777777-7777-7777-7777-777777777777';
+  const fresh = () => {
+    const dv = fakeDv();
+    const { id } = applied({ mode: 'update', rows: [{ name: 'Jane Example', id: IDS.jane, body: { address1_city: 'Santa Barbara' } }] }, dv);
+    const row = Object.values(dv.data[LOG]).find((r) => r.sbrm_planid === id);
+    return { dv, id, row };
+  };
+  let { dv, id, row } = fresh();
+  const paths = [];
+  const get = dv.get.bind(dv);
+  dv.get = (p, o) => { paths.push(p); return get(p, o); };
+  assert.equal(findEntry(dv, id).plan_id, id, 'the engine\'s own row is undone from');
+  // The creator and time must be SELECTED: Dataverse returns only the columns asked for (this fake returns them all).
+  const sel = (p) => (/^sbrm_dataversewritelogs\?\$select=([^&]*)&/.exec(p) || [])[1] || '';
+  assert.ok(paths.some((p) => sel(p).split(',').includes('createdon') && sel(p).split(',').includes('_createdby_value')), `the read selects createdon and _createdby_value: ${paths.join(' | ')}`);
+  row._createdby_value = OTHER; // typed in by someone else, naming this person
+  assert.throws(() => findEntry(dv, id), (e) => e instanceof PlanRefused && e.code === 'nothing_to_undo' && /not created by the person its entry names/.test(e.message));
+  ({ dv, id, row } = fresh());
+  delete row._createdby_value;
+  assert.throws(() => findEntry(dv, id), /not created by the person its entry names/);
+  ({ dv, id, row } = fresh());
+  const entry = JSON.parse(/```json\n([\s\S]*?)\n```/.exec(row.sbrm_entry)[1]);
+  row.sbrm_entry = row.sbrm_entry.replace(`"systemuserid": "${entry.person.systemuserid}"`, '"systemuserid": ""');
+  assert.throws(() => findEntry(dv, id), /not created by the person its entry names/, 'an entry naming no account');
+  delete row._createdby_value;
+  assert.throws(() => findEntry(dv, id), /not created by the person its entry names/, 'no account on either side is not a match');
+  ({ dv, id, row } = fresh());
+  row.createdon = new Date(Date.parse(row.createdon) - 60 * 60 * 1000).toISOString();
+  assert.throws(() => findEntry(dv, id), /created before the time its entry gives/);
+  ({ dv, id, row } = fresh());
+  row.createdon = new Date(Date.parse(row.createdon) - 5 * 60 * 1000).toISOString(); // clock skew
+  assert.equal(findEntry(dv, id).plan_id, id, 'five minutes of skew is allowed');
+  ({ dv, id, row } = fresh());
+  row.createdon = new Date(Date.parse(row.createdon) + 6 * 24 * 60 * 60 * 1000).toISOString(); // parked, landed later
+  assert.equal(findEntry(dv, id).plan_id, id, 'a parked row that landed days later is still the engine\'s');
+  ({ dv, id, row } = fresh());
+  row.createdon = null;
+  assert.throws(() => findEntry(dv, id), /created before the time its entry gives/, 'no creation time');
+});
+
+// 1.11.53 C1 review F4: the row read must be the only one carrying that plan id, and an unsplit row's entry must name
+// that plan (measured 12/14/26 over all five apps: no duplicate keys, no unsplit row naming another plan).
+test('a plan id carried by two Write Log rows, or a row whose entry names another plan, is not undone from', () => {
+  let dv = fakeDv();
+  let { id } = applied({ mode: 'update', rows: [{ name: 'Jane Example', id: IDS.jane, body: { address1_city: 'Santa Barbara' } }] }, dv);
+  const paths = [];
+  const get = dv.get.bind(dv);
+  dv.get = (p, o) => { paths.push(p); return get(p, o); };
+  assert.equal(findEntry(dv, id).plan_id, id);
+  assert.ok(paths.some((p) => /\$top=2(&|$)/.test(p)), `the read asks for two rows, so a second is seen: ${paths.join(' | ')}`);
+  const row = Object.values(dv.data[LOG]).find((r) => r.sbrm_planid === id);
+  dv.data[LOG]['dddddddd-0000-0000-0000-0000000000f4'] = { ...row };
+  assert.throws(() => findEntry(dv, id), (e) => e instanceof PlanRefused && e.code === 'nothing_to_undo' && /more than one Write Log row/.test(e.message));
+  dv = fakeDv();
+  ({ id } = applied({ mode: 'update', rows: [{ name: 'Jane Example', id: IDS.jane, body: { address1_city: 'Goleta' } }] }, dv));
+  const other = Object.values(dv.data[LOG]).find((r) => r.sbrm_planid === id);
+  other.sbrm_planid = `${id}x`; // the entry inside still names the original plan
+  assert.throws(() => findEntry(dv, `${id}x`), (e) => e instanceof PlanRefused && e.code === 'nothing_to_undo' && /names another plan/.test(e.message));
+});
+
+// 1.11.53 C1 review round 2 F1: the round-1 F4 check (the entry names the plan asked for) covered only unsplit rows. A split
+// entry's rows re-keyed to another plan id, creator unchanged, were undone as the plan they were filed under.
+test('a split entry whose rows were re-keyed to another plan id is not undone from', () => {
+  const dv = fakeDv();
+  const big = 'y'.repeat(1100000);
+  applied({ mode: 'update', rows: [{ name: 'Jane Example', id: IDS.jane, body: { address1_line1: big } }] }, dv);
+  const { id: orig } = applied({ mode: 'update', rows: [{ name: 'Jane Example', id: IDS.jane, body: { address1_line1: '1 New St' } }] }, dv);
+  const rows = Object.values(dv.data[LOG]).filter((r) => r.sbrm_planid === orig || r.sbrm_planid.startsWith(`${orig}-p`));
+  assert.ok(rows.length > 1, 'the entry is split');
+  for (const r of rows) r.sbrm_planid = r.sbrm_planid.replace(orig, `${orig}x`);
+  assert.throws(() => findEntry(dv, `${orig}x`), (e) => e instanceof PlanRefused && e.code === 'nothing_to_undo' && /names another plan/.test(e.message));
+  // Each part's wrapper rewritten to name the new key too: only the reassembled entry still names the original plan.
+  for (const r of rows) {
+    r.sbrm_entry = r.sbrm_entry.replace(/```json\n([\s\S]*?)\n```/, (_, j) => `\`\`\`json\n${JSON.stringify({ ...JSON.parse(j), plan_id: `${orig}x` })}\n\`\`\``);
+  }
+  assert.throws(() => findEntry(dv, `${orig}x`), (e) => e instanceof PlanRefused && e.code === 'nothing_to_undo' && /names another plan/.test(e.message), 'the reassembled entry is checked too');
+});
+
+test('every part of a split entry must be created by the person the entry names', () => {
+  const dv = fakeDv();
+  const big = 'y'.repeat(1100000);
+  applied({ mode: 'update', rows: [{ name: 'Jane Example', id: IDS.jane, body: { address1_line1: big } }] }, dv);
+  const { id: orig } = applied({ mode: 'update', rows: [{ name: 'Jane Example', id: IDS.jane, body: { address1_line1: '1 New St' } }] }, dv);
+  assert.equal(findEntry(dv, orig).plan_id, orig);
+  const part2 = Object.values(dv.data[LOG]).find((r) => r.sbrm_planid === `${orig}-p2`);
+  part2._createdby_value = '77777777-7777-7777-7777-777777777777';
+  assert.throws(() => findEntry(dv, orig), /not created by the person its entry names/);
 });

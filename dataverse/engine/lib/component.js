@@ -30,7 +30,7 @@ const crypto = require('crypto');
 const { whoAmI, accessFor, PlanRefused } = require('./resolve');
 const { resolveAccess, serviceAccounts, flowWriters, isDevCopy, flowWriterRoles, flowWriterRoleProblem, roleLabel, TOOLKIT_SETS } = require('./access');
 const { ApplyRefused } = require('./apply');
-const { canonical, planTooOld, STALE_TEXT } = require('./store');
+const { canonical, planTooOld, STALE_TEXT, spendPlanFile } = require('./store');
 const { entryText } = require('./log');
 const { DataverseError, isTimeout } = require('./cli');
 const { GUID } = require('./contract');
@@ -3177,7 +3177,7 @@ async function applyComponent(plan, deps, { id, file, fs }) {
     else if (!wrote && solutionSent) row.notes.push(`the solution '${plan.solution.name}' (${plan.solution.uniquename}) was sent and may exist; look for it in the maker portal before planning again`);
     try { row.after = wrote ? stateOf(readComponent(dv, set, rid)) : stateOf(live); } catch { row.after = null; }
   }
-  fs.rmSync(file, { force: true });
+  const planLeft = spendPlanFile(file, fs);
   // Words apply adds are bounded (C2 review 11/30 round 5 F1: a 12,000-character error kept whole in a note pushed an
   // admitted entry over one Write Log row, which then dropped its before-state). With these caps the plan's
   // ENTRY_HEADROOM always covers them: never more than NOTE_CAP characters a note, NOTES_MAX notes, OUTCOME_CAP an outcome.
@@ -3201,7 +3201,7 @@ async function applyComponent(plan, deps, { id, file, fs }) {
     row.after = { ...afterRest, definition_hash: h, definition_cut: 'the after definition did not fit one Write Log row beside the before definition; its hash is kept, and the definition itself is in Dataverse' };
     row.notes = [...row.notes, 'the after definition was left out of this log entry (its hash is kept) so the before definition, the restore point, fits'];
   }
-  return { entry: { ...base, outcome, rows: [row] }, outcome, person: me, dv, written: ok ? 1 : 0, rows: [row], left_out: [] };
+  return { plan_left: planLeft, entry: { ...base, outcome, rows: [row] }, outcome, person: me, dv, written: ok ? 1 : 0, rows: [row], left_out: [] };
 
   // Publish (views, forms, sitemaps, web resources, dashboards), then the read-back. Hoisted; runs inside the try above.
   // WHAT is published is worked out here from the set and the live table, never taken from the plan file (1.11.30 review

@@ -42,7 +42,8 @@ function withToolkitTables(dv, access, env) {
     return get(p, o);
   };
   dv.create = (set, body, opts) => {
-    if (set === 'sbrm_dataversewritelogs') { logs.push(body); return {}; }
+    // Stamped as Dataverse does (createdby = the signed-in person; an undo checks it, pool #6j4f678wvGpHWGpJ).
+    if (set === 'sbrm_dataversewritelogs') { logs.push({ ...body, _createdby_value: get('WhoAmI').UserId, createdon: new Date().toISOString() }); return {}; }
     return create(set, body, opts);
   };
   dv.logs = logs;

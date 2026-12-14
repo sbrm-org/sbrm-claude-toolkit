@@ -3,6 +3,97 @@
 One line per release from 1.11.5. Earlier releases are described in their pull requests and squash commits
 (`git log -- dataverse hooks`).
 
+- **1.11.53** (2026-12-14: the pooled fixes, staged 2026-12-12)
+  - **A plan file that cannot be removed after a write no longer hides the write** (1.11.51 C1 review F1, pool
+    `#6j7vQgw2p7j4VHJr`). Every apply path removed its plan file with `fs.rmSync(file, { force: true })` after the
+    write and outside its try/catch; `force` silences only a missing file, so a locked or read-only plans folder
+    (EACCES, EPERM, EBUSY) threw after a completed write: no Write Log row, and the CLI said "Nothing was written". All
+    25 removals in the ten apply modules now go through `store.spendPlanFile`, which never throws: the 16 after a
+    write hand back a note (`plan_left`), and the rows, merge and app report paths print it as a WARNING naming the file
+    to delete by hand and not to apply again. The warning says only that this apply has already run (its result is
+    printed above it): it never claims the change was written or logged, since a row may have failed or its Write Log
+    row parked (release review F2). The 9 on refusal paths (before any write) only call it. The rows path
+    takes `deps.fs`, so a test can force the failure. `test/plan_file_removal.test.js` (7); mutation pass 15 mutants.
+  - **A role removal's "also given by other roles" read is fast enough to use** (pool `#6j86r2GV4MwFjMHJ`). It read
+    every role copy and its holders once per privilege, one CLI call each: the undo of the 14-privilege Case Management
+    add (12/8/26) ran past 10 minutes. Now one memo per plan (and per apply-time re-read) reads each role and each
+    root's holders once, and a prefetch reads every privilege's rows, the role rows they name and every root's copies
+    in one read per 20 ids (`a or b`). A batched answer that pages falls back to one read per privilege. Measured live
+    in HGS 12/12/26 on that undo: over 600 s before, 111 s with the memo, 59 s with the prefetch (106 GETs down to 60),
+    and the plan's "still given by other roles" block reads byte for byte as before. The per-root holder reads (36 of
+    the 60) are the next lever. Tests in `securityrole_remove.test.js` count the fake's calls; mutation pass 12 mutants.
+  - **A rows apply writes the record whose app and server were checked** (pool `#6j3P6hpjQpwcCRCr`, the 1.11.39 F1
+    sibling). The dispatcher read the plan file and checked its app and server against the toolkit's list, then the
+    rows apply read the file again and wrote that copy, whose server was never checked. Now the rows apply takes the
+    dispatcher's record (`loaded`), one read. New case in `dispatch_single_read.test.js` (the list moves the server
+    after the plan; before the fix the signed original was written to the old server); mutation pass 3 mutants.
+  - **Taking privileges off a role, or giving them back, checks everything again after the Yes** (pool
+    `#6j86qx78rRx5P9QJ`, the add's 1.11.52 review F1 fix carried over). It re-read only the role's privileges, so a
+    person or team member added while the prompt waited lost (or kept) access nobody approved seeing. Now, after the
+    Yes: who holds the role, each holding team's members by account (read just before the prompt and compared), the
+    role's business unit and, for a removal, each privilege against the table's live metadata; any change refuses as
+    `snapshot_moved` with nothing written. The business unit is also checked against the plan before the prompt, and a
+    removal plan must carry one, as an add's and a restore's do (a plan without it no longer skips the check; release
+    review F6). Not
+    re-read: the other roles giving each privilege (the slow read; it does not change what is written). ⚠ What this
+    covers in practice: from the command line the person's Yes is Claude Code's prompt, given BEFORE the engine starts
+    (the engine only spends the guard's ticket), so "after the Yes" is moments after the first read; the window that
+    matters is plan to apply. There, holders and the business unit are compared with the plan, but a team's members are
+    not, because a removal's plan and prompt name the teams, not their members (the add's plan carries them). Carrying
+    members in a removal plan is a plan-shape change left for a later release. 4 tests in
+    `securityrole_remove.test.js`; mutation pass 9 mutants.
+  - **A role removal's prompt names the other roles per privilege when they differ** (pool `#6j4f9FMR4fFQG6fJ`). The
+    "Ends access" (and an undo's "Gives access") line listed every other role giving ANY of the privileges as one
+    list, so a role giving only one of two read as if its holders kept both (live HGS 11/23). Now privileges with the
+    same other roles share a clause ("create on a and read on b: also given by X; write on c: no other role gives
+    it"), and one list stays when they all match. The part keeps to 420 characters (three roles a clause, then one,
+    then as many clauses as fit and "the other roles for N more privileges: see the plan's details"); the single list
+    keeps to it too (five roles, then three, then one, the rest counted; release review F1). On a removal of
+    a few privileges the whole line fits the guard's 900-character prompt; on a large one the cut falls before this
+    part anyway (measured on the live 14-privilege Case Management undo: it would start near character 1,180, as it
+    did before this change), so that prompt shows what is lost and the other roles stay in the plan's details. 4 tests
+    in `securityrole_remove.test.js` (one existing expectation was the misleading line and changed); mutation pass 9
+    mutants.
+  - **An undo from the Write Log plans only from a row the engine wrote** (pool `#6j4f678wvGpHWGpJ`, blind review 11/23
+    round-2 F1). Staff hold Create on the Write Log, and an undo trusted the row's entry as data alone. Now every row of
+    the entry (each part of a split one too) must be created, as Dataverse stamps it, by the person the entry names, and
+    not before the entry's time (10 minutes of clock skew); otherwise "nothing to undo". The key must be on one row only
+    (two rows carrying it refuse), and the entry must name that plan, split or not (release review F4, and round 2 F1
+    for a split entry: its first part and the reassembled entry are both checked; measured 12/14/26 over all five
+    apps, 1,573 rows: no duplicate keys, no unsplit row naming another plan, and no split entry at all). An undo with
+    no environment named now says why a row was refused (round 3 F1): the search across the apps swallowed every
+    refusal and said "no applied entry for plan X", hiding the row; now, when no app has a good entry, the first
+    refusal is what the person sees. New case in `cli.test.js`. Unchanged: a plan with NO Write Log row is still undone from
+    the person's own local log on their computer, as before (so a parked row can be undone), which this check does not
+    cover (release review F5). No upper bound: a parked row
+    lands at a later apply. Measured over the 1,504 live Write Log rows in the five apps on 12/12/26: no row an undo
+    can be asked for would be refused (the only creator mismatches are imported-history rows, whose `legacy-` ids the
+    undo has always refused as not a plan id; none created early; rows land up to 37 minutes after their entry, one
+    parked row 6 days). ⚠ What it does not stop: a person who types a row naming THEMSELVES. 4 tests in
+    `revert.test.js` (with a check that the read selects the two columns, since the fake returns every column);
+    mutation passes 11 + 7 mutants. Not covered, by measurement: an engine row edited in place after it was created
+    (only System Administrators and service app users hold Write on the Write Log, and they can change any record
+    directly; no row in the five apps has ever been modified after creation, 12/14/26; round 3 F2).
+  - **Tests only: the fiscal-year lock is held at the setting kind, and the skipped 1.11.49 mutation pass is run** (pool
+    `#6j7qf52xrXPQ95mJ`). The lock rule was tested inside `lib/closedyear.js`, but nothing failed if the setting kind
+    stopped calling it. Two wiring tests in `setting.test.js`: at plan, a typed date, a stale moment and a history edit
+    are refused and a fresh lock and a clean reopen pass; at apply, a lock gone stale since the plan and a plan
+    carrying a typed date write nothing, and the good lock and reopen are written. The pass (21 mutants over the two
+    call sites, `changeProblem` and `parse`) first killed 13: six rules had no test (a lock dated ahead, a lock adding
+    two entries, a lock or a reopen moving an earlier entry, closed_through off Sep 30). Tests added in
+    `closedyear.test.js`; now 19 of 21, the two left equivalent by design (noted in `mutate_fylock.js`). No code change.
+  - **A contact's new No Mail code is no longer logged as a problem when the Donor App's flow renames it** (pool
+    `#6j79CCwWWVFV53Fr`). A flow running as SBRM App Admin renames a contact's solicit-code row to "<Full Name> - No
+    Mail " (trailing space) seconds after it is created, and the read-back reported that as a mismatch (12/4 plans
+    20261204-135812-0723ed4b and 20261204-133648-2d4631df). The read-back now accepts exactly that: a create on
+    `sbrm_donorsolicitcodes` bound to a contact whose link reads back right, the name column, that form, and a name
+    WRITTEN as a No Mail code ("... - No Mail", release review F3); the row's note says so. An account row, an update,
+    another table or column, another form, or another kind of code written is still a mismatch. The full name itself
+    is not compared (the engine does not read the contact; the flow writes the contact's own name, middle name included). The card's
+    second claim, that the mismatch stopped the remaining rows, does not match the code (each row is written and read
+    back on its own, and a multi-plan apply runs every plan); the 12/4 log agrees: Ingram's code already existed. `test/flow_rename.test.js` (4); mutation
+    pass 9 mutants.
+
 - **1.11.52** (2026-12-08: giving privileges to an existing SBRM security role)
   `kind: "securityrole"` takes a third action, `add` (`role` + `add: [{table, access, depth}]`), the mirror of
   `remove` (1.11.43), so a role edit goes through the approval prompt and lands in the Write Log instead of the admin

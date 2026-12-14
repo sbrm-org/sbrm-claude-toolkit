@@ -21,7 +21,7 @@
 const { whoAmI, accessFor, PlanRefused } = require('./resolve');
 const { resolveAccess } = require('./access');
 const { ApplyRefused } = require('./apply');
-const { planTooOld, STALE_TEXT } = require('./store');
+const { planTooOld, STALE_TEXT, spendPlanFile } = require('./store');
 const { GUID } = require('./contract');
 const { isTimeout, DataverseError } = require('./cli');
 const { atLeast } = require('./levels');
@@ -417,10 +417,10 @@ function applyHide(plan, dv, me, acc, { id, file, fs, confirm, now }) {
     row.changes = [{ label: 'Command bar', old_text: `${stepText(s)}: shown`, new_text: row.outcome === 'written' ? 'hidden' : row.outcome }];
     if (row.outcome === 'written') row.notes.push('The row reads hidden. Open the app and look; no publish is needed, but a page that already had the list open can show the old bar for a few minutes.');
   }
-  fs.rmSync(file, { force: true });
+  const planLeft = spendPlanFile(file, fs);
   const ok = rows.filter((r) => r.outcome === 'written').length;
   const outcome = ok === rows.length ? 'applied' : 'applied with problems';
-  return { entry: { ...base, outcome, rows }, outcome, person: me, dv, written: ok, rows, left_out: [] };
+  return { plan_left: planLeft, entry: { ...base, outcome, rows }, outcome, person: me, dv, written: ok, rows, left_out: [] };
 }
 
 // Each row the undo shows, read now. Only "does not exist" counts as gone (round-2 review F21: any other read error is
@@ -482,10 +482,10 @@ function applyShow(plan, dv, me, acc, { id, file, fs, confirm, now }) {
     }
     row.changes = [{ label: 'Command bar', old_text: `${stepText(s)}: hidden`, new_text: row.outcome === 'written' ? 'shown' : row.outcome }];
   });
-  fs.rmSync(file, { force: true });
+  const planLeft = spendPlanFile(file, fs);
   const ok = rows.filter((r) => r.outcome === 'written').length;
   const outcome = ok === rows.length ? 'applied' : 'applied with problems';
-  return { entry: { ...base, outcome, rows }, outcome, person: me, dv, written: ok, rows, left_out: [] };
+  return { plan_left: planLeft, entry: { ...base, outcome, rows }, outcome, person: me, dv, written: ok, rows, left_out: [] };
 }
 
 // ---------- revert ----------

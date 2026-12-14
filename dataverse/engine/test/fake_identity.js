@@ -153,8 +153,13 @@ function withCaseManagement(d = withNormal()) {
 const same = (a, b) => String(a).toLowerCase() === String(b).toLowerCase();
 const pick = (rec, cols) => Object.fromEntries(cols.map((c) => [c, rec[c] === undefined ? null : rec[c]]));
 
-// $filter: ANDs of `col eq 'text'`, `col eq <guid>`, `col eq null`.
+// $filter: ORs of ANDs of `col eq 'text'`, `col eq <guid>`, `col eq null` (the ORs: pool #6j86r2GV4MwFjMHJ, 12/12/26,
+// one read for many roles; Dataverse takes `a or b` there, read live in HGS that day).
 function matcher(filter) {
+  const ors = filter.split(' or ').map(andMatcher);
+  return (r) => ors.some((f) => f(r));
+}
+function andMatcher(filter) {
   const ands = filter.split(' and ').map((c) => {
     let m;
     if ((m = /^(\w+) eq '((?:[^']|'')*)'$/.exec(c.trim()))) { const [, col, v] = m; return (r) => same(r[col], v.replace(/''/g, "'")); }
@@ -235,13 +240,19 @@ function fakeIdentityDv({ email = 'admin@example.org', userId = IDS.me, d = data
       // 1.11.43: every role holding a privilege (Dataverse lists each business unit's copy; this fake, the roots), and a
       // privilege's name by its id.
       // privilegedepthmask as read live 11/23/26 in HGS: 1 Basic, 2 Local, 4 Deep, 8 Global.
-      if ((m = /^roleprivilegescollection\?\$select=roleid,privilegedepthmask&\$filter=(.*)$/.exec(p))) {
-        const f = /^privilegeid eq ([0-9a-f-]{36})$/i.exec(decodeURIComponent(m[1]));
-        if (!f) throw new Error(`fake_identity: unsupported roleprivileges filter ${m[1]}`);
-        const name = Object.entries(PRIV).find(([, i]) => same(i, f[1]));
+      // Pool #6j86r2GV4MwFjMHJ (12/12/26): several privileges in one read (`privilegeid eq A or privilegeid eq B`, with
+      // privilegeid selected so the rows can be told apart), as read live in HGS that day.
+      if ((m = /^roleprivilegescollection\?\$select=roleid,(privilegeid,)?privilegedepthmask&\$filter=(.*)$/.exec(p))) {
+        const ids = decodeURIComponent(m[2]).split(' or ').map((c) => /^privilegeid eq ([0-9a-f-]{36})$/i.exec(c.trim()));
+        if (ids.some((f) => !f) || (ids.length > 1 && !m[1])) throw new Error(`fake_identity: unsupported roleprivileges filter ${m[2]}`);
         const MASK = { Basic: 1, Local: 2, Deep: 4, Global: 8 };
-        const holding = name ? Object.entries(d.roleprivs).map(([rid, ps]) => [rid, ps.find((x) => x.name === name[0])]).filter(([, x]) => x) : [];
-        return { value: holding.map(([rid, x]) => ({ roleid: rid, privilegedepthmask: MASK[x.depth] })) };
+        const out = [];
+        for (const f of ids) {
+          const name = Object.entries(PRIV).find(([, i]) => same(i, f[1]));
+          const holding = name ? Object.entries(d.roleprivs).map(([rid, ps]) => [rid, ps.find((x) => x.name === name[0])]).filter(([, x]) => x) : [];
+          for (const [rid, x] of holding) out.push(m[1] ? { roleid: rid, privilegeid: f[1], privilegedepthmask: MASK[x.depth] } : { roleid: rid, privilegedepthmask: MASK[x.depth] });
+        }
+        return { value: out };
       }
       if ((m = /^privileges\(([0-9a-f-]{36})\)\?\$select=privilegeid,name$/.exec(p))) {
         const name = Object.entries(PRIV).find(([, i]) => same(i, m[1]));

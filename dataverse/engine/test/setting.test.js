@@ -325,3 +325,55 @@ test('revert: refuses an entry of another kind, a cancelled one, a damaged one, 
   await refused(S.planSettingRevert(dv, { ...entry, env: 'nowhere' }, ctx()), /names an environment the toolkit does not know/, 'invalid_job');
   await refused(S.planSettingRevert(dv, { ...entry, env: 'recovery' }, ctx()), /was made in the Recovery App/, 'invalid_job');
 });
+
+// Pool #6j7qf52xrXPQ95mJ (12/12/26): the fiscal-year lock's rule is tested inside lib/closedyear.js, but nothing failed
+// if the setting kind stopped CALLING it. FY26 was locked live 12/3/26, so these wiring tests hold the setting kind to
+// the rule at plan AND at apply: only a fresh exact-instant lock or a clean one-year reopen is written.
+const LOCK_DEF = 'a0000000-0000-0000-0000-0000000000f1';
+const LOCK_VAL = 'b0000000-0000-0000-0000-0000000000f1';
+const OPEN26 = '{"closed_through": "2025-09-30", "locked_on": {}}';
+function withLock(value = OPEN26) {
+  const dv = dvAs();
+  dv.data.environmentvariabledefinitions.push({ environmentvariabledefinitionid: LOCK_DEF, schemaname: 'sbrm_ClosedFiscalYears', displayname: 'Closed Fiscal Years', type: 100000003, defaultvalue: null, ismanaged: false, statecode: 0 });
+  dv.data.environmentvariablevalues.push({ environmentvariablevalueid: LOCK_VAL, _environmentvariabledefinitionid_value: LOCK_DEF, value, ismanaged: false, statecode: 0 });
+  return dv;
+}
+const lockJob = (value) => valid(job({ setting: 'sbrm_ClosedFiscalYears', value, reason: 'Declare FY26 closed.' }));
+const instantNow = () => `${new Date().toISOString().slice(0, 19)}Z`;
+const lockFY26 = (at) => `{"closed_through": "2026-09-30", "locked_on": {"FY26": "${at}"}}`;
+
+test('the fiscal-year lock: plan writes only a fresh exact-instant lock or a clean reopen', async () => {
+  await refused(S.planSetting(withLock(), lockJob(lockFY26('2026-12-14')), ctx()), /records the exact moment it is declared/, 'invalid_job');
+  await refused(S.planSetting(withLock(), lockJob(lockFY26('2026-12-01T10:00:00Z')), ctx()), /is not now/, 'invalid_job');
+  const locked = lockFY26('2026-12-03T19:12:00Z');
+  await refused(S.planSetting(withLock(locked), lockJob(lockFY26('2026-12-03T19:13:00Z')), ctx()), /lock history \(locked_on\) is never edited/, 'invalid_job');
+  const dv = withLock();
+  const plan = await S.planSetting(dv, lockJob(lockFY26(instantNow())), ctx());
+  assert.deepEqual(nonGets(dv), [], 'a plan reads only');
+  const reopen = await S.planSetting(withLock(locked), lockJob(OPEN26), ctx());
+  assert.equal(reopen.after.value, OPEN26);
+  assert.ok(plan.after.value.includes('"FY26"'));
+});
+
+test('the fiscal-year lock: apply checks the rule again (a lock gone stale, or a plan carrying a typed date, writes nothing)', async () => {
+  let dv = withLock();
+  let plan = await S.planSetting(dv, lockJob(lockFY26(instantNow())), ctx());
+  await applyRefused(applied(plan, dv, { now: new Date(Date.now() + 2 * 60 * 60 * 1000) }), /is not now.*Nothing was written/, 'invalid_job');
+  assert.deepEqual(nonGets(dv), []);
+  assert.equal(valueOf(dv, LOCK_VAL), OPEN26);
+  dv = withLock();
+  plan = await S.planSetting(dv, lockJob(lockFY26(instantNow())), ctx());
+  await applyRefused(applied({ ...plan, after: { ...plan.after, value: lockFY26('2026-12-14') } }, dv), /records the exact moment it is declared.*Nothing was written/, 'invalid_job');
+  assert.deepEqual(nonGets(dv), []);
+  // The fresh lock and the clean reopen are written.
+  dv = withLock();
+  const at = instantNow();
+  plan = await S.planSetting(dv, lockJob(lockFY26(at)), ctx());
+  const { res } = await applied(plan, dv);
+  assert.equal(res.outcome, 'applied');
+  assert.equal(valueOf(dv, LOCK_VAL), lockFY26(at));
+  const reopenDv = withLock(lockFY26(at));
+  const { res: back } = await applied(await S.planSetting(reopenDv, lockJob(OPEN26), ctx()), reopenDv);
+  assert.equal(back.outcome, 'applied');
+  assert.equal(valueOf(reopenDv, LOCK_VAL), OPEN26);
+});
