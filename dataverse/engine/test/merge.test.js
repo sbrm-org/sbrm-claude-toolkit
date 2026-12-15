@@ -376,6 +376,59 @@ test('undo: a duplicate since merged into ANOTHER record is never reactivated, a
   assert.match(again.out, /nothing to undo:[\s\S]*merged into another record since/, again.out);
 });
 
+// 1.11.54 C1 review r3 F1 (Dylan 12/15/26: "Fix those two first"): each step of an undo ran on its own, so when the duplicate
+// could not be put back its gifts were still moved onto it, inactive and merged.
+test('undo: when the duplicate is not read back active, its gifts stay put and the kept record is not changed', async () => {
+  const cases = {
+    'the reactivation is refused': (dv, real) => (...a) => { if (a[1] === IDS.acme2) throw new Error('412 precondition failed'); return real(...a); },
+    'the reactivation is answered but did not take': (dv, real) => (...a) => (a[1] === IDS.acme2 ? {} : real(...a)),
+  };
+  for (const [label, make] of Object.entries(cases)) {
+    const dv = fakeDv();
+    const mergeId = await merged(dv);
+    const u = await go(['revert', mergeId], deps(dv));
+    dv.update = make(dv, dv.update.bind(dv));
+    const r = await go(['apply', u.run.planId], deps(dv));
+    assert.equal(r.code, 1, label);
+    assert.equal(dv.data.msnfp_transactions[IDS.t1]._msnfp_customerid_value, IDS.acme, label);
+    assert.equal(dv.data.msnfp_transactions[IDS.t2]._msnfp_customerid_value, IDS.acme, label);
+    assert.equal(dv.data.accounts[IDS.acme].telephone1, '805-555-0100', `${label}: the kept record's filled phone stays`);
+    const row = Object.values(dv.data[LOG]).find((x) => x.sbrm_planid === u.run.planId);
+    const rows = JSON.parse(/```json\n([\s\S]*?)\n```/.exec(row.sbrm_entry)[1]).rows;
+    assert.deepEqual(rows.map((x) => x.step), ['reactivate', 'child', 'child', 'restore'], label);
+    for (const x of rows.slice(1)) assert.match(x.outcome, /^not attempted: Acme Foundation, Inc\. was not read back active/, label);
+  }
+});
+
+test('undo: a duplicate already active at plan but inactive at apply gets nothing moved onto it (review r4 F2)', async () => {
+  const dv = fakeDv();
+  const mergeId = await merged(dv);
+  dv.touch('accounts', IDS.acme2, { statecode: 0, merged: false, _masterid_value: null }); // put back by hand; its gifts were not
+  const u = await go(['revert', mergeId], deps(dv));
+  assert.equal(u.code, 0, u.out);
+  assert.doesNotMatch(u.out, /\n {4}reactivates it/);
+  dv.touch('accounts', IDS.acme2, { statecode: 1 }); // made inactive again before the undo runs
+  const r = await go(['apply', u.run.planId], deps(dv));
+  assert.notEqual(r.code, 0);
+  assert.match(r.out, /Acme Foundation, Inc\.: it was made inactive since the plan/, r.out);
+  assert.equal(dv.data.msnfp_transactions[IDS.t1]._msnfp_customerid_value, IDS.acme);
+  assert.equal(dv.data.accounts[IDS.acme].telephone1, '805-555-0100');
+});
+
+test('undo: one pair whose duplicate could not be put back does not stop another pair', async () => {
+  const dv = fakeDv();
+  dv.data.accounts['0a0a0a0a-0000-0000-0000-00000000c0d1'] = { ...dv.data.accounts[IDS.zeta], accountid: '0a0a0a0a-0000-0000-0000-00000000c0d1', name: 'Zeta Corp.', telephone1: '805-555-0199' };
+  const { run } = await planned(dv, [ACME, { keep: { id: IDS.zeta, name: 'Zeta Corp' }, duplicate: { id: '0a0a0a0a-0000-0000-0000-00000000c0d1', name: 'Zeta Corp.' }, fill_blank: ['telephone1'] }]);
+  assert.equal((await go(['apply', run.planId], deps(dv))).code, 0);
+  const u = await go(['revert', run.planId], deps(dv));
+  const real = dv.update.bind(dv);
+  dv.update = (...a) => { if (a[1] === IDS.acme2) throw new Error('412 precondition failed'); return real(...a); };
+  await go(['apply', u.run.planId], deps(dv));
+  assert.equal(dv.data.accounts['0a0a0a0a-0000-0000-0000-00000000c0d1'].statecode, 0, 'the other pair is undone');
+  assert.equal(dv.data.accounts[IDS.zeta].telephone1, null);
+  assert.equal(dv.data.msnfp_transactions[IDS.t1]._msnfp_customerid_value, IDS.acme);
+});
+
 test('undo re-checks at apply: a child moved after the undo was planned is left out', async () => {
   const dv = fakeDv();
   const mergeId = await merged(dv);

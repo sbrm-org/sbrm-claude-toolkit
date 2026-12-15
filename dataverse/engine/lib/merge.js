@@ -717,6 +717,8 @@ async function applyUnmerge(plan, deps, { id, file, fs }) {
   for (const p of plan.pairs) {
     const d = dv.get(`${plan.table}(${p.duplicate_id})?$select=statecode,merged,_masterid_value`);
     if (mergedElsewhere(d, p.keep_id)) { leftOut.push({ name: p.duplicate_name, id: p.duplicate_id, why: ELSEWHERE }); continue; }
+    // Already active at plan, so the plan has no step to put it back: inactive now means nothing is moved onto it (r4 F2).
+    if (!p.reactivate && d.statecode !== 0) { leftOut.push({ name: p.duplicate_name, id: p.duplicate_id, why: 'it was made inactive since the plan, so nothing is moved back onto it; plan the undo again' }); continue; }
     if (p.reactivate) {
       if (d.statecode === 0) leftOut.push({ name: p.duplicate_name, id: p.duplicate_id, why: 'already active' });
       else steps.push({ kind: 'reactivate', p, set: plan.table, id: p.duplicate_id, body: p.reactivate, etag: d['@odata.etag'] });
@@ -749,10 +751,17 @@ async function applyUnmerge(plan, deps, { id, file, fs }) {
 
   // Order: the duplicate first (so children point at an active record), then the children, then the kept record.
   const order = { reactivate: 0, child: 1, restore: 2 };
+  // 1.11.54 C1 review r3 F1 (ruled in by Dylan 12/15/26): nothing else of a pair is written unless its duplicate read back
+  // active; its gifts would land on a record still inactive and merged. Undoing the merge again picks up what is left.
+  const notBack = new Set();
   const rows = [];
   for (const s of steps.sort((a, b) => order[a.kind] - order[b.kind])) {
     const name = s.kind === 'child' ? `${s.k.singular} back to ${s.p.duplicate_name}` : s.kind === 'reactivate' ? `reactivate ${s.p.duplicate_name}` : `restore fields on ${s.p.keep_name}`;
     const out = { name, id: s.id, step: s.kind, set: s.set, body: s.body };
+    if (notBack.has(s.p)) {
+      rows.push({ ...out, outcome: `not attempted: ${s.p.duplicate_name} was not read back active (see its own line), so nothing else of this pair was changed` });
+      continue;
+    }
     let sent = false;
     try {
       dv.update(s.set, s.id, s.body, s.etag);
@@ -767,6 +776,7 @@ async function applyUnmerge(plan, deps, { id, file, fs }) {
       // As for the merge itself (pool #6j9Rj4C4HjCPM3GJ): once the update was answered, a failure is the read-back's.
       out.outcome = sent ? `read-back failed: the write went through but could not be read back: ${e.message}` : `failed: ${e.message}`;
     }
+    if (s.kind === 'reactivate' && out.outcome !== 'written') notBack.add(s.p);
     rows.push(out);
   }
   const planLeft = spendPlanFile(file, fs);

@@ -41,7 +41,7 @@ const SIGNAL = {
   mcp_failed: true, // an app's read connection could not start (once per app per machine per day)
   // the gate doing its job (counted, never listed)
   invalid_job: false, intent_mismatch: false, every_row_refused: false, every_row_moved: false,
-  stale_plan: false, no_plan: false, nothing_to_undo: false, table_missing: false,
+  stale_plan: false, no_plan: false, already_running: false, nothing_to_undo: false, table_missing: false,
   client_info_exposed: false, usage: false, health_passed: false, not_found: false, not_open: false,
   // app development (DESIGN.md §10): a definition that moved since the person's read; a change that grew
   // between plan and apply; nothing left to change (a re-plan of an applied schema job)

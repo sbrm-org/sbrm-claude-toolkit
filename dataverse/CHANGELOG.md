@@ -18,8 +18,18 @@ One line per release from 1.11.5. Earlier releases are described in their pull r
     earlier run does not read back closed, and lists the ones found already closed; the undo of an application user or
     role change that went through unread no longer says it "did not land", and a role undo that is
     planned names the rows it leaves out; a split entry refused for its numbering or a mismatched part names the local log.
-    Round 3 found older gaps only, pooled for the next release (a merge undo goes on after a failed reactivation, among
-    them).
+    Round 3 found older gaps only, pooled for the next release, except the two below.
+    Round 4 found two gaps in those two fixes, closed test-first; round 5 found nothing that writes wrongly, and its five
+    narrow points are pooled.
+  - **One plan cannot run twice at the same moment** (review r2 F7, ruled in by Dylan 12/15). The spent marker is written
+    after the writes, so a second approved apply started while the first was running could create the records twice.
+    The in-flight marker is now an exclusive claim taken before the plan is loaded to apply (`already_running`); if it
+    cannot be made, nothing is written. A plan whose apply was cut off is never applied again: the refusal says to read
+    what it changed and plan again. Five cases in `cli.test.js`.
+  - **A merge undo stops for a pair whose duplicate was not put back** (r3 F1, same ruling). The gifts and the kept
+    record's fields were still written after a refused reactivation, onto a record still inactive and merged. They are
+    now "not attempted" unless the duplicate reads back active (or was
+    active at plan and still is); other pairs go on. Three cases in `merge.test.js`.
   - **An undo from a damaged Write Log entry says the entry is damaged** (1.11.53 review r4, pool `#6j9W5qMqqcG9QQ9r`).
     An entry with no readable JSON block, bad JSON, or a split payload that does not join read as "no entry for this
     plan"; `revert.findEntry` now refuses it as damaged and points at the writer's local log. Case in `cli.test.js`.
@@ -97,11 +107,11 @@ One line per release from 1.11.5. Earlier releases are described in their pull r
     machine per day, reason `mcp_retried` (routine in the code table, counted in the review, never an open item),
     "The <app> read connection read the sign-in list on a second try; the first said: <its first line>".
     `mcp_launch.test.js` (3); `repro_auth_list_burst.js` (dev folder) is the repro.
-  - Mutation pass `mutate_1_11_54_pool.js`: 99 mutants, all killed; it now exports its mutants, and `node
-    check_unmutated.js mutate_1_11_54_pool.js` reads 99 clean (survivors on earlier runs closed with tests: a JSON
+  - Mutation pass `mutate_1_11_54_pool.js`: 109 mutants, all killed; it now exports its mutants, and `node
+    check_unmutated.js mutate_1_11_54_pool.js` reads 109 clean (survivors on earlier runs closed with tests: a JSON
     entry that is not an object, the printed STOPPED line, a release with no activity after it, another app's parked
     event in a flush that sends, a duplicate rule whose publish was sent but did not take, which must still say
-    UNPUBLISHED). Suite 1,470 / 1,469 pass / 1 skip; guard 265.
+    UNPUBLISHED). Suite 1,478 / 1,477 pass / 1 skip; guard 265.
 - **1.11.53** (2026-12-14: the pooled fixes, staged 2026-12-12)
   - **A plan file that cannot be removed after a write no longer hides the write** (1.11.51 C1 review F1, pool
     `#6j7vQgw2p7j4VHJr`). Every apply path removed its plan file with `fs.rmSync(file, { force: true })` after the

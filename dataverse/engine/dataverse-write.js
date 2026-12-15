@@ -36,7 +36,7 @@ const log = require('./lib/log');
 const merge = require('./lib/merge');
 const { readAccess, resolveAccess, mergeAccessLists } = require('./lib/access');
 const { planJob, whoAmI, accessFor, PlanRefused } = require('./lib/resolve');
-const { savePlan, loadPlan, home, dir, PLAN_ID } = require('./lib/store');
+const { savePlan, loadPlan, home, dir, PLAN_ID, markSpentId } = require('./lib/store');
 const { gitExposure } = require('./lib/safety');
 const { summary, detail } = require('./lib/render');
 const { applyPlan, ApplyRefused } = require('./lib/apply');
@@ -562,9 +562,19 @@ function applyAny(run, deps, id) {
 // means the run was cut off part-way (a command time limit, a closed laptop): the next run of the engine on
 // this machine files it as a signal event, so Dylan sees which plan to check (10/7 third pass: a killed
 // apply left no Write Log entry at all).
+// It is also the plan's CLAIM (1.11.54 C1 review r2 F7, ruled in by Dylan 12/15/26): made exclusively, before the plan is
+// loaded to apply, so a second apply of the same plan while this one runs is refused; one that cannot be made stops the
+// apply. The plan is loaded AFTER the claim, so a run that waited its turn meets the spent marker.
 function inflight(id, record) {
   const file = path.join(dir('pending'), `inflight--${id}.marker`);
-  try { fs.writeFileSync(file, JSON.stringify({ plan_id: id, env: record.env, app: record.app, kind: record.kind, table: record.table, started: new Date().toISOString() }), 'utf8'); } catch { /* best effort */ }
+  try { fs.writeFileSync(file, JSON.stringify({ plan_id: id, env: record.env, app: record.app, kind: record.kind, table: record.table, started: new Date().toISOString() }), { encoding: 'utf8', flag: 'wx' }); } catch (e) {
+    if (e && e.code === 'EEXIST') {
+      let since = '';
+      try { since = ` (started ${new Date(JSON.parse(fs.readFileSync(file, 'utf8')).started).toLocaleString('en-US')})`; } catch { /* said without the time */ }
+      throw new ApplyRefused(`plan ${id} is already being applied on this machine${since}, so this second run did nothing. If that run is still going, wait for it. If it was cut off, read what it changed and make a new plan for what is missing; this plan is never run twice.`, 'already_running');
+    }
+    throw new ApplyRefused(`this machine could not note that plan ${id} is being applied (${(e && (e.code || e.message)) || 'unknown error'}: ${file}), so nothing was written: without that note a second run could write it twice.`, 'crash');
+  }
   return () => { try { fs.rmSync(file, { force: true }); } catch { /* best effort */ } };
 }
 
@@ -576,6 +586,9 @@ function reportInterrupted(run) {
     try {
       if (Date.now() - fs.statSync(p).mtimeMs < 6 * 3600 * 1000) continue; // six hours: longer than any apply (schema runs stop at 25 min)
       const m = JSON.parse(fs.readFileSync(p, 'utf8'));
+      // Cut off is spent: the plan is never applied again once this marker goes. If that cannot be noted, the marker stays
+      // (it still refuses the plan) and the next run tries again (1.11.54 C1 review r4 F1).
+      if (!markSpentId(m.plan_id)) continue;
       events.record(run, { kind: 'interrupted', code: 'interrupted', env: m.env, headline: `An apply of plan ${m.plan_id} (${m.kind} on ${m.table} in the ${m.app}) was cut off part-way on this machine; check what landed (it may have no Write Log entry)` });
       fs.rmSync(p, { force: true });
     } catch { /* leave it for the next run */ }
