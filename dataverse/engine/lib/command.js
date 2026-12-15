@@ -367,6 +367,7 @@ function applyHide(plan, dv, me, acc, { id, file, fs, confirm, now }) {
     if (stopped) { row.outcome = `not attempted: an earlier button failed (${stopped})`; continue; }
     let linked = 0;
     let flipSent = false; // the flip's PATCH answered OK, or timed out (it may have landed)
+    let landed = false; // every write of this step was answered: a throw after it is the read-back's (pool #6j9WcPGC4QJ4w96r)
     try {
       if (s.action === 'create') {
         const made = dv.createCommandHide({ name: s.template.name, location: s.location, table: plan.table.name, entityId: plan.table.metadata_id, appId: plan.model_app.id, fields: s.template.fields }, plan.solution.uniquename);
@@ -386,6 +387,7 @@ function applyHide(plan, dv, me, acc, { id, file, fs, confirm, now }) {
         try { dv.setCommandHidden(s.row.id, true, live['@odata.etag']); } catch (ef) { if (isTimeout(ef)) flipSent = true; throw ef; }
         flipSent = true;
       }
+      landed = true;
       const back = readRow(dv, row.id);
       const rules = (back.appaction_appactionrule_classicrules || []).map((r) => low(r.appactionruleid)).sort();
       row.after = { id: row.id, hidden: back.hidden === true, uniquename: back.uniquename || null, rules };
@@ -405,7 +407,10 @@ function applyHide(plan, dv, me, acc, { id, file, fs, confirm, now }) {
         } catch { /* left unknown */ }
       }
       const made = row.id && s.action === 'create';
-      row.outcome = `failed: ${e.message}${made ? ` (the new row ${row.id} was made${s.template.rules.length ? `, ${linked} of ${s.template.rules.length} rules linked` : ''}; revert shows the button again)` : ''}`;
+      const madeText = made ? ` (the new row ${row.id} was made${s.template.rules.length ? `, ${linked} of ${s.template.rules.length} rules linked` : ''}; revert shows the button again)` : '';
+      row.outcome = landed
+        ? `read-back failed: the write went through but could not be read back: ${e.message}${madeText}. Read it before doing anything else`
+        : `failed: ${e.message}${madeText}`;
       // Whatever the row reads now goes in the log, so revert can show it again: a row this apply made, or a flip that
       // answered OK (its read-back failed) or timed out. A flip refused before it landed leaves no after, so revert never
       // shows a row someone else hid.
@@ -472,13 +477,15 @@ function applyShow(plan, dv, me, acc, { id, file, fs, confirm, now }) {
   plan.steps.forEach((s, i) => {
     const row = { name: stepText(s), id: s.row.id, action: 'show', button: s.button, where: s.where, before: { hidden: true }, after: null, notes: [] };
     rows.push(row);
+    let sent = false; // the flip was answered: a throw after it is the read-back's (pool #6j9WcPGC4QJ4w96r)
     try {
       dv.setCommandHidden(s.row.id, false, again.live[i]['@odata.etag']);
+      sent = true;
       const back = readRow(dv, s.row.id);
       row.after = { id: s.row.id, hidden: back.hidden === true, uniquename: back.uniquename || null };
       row.outcome = back.hidden === false ? 'written' : 'read-back mismatch: the row still reads hidden';
     } catch (e) {
-      row.outcome = `failed: ${e.message}`;
+      row.outcome = sent ? `read-back failed: the write went through but could not be read back: ${e.message}. Read it before doing anything else` : `failed: ${e.message}`;
     }
     row.changes = [{ label: 'Command bar', old_text: `${stepText(s)}: hidden`, new_text: row.outcome === 'written' ? 'shown' : row.outcome }];
   });
@@ -503,7 +510,7 @@ async function planCommandRevert(dv, entry, ctx) {
   }
   if (entry.action === 'show') throw new PlanRefused(['showing a button again is not undone here: hide it again with a new job'], 'nothing_to_undo');
   if (entry.action !== 'hide' || !obj(entry.model_app) || !GUID.test(String(entry.model_app.id)) || !TABLE.test(String(entry.command_table))) throw new PlanRefused(['that log entry has no valid app, table or action'], 'invalid_job');
-  const hidden = (entry.rows || []).filter((r) => obj(r) && obj(r.after) && GUID.test(String(r.after.id)) && r.after.hidden !== false && /^(written|read-back mismatch|failed)/.test(String(r.outcome)));
+  const hidden = (entry.rows || []).filter((r) => obj(r) && obj(r.after) && GUID.test(String(r.after.id)) && r.after.hidden !== false && /^(written|read-back mismatch|read-back failed|failed)/.test(String(r.outcome)));
   if (!hidden.length) throw new PlanRefused(['that change hid nothing (no row it made or changed is left hidden); there is nothing to undo'], 'nothing_to_undo');
   if (hidden.some((r) => !has(BUTTONS, r.button) || !has(PLACES, r.where))) throw new PlanRefused(['that log entry names a button or place this kind does not know'], 'invalid_job');
   const envInfo = envs[entry.env];

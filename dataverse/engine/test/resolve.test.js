@@ -325,3 +325,43 @@ test('D-1874: a user-local date-only column (a gift book date) still takes local
   const { plan } = run(bookJob('update', '2099-11-04T08:00:00Z'));
   assert.equal(plan.rows[0].body.msnfp_bookdate, '2099-11-04T08:00:00Z');
 });
+
+// Pool #6j9Rj59j4qjcjgwr: Dataverse rejects text longer than the column's MaxLength at apply, which left partial applies
+// (D-3039: 1 of 2 written; S-1202: 6 of 7). The plan reads each written text column's limit and refuses that row.
+function limitedDv(limits) {
+  const dv = fakeDv();
+  const realGet = dv.get.bind(dv);
+  dv.get = (p, o) => {
+    const m = /^EntityDefinitions\(LogicalName='([^']+)'\)\/Attributes\/Microsoft\.Dynamics\.CRM\.(String|Memo)AttributeMetadata/.exec(p);
+    if (m) {
+      dv.calls.push({ method: 'GET', path: p });
+      return { value: Object.entries(limits).filter(([, v]) => v.type === m[2]).map(([k, v]) => ({ LogicalName: k, MaxLength: v.max })) };
+    }
+    return realGet(p, o);
+  };
+  return dv;
+}
+
+test('text over a column\'s max length is refused at plan, naming the column, the limit and the length', () => {
+  const dv = limitedDv({ address1_city: { type: 'String', max: 10 } });
+  const p = planJob(dv, job({ mode: 'update', rows: [
+    { name: 'Jane Example', id: IDS.jane, body: { address1_city: 'Carpinteria' } }, // 11
+    { name: 'Bob Sample', id: IDS.bob, body: { address1_city: 'Montecito' } },      // 9
+  ] }), { envs: ENVS, access: ACCESS });
+  assert.deepEqual(p.rows.map((r) => r.id), [IDS.bob]);
+  assert.equal(p.refused.length, 1);
+  assert.match(p.refused[0].why, /Address 1: City is 11 characters long; the column holds at most 10/);
+  // exactly at the limit passes; a create is checked the same way
+  const at = planJob(limitedDv({ address1_city: { type: 'String', max: 9 } }),
+    job({ mode: 'update', rows: [{ name: 'Bob Sample', id: IDS.bob, body: { address1_city: 'Summerlnd' } }] }), { envs: ENVS, access: ACCESS });
+  assert.equal(at.rows.length, 1);
+  refused(() => planJob(limitedDv({ lastname: { type: 'String', max: 4 } }),
+    job({ mode: 'create', rows: [{ name: 'Long Name', body: { lastname: 'Longer' } }] }), { envs: ENVS, access: ACCESS }),
+  /Last Name is 6 characters long; the column holds at most 4/);
+});
+
+test('the max-length read happens only when the job writes a text column', () => {
+  const dv = limitedDv({});
+  planJob(dv, job({ mode: 'update', rows: [{ name: 'Jane Example', id: IDS.jane, body: { donotemail: true } }] }), { envs: ENVS, access: ACCESS });
+  assert.ok(!dv.calls.some((c) => /AttributeMetadata/.test(c.path) && /String|Memo/.test(c.path)), 'no text-limit read');
+});

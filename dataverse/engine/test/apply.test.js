@@ -350,9 +350,46 @@ test('a create that times out is failed with a warning not to re-run blind (a se
 test('a read-back that disagrees is flagged, never reported as written', () => {
   const dv = fakeDv({ ignoreOnWrite: ['address1_city'] });
   const id = makePlan(twoRowUpdate, dv);
-  const res = run(id, dv);
+  const slept = [];
+  const res = run(id, dv, { sleep: (ms) => slept.push(ms) });
   assert.match(res.rows[0].outcome, /read-back mismatch: Address 1: City/);
   assert.equal(res.written, 0);
+  assert.deepEqual(slept, [15000, 15000], 'each mismatch is re-read once, after one short wait, before it is reported');
+});
+
+// Pool #6j9Rj4C4HjCPM3GJ (b): a read-back that ran before the app's own flow finished its work reported a mismatch for a
+// write that had landed (Sober Living plan 20261125-162852-4bbf73bb: every planned value on the record, modifiedon 11 s
+// after the apply, logged 0 written). A mismatch is re-read ONCE after a short wait; a clean re-read is written, noted.
+test('a mismatch that clears on the one re-read after a short wait is written, with a note; one that stays is a mismatch', () => {
+  const dv = fakeDv({ ignoreOnWrite: ['address1_city'] });
+  const id = makePlan({ mode: 'update', rows: [{ name: 'Bob Sample', id: IDS.bob, body: { address1_city: 'Santa Barbara' } }] }, dv);
+  const res = run(id, dv, { sleep: () => dv.touch('contacts', IDS.bob, { address1_city: 'Santa Barbara' }) }); // the flow lands during the wait
+  assert.equal(res.rows[0].outcome, 'written');
+  assert.match(res.rows[0].note, /read back as planned on a second read/);
+  assert.equal(res.outcome, 'applied');
+  // the re-read is a strong read, and never a second write
+  assert.equal(dv.calls.filter((c) => c.method === 'PATCH' && c.path.startsWith('contacts(')).length, 1);
+});
+
+// Advisor review 12/14: the wait had no cap, so a big job where something rewrote a column on every row would wait
+// count x 15 s with nothing logged until the end. At most SETTLE_MAX_WAITS waits per apply; past them a mismatch stands.
+test('the settle wait is taken for the first three mismatches of an apply only; later ones stand without a wait', () => {
+  const dv = fakeDv({ ignoreOnWrite: ['lastname'] });
+  const id = makePlan({ mode: 'create', rows: ['A', 'B', 'C', 'D', 'E'].map((x) => ({ name: `New ${x}`, body: { lastname: x } })) }, dv);
+  const slept = [];
+  const res = run(id, dv, { sleep: (ms) => slept.push(ms) });
+  assert.deepEqual(slept, [15000, 15000, 15000]);
+  assert.equal(res.rows.filter((r) => /^read-back mismatch: Last Name/.test(r.outcome)).length, 5);
+});
+
+test('a re-read that itself fails keeps the first read-back\'s mismatch, never calls it written', () => {
+  const dv = fakeDv({ ignoreOnWrite: ['address1_city'] });
+  const id = makePlan({ mode: 'update', rows: [{ name: 'Bob Sample', id: IDS.bob, body: { address1_city: 'Santa Barbara' } }] }, dv);
+  const get = dv.get.bind(dv);
+  let waited = false;
+  dv.get = (p, o) => { if (waited && p.startsWith(`contacts(${IDS.bob})`)) throw new DataverseError('network'); return get(p, o); };
+  const res = run(id, dv, { sleep: () => { waited = true; } });
+  assert.match(res.rows[0].outcome, /^read-back mismatch: Address 1: City/);
 });
 
 test('create: written with its new id; a duplicate that appears after the plan is left out', () => {

@@ -132,6 +132,40 @@ test('a lock declared WHILE the approval prompt is open stops the apply before a
   assert.equal(dv.data.contacts[IDS.bob].address1_city, 'Before', 'nothing written');
 });
 
+// 1.11.53 C1 review round 4 F2 (pool #6j9W5p6r3HXQj2RJ): the lock was read once after the Yes and the loop then wrote every
+// row, so a lock declared mid-loop let the later rows land in the newly closed year. It is read again before each later
+// row; on a change (or an unreadable lock) the rest are not sent, and the entry says so truthfully.
+test('a lock declared DURING a multi-row apply stops the later rows; the entry records them as not attempted', () => {
+  for (const unreadable of [false, true]) {
+    const dv = fakeDv();
+    dv.touch('contacts', IDS.jane, { sbrm_bookdate: OPEN, address1_city: 'Before' });
+    dv.touch('contacts', IDS.bob, { sbrm_bookdate: OPEN, address1_city: 'Before' });
+    const p = plan(dv, { mode: 'update', rows: [
+      { name: 'Jane Example', id: IDS.jane, body: { address1_city: 'X' } },
+      { name: 'Bob Sample', id: IDS.bob, body: { address1_city: 'X' } },
+    ] });
+    const { id } = savePlan(p);
+    const realUpdate = dv.update.bind(dv);
+    let n = 0;
+    dv.update = (...a) => {
+      const r = realUpdate(...a);
+      n += 1;
+      if (n === 1) { if (unreadable) dv.fyLockMissing = true; else dv.fyLock = DECLARE_FY26; }
+      return r;
+    };
+    const res = applyPlan(id, { access: ACCESS, connect: () => dv, confirm: () => ({ approved: true }) });
+    const label = unreadable ? 'unreadable' : 'declared';
+    assert.equal(res.outcome, 'applied with problems', label);
+    assert.equal(res.rows[0].outcome, 'written', label);
+    assert.match(res.rows[1].outcome, /^not attempted: the fiscal-year lock/, label);
+    const first = res.rows[0].id === IDS.jane ? IDS.jane : IDS.bob;
+    const second = first === IDS.jane ? IDS.bob : IDS.jane;
+    assert.equal(dv.data.contacts[first].address1_city, 'X', `${label}: the first row was written`);
+    assert.equal(dv.data.contacts[second].address1_city, 'Before', `${label}: the second row was never sent`);
+    assert.equal(n, 1, `${label}: one write only`);
+  }
+});
+
 test('FAIL CLOSED: no readable lock refuses the plan, and the apply', () => {
   const dv = fakeDv();
   dv.touch('contacts', IDS.bob, { sbrm_bookdate: OPEN, address1_city: 'Before' });

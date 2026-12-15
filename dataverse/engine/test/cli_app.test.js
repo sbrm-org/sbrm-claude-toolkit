@@ -222,6 +222,23 @@ test('kind role through the CLI: check, plan (ends access first), show, the prom
   assert.match(undo.out, /Add '#_ SBRM Normal' to Tim Molloy/);
 });
 
+// 1.11.54 C1 review F2: the result line counted a landed, unverified change as "not done" with no qualifier.
+test('an app change that landed but could not be read back says so on the result line', async () => {
+  const T = require('./fake_role');
+  const { readsFailAfter } = require('./reads_fail_after');
+  writeConfig(T.ENVS);
+  const dv = withToolkitTables(T.fakeRoleDv(), T.ACCESS, 'hgs');
+  const job = file({
+    contract: 'sbrm-dv-job/1', kind: 'role', env: 'hgs', source: 'claude-session', reason: 'Tim steps back.',
+    rows: [{ user: 'tim@example.org', role: '#_ SBRM Normal', action: 'remove' }], intent: { verb: 'roles', add: 0, remove: 1 },
+  });
+  const planned = await go(['plan', job], deps(dv));
+  readsFailAfter(dv, 'revokeRole');
+  const r = await go(['apply', planned.run.planId], deps(dv));
+  assert.equal(r.code, 1, r.out);
+  assert.match(r.out, /0 done, 1 not done \(1 of them went through but could not be verified\), 0 left out/, r.out);
+});
+
 test('kind role through the CLI: a develop-level person is refused and the refusal is recorded', async () => {
   const T = require('./fake_role');
   writeConfig(T.ENVS);

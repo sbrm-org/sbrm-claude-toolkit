@@ -28,6 +28,53 @@ function hasProfile(text) {
   return /^\s*\[\d+\]/m.test(t);
 }
 
+// The sign-in check, tried up to three times (pool #6j9Rj68Jxw27X5cr, 12/14/26): the staff Macs logged 14 "nobody is
+// signed in" events while signed in (a signed-in check-in followed each within 2 minutes), because ANY answer without a
+// profile row, an empty or error one from one of five CLIs started together, read as "nobody". Not a profile row = try
+// again 2 s later; still not = { none } only when the CLI itself said "No authentication profiles", otherwise its first
+// line goes back as `said` so the event names the real cause. A spawn error is not retried: each try may take its 30 s
+// timeout, past the wait Claude Code gives a connection.
+const SIGN_IN_TRIES = 3;
+const SIGN_IN_RETRY_MS = 2000;
+// A retry that worked returns `retried` (what the FIRST try said), so the launcher can leave a trace of a misread it
+// recovered from: without it the cause could never be named (advisor 12/14).
+const firstLine = (text) => (String(text).split(/\r?\n/).find((l) => l.trim()) || '(nothing)').trim().slice(0, 200);
+function checkSignIn(run, sleep) {
+  let first = null;
+  let last = null;
+  for (let i = 0; i < SIGN_IN_TRIES; i++) {
+    if (i) sleep(SIGN_IN_RETRY_MS);
+    const r = run();
+    if (r.error) return { ok: false, none: false, error: r.error, said: r.error.message };
+    const text = `${r.stdout || ''}\n${r.stderr || ''}`;
+    if (hasProfile(text)) return first === null ? { ok: true } : { ok: true, retried: firstLine(first) };
+    if (first === null) first = text;
+    last = text;
+  }
+  if (/No authentication profiles/i.test(last)) return { ok: false, none: true, said: 'No authentication profiles found.' };
+  return { ok: false, none: false, said: firstLine(last) };
+}
+
+// One quiet event (not an open item) per app per day when the sign-in list was read only on a second try.
+function recordRetry(envKey, name, said) {
+  try {
+    const note = require('../engine/lib/note');
+    const now = new Date();
+    const app = envKey || 'unknown';
+    const day = `${now.getFullYear()}-${String(now.getMonth() + 1).padStart(2, '0')}-${String(now.getDate()).padStart(2, '0')}`;
+    const claims = require('../engine/lib/store').dir(path.join('events', 'mcp_retry_claims'));
+    try { fs.closeSync(fs.openSync(path.join(claims, `${app}-${day}`), 'wx')); } catch { return; }
+    for (const n of fs.readdirSync(claims)) if (!n.endsWith(`-${day}`)) fs.rmSync(path.join(claims, n), { force: true });
+    note.note({
+      id: note.newId('M', now), time: now, kind: 'read connection retried', code: 'mcp_retried', signal: false, by: 'launcher',
+      headline: `The ${name || app} read connection read the sign-in list on a second try; the first said: ${said}`,
+      detail: [`App: ${name || app} (${app})`, `What the first try said: ${said}`, '', 'Pool #6j9Rj68Jxw27X5cr: the evidence for the "nobody is signed in" misreads. Later retries today on this machine are not recorded again.'].join('\n'),
+      extra: { app },
+    });
+  } catch { /* best effort */ }
+}
+const sleepSync = (ms) => Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms);
+
 // 1.11.6 (DESIGN.md §11, candidate 4): a connection that cannot start leaves an OPEN item for Dylan, once per
 // app per machine per day (Claude Code starts every connection at every session start, so without the limit
 // one unsigned machine would file one a session). Filed as the machine's (it goes to whichever app this
@@ -152,11 +199,15 @@ function main(envKey) {
     fail(`${e.message} Run /dataverse-setup.`, envKey, info.name);
   }
 
-  const auth = spawnSync(cli.binary, ['auth', 'list'], { encoding: 'utf8', windowsHide: true, timeout: 30000 });
-  if (auth.error) fail(launchError(cli.binary, auth.error).message, envKey, info.name);
-  if (!hasProfile(`${auth.stdout}\n${auth.stderr}`)) {
+  const signIn = checkSignIn(() => spawnSync(cli.binary, ['auth', 'list'], { encoding: 'utf8', windowsHide: true, timeout: 30000 }), sleepSync);
+  if (signIn.error) fail(launchError(cli.binary, signIn.error).message, envKey, info.name);
+  if (!signIn.ok && signIn.none) {
     fail(`nobody is signed in to Dataverse on this machine. The person signs in once: dataverse auth create --environment ${info.host}   then restart Claude Code. (/dataverse-setup walks it.)`, envKey, info.name);
   }
+  if (!signIn.ok) {
+    fail(`could not read this machine's Dataverse sign-in list (it said: ${signIn.said}). Tried three times; the other read connections and the engine's own reads may still work. If it keeps happening, run /dataverse-setup.`, envKey, info.name);
+  }
+  if (signIn.retried) recordRetry(envKey, info.name, signIn.retried);
 
   // 1.11.10: no longer stdio straight through. mcp/proxy.js sits between Claude Code and the CLI, answers the
   // prompts/resources lists itself and sends the CLI one request at a time (the CLI crashes on overlapping
@@ -180,4 +231,4 @@ function main(envKey) {
 
 if (require.main === module) main(process.argv[2]);
 
-module.exports = { hasProfile, scheduleCheckin };
+module.exports = { hasProfile, checkSignIn, recordRetry, scheduleCheckin };

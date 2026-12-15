@@ -425,3 +425,59 @@ test('write.js: Unpublish is unbound with the rule in the body; Publish is bound
   assert.throws(() => dupRuleCall('publish', 'x) or (1'), /not a GUID/);
   assert.throws(() => dupRuleCall('delete', IDS.nameRule), /refusing duplicate rule verb/);
 });
+
+// Pool #6j9WcPGC4QJ4w96r: a change that went through but whose rule could not be read back was logged "failed" (a read
+// in the publish wait threw) or "read-back mismatch" (the final read threw). It is "read-back failed", and a rule whose
+// publish was sent is never called UNPUBLISHED.
+test('a rule change or a turn-off that went through but could not be read back is never logged as failed or a mismatch', async () => {
+  const { readsFailAfter, READ_BACK_FAILED } = require('./reads_fail_after');
+  let dv = dvAs();
+  const plan = await D.planDupeRule(dv, valid(job()), ctx());
+  readsFailAfter(dv, 'publishDuplicateRule');
+  let { res } = await applied(plan, dv);
+  assert.equal(res.outcome, 'applied with problems');
+  assert.match(res.rows[0].outcome, READ_BACK_FAILED);
+  assert.doesNotMatch(res.rows[0].outcome, /UNPUBLISHED/);
+  assert.ok(res.rows[0].steps.some((s) => /^publish sent; the rule could not be read/.test(s)), res.rows[0].steps.join(' | '));
+
+  dv = dvAs();
+  const off = await D.planDupeRule(dv, valid({ ...job(), mode: 'off', definition: undefined, intent: { verb: 'off', rule: NAME_RULE } }), ctx());
+  readsFailAfter(dv, 'unpublishDuplicateRule');
+  ({ res } = await applied(off, dv));
+  assert.match(res.rows[0].outcome, READ_BACK_FAILED, 'off');
+  assert.doesNotMatch(res.rows[0].outcome, /UNPUBLISHED/, 'a turn-off asked for exactly that');
+
+  // only the final read fails (the publish wait read fine): still "read-back failed", never a mismatch
+  dv = dvAs();
+  const p4 = await D.planDupeRule(dv, valid(job()), ctx());
+  const get = dv.get.bind(dv);
+  const pub = dv.publishDuplicateRule.bind(dv);
+  let published = false;
+  dv.publishDuplicateRule = (...a) => { const r = pub(...a); published = true; return r; };
+  dv.get = (p, ...a) => { if (published && /duplicateruleconditions/.test(p)) throw new Error('getaddrinfo ENOTFOUND example.crm.dynamics.com'); return get(p, ...a); };
+  ({ res } = await applied(p4, dv));
+  assert.ok(res.rows[0].steps.includes('published'), res.rows[0].steps.join(' | '));
+  assert.match(res.rows[0].outcome, READ_BACK_FAILED, 'final read');
+
+  // an update whose unpublish could not be read: nothing else was changed, so it stays "failed", and says the rule may
+  // now be unpublished
+  dv = dvAs();
+  const p3 = await D.planDupeRule(dv, valid(job()), ctx());
+  readsFailAfter(dv, 'unpublishDuplicateRule');
+  ({ res } = await applied(p3, dv));
+  assert.match(res.rows[0].outcome, /^failed: getaddrinfo/);
+  assert.match(res.rows[0].outcome, /The rule may be UNPUBLISHED/); // 1.11.54 C1 review F6: sent, never seen to land
+  assert.doesNotMatch(res.rows[0].outcome, /was UNPUBLISHED/);
+});
+
+// Advisor 12/14: a publish that was sent but did not take (the rule reads back unpublished) still warns UNPUBLISHED;
+// only the could-not-be-read case is silenced once a publish was sent.
+test('a publish that was sent but did not take still says the rule is UNPUBLISHED', async () => {
+  const dv = dvAs();
+  const plan = await D.planDupeRule(dv, valid(job()), ctx());
+  dv.publishDuplicateRule = () => {}; // sent, never takes
+  const { res } = await applied(plan, dv);
+  assert.equal(res.outcome, 'applied with problems');
+  assert.match(res.rows[0].outcome, /^read-back mismatch/);
+  assert.match(res.rows[0].outcome, /The rule is UNPUBLISHED now/);
+});

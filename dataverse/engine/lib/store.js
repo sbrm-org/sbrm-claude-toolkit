@@ -100,6 +100,7 @@ function loadPlan(id, { env } = {}) {
   if (!PLAN_ID.test(id)) throw Object.assign(new Error(`not a plan id: ${id}`), { code: 'no_plan' });
   const file = path.join(dir('plans', env), `${id}.json`);
   if (!fs.existsSync(file)) throw Object.assign(new Error(`no plan ${id} (already applied, or never made on this machine)`), { code: 'no_plan' });
+  if (isSpent(id, env)) throw Object.assign(new Error(`plan ${id} was already applied on this machine (its file could not be removed afterwards); it is never applied twice. Delete ${file} by hand, and plan again if anything is still missing`), { code: 'no_plan' });
   const record = JSON.parse(fs.readFileSync(file, 'utf8'));
   // Signed: an edit to any field (created included) fails unless the signer's key is used, and the guard
   // keeps sessions away from the key as well as the plans. Compared in constant time.
@@ -123,7 +124,33 @@ function planTooOld(plan, now, maxAgeMs) {
 // Removing a plan file AFTER its write must never throw past the entry (1.11.51 C1 review F1, pool #6j7vQgw2p7j4VHJr):
 // force silences ENOENT only, so an EACCES/EPERM here threw after a completed write, the caller never got the entry,
 // no Write Log row was written and the CLI said "Nothing was written". Returns null, or a note the CLI prints.
+// A spent plan leaves a marker, <store>/spent/<plan id>, written BEFORE the plan file is removed (1.11.53 release review
+// round 2 F2, pool #6j9VrPHr55mpfJrJ): if the removal fails, loadPlan still refuses that id, so a create applied a second
+// time cannot write its records twice. Only for a file in this store's own plans folder (tests pass other paths).
+// Markers older than SPENT_KEEP_MS are pruned (a plan expires in 24 hours, so two days covers every applicable plan).
+const SPENT_KEEP_MS = 2 * 24 * 3600 * 1000;
+function spentDir(env) { return path.join(home(env), 'spent'); }
+function markSpent(file, fsMod) {
+  const plansDir = path.resolve(path.dirname(file));
+  if (path.basename(plansDir) !== 'plans' || path.resolve(path.dirname(plansDir)) !== path.resolve(home())) return;
+  const id = path.basename(file, '.json');
+  if (!PLAN_ID.test(id)) return;
+  try {
+    const d = spentDir();
+    fsMod.mkdirSync(d, { recursive: true });
+    fsMod.writeFileSync(path.join(d, id), new Date().toISOString(), 'utf8');
+    const cutoff = Date.now() - SPENT_KEEP_MS;
+    for (const f of fsMod.readdirSync(d)) {
+      try { if (fsMod.statSync(path.join(d, f)).mtimeMs < cutoff) fsMod.rmSync(path.join(d, f), { force: true }); } catch { /* best effort */ }
+    }
+  } catch { /* a marker that cannot be written leaves the old behaviour: the warning below still names the file */ }
+}
+function isSpent(id, env) {
+  try { return fs.existsSync(path.join(spentDir(env), id)); } catch { return false; }
+}
+
 function spendPlanFile(file, fsMod = fs) {
+  markSpent(file, fsMod);
   try {
     fsMod.rmSync(file, { force: true });
     return null;

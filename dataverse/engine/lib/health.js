@@ -233,7 +233,16 @@ function doctor(deps) {
   else add('Waiting on this machine', 'ok', 'nothing');
   // An event that failed on its own three times while the ones behind it sent (events.flush) is set aside, so it no
   // longer holds the queue; it stays on this machine for Dylan to look at.
-  if (p.parked) add('Set aside on this machine', 'fail', `${p.parked} event(s) that failed to send three times while later ones went up`, 'tell Dylan: they are kept in the store\'s events/parked folder and are not sent again on their own');
+  // Pool #6j9Rj7hJVr5JgFrr: named (kind, date, retry state, last error) so the review can judge it from the event, and
+  // the fix says what happens, not "tell Dylan" (nobody could act on that).
+  if (p.parked) {
+    const day = (t) => { const d = new Date(t); return Number.isNaN(d.getTime()) ? 'date unknown' : `${d.getUTCMonth() + 1}/${d.getUTCDate()}/${String(d.getUTCFullYear()).slice(2)}`; };
+    const list = Array.isArray(p.parkedList) ? p.parkedList : [];
+    const named = list.slice(0, 10).map((x) => `${x.kind} (${day(x.time)}; ${x.retried ? 'retried once, set aside again' : 'not yet retried'})`);
+    const errors = [...new Set(list.map((x) => x.error).filter(Boolean))].slice(0, 3);
+    const detail = `${p.parked} event(s) failed to send three times while later ones went up${named.length ? `: ${named.join(', ')}${list.length > named.length ? `, and ${list.length - named.length} more` : ''}` : ''}${errors.length ? `. Last error: ${errors.join(' | ')}` : ''}`;
+    add('Set aside on this machine', 'fail', detail, 'nothing to do on this machine: each one is tried once more a day after it was set aside, and this line reaches Dylan with the health check');
+  }
 
   // 6. drift (D4a)
   const drift = scanDrift(deps.io);

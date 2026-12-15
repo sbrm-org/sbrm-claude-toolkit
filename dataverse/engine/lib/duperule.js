@@ -495,6 +495,9 @@ async function applyDupeRule(plan, deps, { id, file, fs }) {
   const step = (s) => row.steps.push(s);
   const b = plan.before;
   const a = plan.after;
+  // A read that throws once the change itself was sent (the publish wait, a turn-off's wait, the final read) is the
+  // read-back's: "read-back failed", never "failed" or a mismatch (pool #6j9WcPGC4QJ4w96r, 12/14/26).
+  let readErr = null;
   try {
     if (plan.mode === 'create') {
       const made = dv.create(RULE_SET, { name: a.name, description: a.description, baseentityname: plan.rule.table, matchingentityname: plan.rule.table, iscasesensitive: a.iscasesensitive, excludeinactiverecords: a.excludeinactiverecords });
@@ -505,10 +508,12 @@ async function applyDupeRule(plan, deps, { id, file, fs }) {
     } else if (b.published) {
       dv.unpublishDuplicateRule(ruleId);
       step('unpublish sent');
-      const r = waitFor(dv, ruleId, 0, UNPUBLISH_CEILING_MS, sleep);
+      let r = null;
+      // A turn-off IS the unpublish, so a read that throws in its wait is the read-back's; any other change stops here.
+      try { r = waitFor(dv, ruleId, 0, UNPUBLISH_CEILING_MS, sleep); } catch (e) { if (plan.mode !== 'off') throw e; readErr = e; }
       // The unpublish is an async job that may still land after the wait (F1): never say "nothing changed".
-      if (!r || r.statuscode !== 0) throw new Error(`the rule did not read unpublished within ${UNPUBLISH_CEILING_MS / 60000} min (status ${r ? r.statuscode : 'gone'}). Its conditions and settings were NOT changed, but the unpublish job may still land and turn it off: read it again, and if it reads unpublished, turn it back on with mode "on"`);
-      step('unpublished');
+      if (!readErr && (!r || r.statuscode !== 0)) throw new Error(`the rule did not read unpublished within ${UNPUBLISH_CEILING_MS / 60000} min (status ${r ? r.statuscode : 'gone'}). Its conditions and settings were NOT changed, but the unpublish job may still land and turn it off: read it again, and if it reads unpublished, turn it back on with mode "on"`);
+      if (!readErr) step('unpublished');
     }
     if (plan.mode === 'update') {
       const patch = {};
@@ -556,22 +561,35 @@ async function applyDupeRule(plan, deps, { id, file, fs }) {
     }
     if (a.published) {
       dv.publishDuplicateRule(ruleId);
-      const r = waitFor(dv, ruleId, 2, PUBLISH_CEILING_MS, sleep);
-      step(r && r.statuscode === 2 ? 'published' : `publish sent; still ${r ? STATUS[r.statuscode] || r.statuscode : 'unreadable'} after ${PUBLISH_CEILING_MS / 60000} min (the platform finishes it)`);
+      let r = null;
+      try { r = waitFor(dv, ruleId, 2, PUBLISH_CEILING_MS, sleep); } catch (e) { readErr = e; }
+      if (readErr) step(`publish sent; the rule could not be read to see it finish (${String(readErr.message).slice(0, 160)})`);
+      else step(r && r.statuscode === 2 ? 'published' : `publish sent; still ${r ? STATUS[r.statuscode] || r.statuscode : 'unreadable'} after ${PUBLISH_CEILING_MS / 60000} min (the platform finishes it)`);
     }
   } catch (e) {
     row.outcome = `failed: ${e.message}`;
   }
-  try { row.after = readState(dv, ruleId); } catch { row.after = null; }
-  if (!row.outcome) {
+  try { row.after = readState(dv, ruleId); } catch (e) { row.after = null; readErr = readErr || e; }
+  if (!row.outcome && !row.after && readErr) {
+    row.outcome = `read-back failed: the change went through but the rule could not be read back: ${readErr.message}. Read it before doing anything else`;
+  } else if (!row.outcome) {
     const got = row.after;
     if (sameState(got, a)) row.outcome = got.status === 'publishing' ? 'written; still publishing (the platform finishes it)' : 'written';
     else row.outcome = 'read-back mismatch: the rule does not read what was written';
   }
   // The UNPUBLISHED warning also when the read-back itself failed after an unpublish (F5): the steps say what was sent.
-  if (!/^written/.test(row.outcome) && b && b.published) {
+  // Not on a turn-off (unpublished is what it asked for). A rule that READS unpublished is said so even after a publish
+  // was sent (it did not take; advisor 12/14). One that could not be read is called unpublished only when no publish was
+  // sent (pool #6j9WcPGC4QJ4w96r), including when the unpublish's own wait could not be read.
+  const publishSent = row.steps.some((s) => /^publish/.test(s));
+  if (!/^written/.test(row.outcome) && b && b.published && plan.mode !== 'off') {
     if (row.after && !row.after.published) row.outcome += '. The rule is UNPUBLISHED now: nobody gets its duplicate warning until it is fixed (revert puts the before back)';
-    else if (!row.after && row.steps.includes('unpublished')) row.outcome += '. The rule was UNPUBLISHED and could not be read back: read it, then turn it back on with mode "on" (revert needs a read-back)';
+    else if (!row.after && !publishSent && row.steps.includes('unpublish sent')) {
+      // 1.11.54 C1 review F6: an unpublish that was sent but never read as landed is "may be", not "was".
+      row.outcome += row.steps.includes('unpublished')
+        ? '. The rule was UNPUBLISHED and could not be read back: read it, then turn it back on with mode "on" (revert needs a read-back)'
+        : '. The rule may be UNPUBLISHED (the unpublish was sent but not seen to land): read it, and if it reads unpublished, turn it back on with mode "on" (revert needs a read-back)';
+    }
   }
   const planLeft = spendPlanFile(file, fs);
   const ok = /^written/.test(row.outcome);

@@ -264,6 +264,156 @@ test('batch resolve: several numbers, ONE approval showing every number, each re
   assert.match(out, new RegExp(`Resolved 3 of 3: ${nums.join(', ')}`));
 });
 
+// 1.11.53 C1 review round 4 F4 (pool #6j9W5pqQ2h2VmF2r): an error on an update's read-back, or on a later item, reached
+// failure(), which printed "Nothing was written." though the event (or earlier items) had closed.
+test('batch resolve: a read-back that fails after an update says what closed, never "Nothing was written"', () => {
+  const { DataverseError } = require('../lib/cli');
+  const dv = fakeDv();
+  const rows = [openReport(dv), openReport(dv), openReport(dv)];
+  const nums = rows.map((r) => r.sbrm_number);
+  const second = rows[1].sbrm_dataverseeventid;
+  let patched = false;
+  const flaky = Object.create(dv);
+  flaky.update = (set, id, body, etag) => { const r = dv.update(set, id, body, etag); if (id === second) patched = true; return r; };
+  flaky.get = (p) => {
+    if (patched && p.startsWith(`${EVENTS}(${second})`) && /sbrm_resolution/.test(p)) throw new DataverseError('the connection dropped');
+    return dv.get(p);
+  };
+  const { code, out } = go(['resolve', ...nums, 'fixed', 'x'], deps(flaky));
+  assert.notEqual(code, 0);
+  assert.doesNotMatch(out, /Nothing was written/, out);
+  assert.match(out, /STOPPED: resolve stopped part-way\. Part of it was written: see below\./, out);
+  assert.doesNotMatch(out, /REFUSED:/, out);
+  assert.match(out, new RegExp(`Closed before the failure: ${nums[0]}\\.`), out);
+  assert.match(out, new RegExp(`${nums[1]} may have closed`), out);
+  assert.match(out, new RegExp(`Not attempted: ${nums[2]}\\.`), out);
+  assert.deepEqual(rows.map((r) => r.sbrm_status), ['resolved', 'resolved', 'open'], 'the second really closed; the third was never sent');
+});
+
+test('resolve: a single item whose read-back fails says it may have closed', () => {
+  const { DataverseError } = require('../lib/cli');
+  const dv = fakeDv();
+  const row = openReport(dv);
+  let patched = false;
+  const flaky = Object.create(dv);
+  flaky.update = (...a) => { const r = dv.update(...a); patched = true; return r; };
+  flaky.get = (p) => { if (patched && /sbrm_resolution/.test(p)) throw new DataverseError('timeout'); return dv.get(p); };
+  const { code, out } = go(['resolve', row.sbrm_number, 'fixed', 'x'], deps(flaky));
+  assert.notEqual(code, 0);
+  assert.doesNotMatch(out, /Nothing was written/, out);
+  assert.match(out, new RegExp(`${row.sbrm_number} may have closed`), out);
+});
+
+// 1.11.54 C1 review F5: a failure on one of a health check's earlier runs said the item just closed "was not changed", and
+// left out the earlier runs not reached. Every number is in exactly one group.
+test('resolve: a failure on an earlier health check names that one, and the ones not reached, never the closed item', () => {
+  const { DataverseError } = require('../lib/cli');
+  for (const where of ['read', 'read-back']) {
+    const dv = fakeDv();
+    const mk = (minutesAgo) => {
+      const before = new Set(eventRows(dv).map((x) => x.sbrm_dataverseeventid));
+      dv.create(EVENTS, { sbrm_eventid: `hc-${minutesAgo}`, sbrm_kind: 'health check', sbrm_reasoncode: 'drift', sbrm_signal: true, sbrm_status: 'open', sbrm_name: 'Health check: 6 problem(s)', sbrm_machine: 'LAPTOP' });
+      const row = eventRows(dv).find((x) => !before.has(x.sbrm_dataverseeventid));
+      row.createdon = new Date(Date.now() - minutesAgo * 60000).toISOString();
+      return row;
+    };
+    const [z, a, b, c, head] = [50, 40, 30, 20, 10].map(mk); // z: someone else closed it after the prompt
+    const next = openReport(dv);
+    const flaky = Object.create(dv);
+    let sentB = false;
+    flaky.update = (set, id, body, etag) => { const r = dv.update(set, id, body, etag); if (id === b.sbrm_dataverseeventid) sentB = true; return r; };
+    flaky.get = (p) => {
+      if (p.startsWith(`${EVENTS}(${b.sbrm_dataverseeventid})`) && (where === 'read' || sentB)) throw new DataverseError('the connection dropped');
+      if (p.startsWith(`${EVENTS}(${z.sbrm_dataverseeventid})`)) return { sbrm_status: 'resolved' };
+      return dv.get(p);
+    };
+    const { code, out } = go(['resolve', head.sbrm_number, next.sbrm_number, 'fixed', 'x'], deps(flaky));
+    assert.notEqual(code, 0);
+    assert.match(out, new RegExp(`Closed before the failure: ${head.sbrm_number}\\.`), out);
+    assert.match(out, new RegExp(`Also closed: ${a.sbrm_number}\\.`), out);
+    assert.doesNotMatch(out, new RegExp(`${head.sbrm_number} was not changed`), out);
+    assert.match(out, new RegExp(where === 'read' ? `${b.sbrm_number} was not changed` : `${b.sbrm_number} may have closed`), out);
+    assert.match(out, new RegExp(`Not attempted: ${c.sbrm_number}, ${next.sbrm_number}\\.`), out);
+    assert.match(out, new RegExp(`Skipped \\(already closed\\): ${z.sbrm_number}\\.`), out); // r2 F3: never left out
+    assert.deepEqual([head, a, c, next].map((r) => r.sbrm_status), ['resolved', 'resolved', 'open', 'open']);
+  }
+});
+
+// 1.11.54 C1 review r2 F2, F3: every number the approval named is in the report.
+const healthRuns = (dv, tag, minutes) => minutes.map((minutesAgo) => {
+  const before = new Set(eventRows(dv).map((x) => x.sbrm_dataverseeventid));
+  dv.create(EVENTS, { sbrm_eventid: `${tag}-${minutesAgo}`, sbrm_kind: 'health check', sbrm_reasoncode: 'drift', sbrm_signal: true, sbrm_status: 'open', sbrm_name: 'Health check: 6 problem(s)', sbrm_machine: 'LAPTOP' });
+  const row = eventRows(dv).find((x) => !before.has(x.sbrm_dataverseeventid));
+  row.createdon = new Date(Date.now() - minutesAgo * 60000).toISOString();
+  return row;
+});
+
+test('resolve: an earlier health check whose update did not take stops the run and is named, as the item itself would be', () => {
+  const dv = fakeDv();
+  const [a, b, head] = healthRuns(dv, 'hc3', [30, 20, 10]);
+  const flaky = Object.create(dv);
+  flaky.update = (set, id, body, etag) => (id === a.sbrm_dataverseeventid ? {} : dv.update(set, id, body, etag)); // answered, changed nothing
+  const { code, out } = go(['resolve', head.sbrm_number, 'fixed', 'x'], deps(flaky));
+  assert.notEqual(code, 0);
+  assert.match(out, new RegExp(`${a.sbrm_number} may have closed: .*did not read back as resolved`), out);
+  assert.match(out, new RegExp(`Not attempted: ${b.sbrm_number}\\.`), out);
+});
+
+test('batch resolve: the earlier runs of an item someone else closed are listed as not attempted', () => {
+  const { DataverseError } = require('../lib/cli');
+  const dv = fakeDv();
+  const [a, head] = healthRuns(dv, 'hc4', [30, 10]);
+  const next = openReport(dv);
+  const flaky = Object.create(dv);
+  let asked = false;
+  flaky.get = (p) => {
+    if (asked && p.startsWith(`${EVENTS}(${head.sbrm_dataverseeventid})`)) return { sbrm_status: 'resolved' };
+    if (asked && p.startsWith(`${EVENTS}(${next.sbrm_dataverseeventid})`)) throw new DataverseError('the connection dropped');
+    return dv.get(p);
+  };
+  const { out } = go(['resolve', head.sbrm_number, next.sbrm_number, 'fixed', 'x'], deps(flaky, { confirm: () => { asked = true; return { approved: true }; } }));
+  assert.match(out, new RegExp(`Not attempted: ${a.sbrm_number}\\.`), out);
+  assert.match(out, new RegExp(`Skipped \\(already closed\\): ${head.sbrm_number}\\.`), out);
+});
+
+test('batch resolve: an item already closed as an earlier run, then unreadable, is never called unchanged', () => {
+  const { DataverseError } = require('../lib/cli');
+  const dv = fakeDv();
+  const [a, head] = healthRuns(dv, 'hc5', [30, 10]);
+  const flaky = Object.create(dv);
+  flaky.get = (p) => {
+    if (a.sbrm_status === 'resolved' && p.startsWith(`${EVENTS}(${a.sbrm_dataverseeventid})`) && flaky.seen) throw new DataverseError('the connection dropped');
+    if (a.sbrm_status === 'resolved' && p.startsWith(`${EVENTS}(${a.sbrm_dataverseeventid})`)) flaky.seen = true; // the read-back
+    return dv.get(p);
+  };
+  const { out } = go(['resolve', head.sbrm_number, a.sbrm_number, 'fixed', 'x'], deps(flaky));
+  assert.match(out, new RegExp(`Also closed: ${a.sbrm_number}\\.`), out);
+  assert.doesNotMatch(out, new RegExp(`${a.sbrm_number} was not changed`), out);
+  assert.match(out, /the connection dropped/, out);
+});
+
+test('batch resolve: a number already closed as an earlier run of another is listed once when a later one fails', () => {
+  const { DataverseError } = require('../lib/cli');
+  const dv = fakeDv();
+  const mk = (minutesAgo) => {
+    const before = new Set(eventRows(dv).map((x) => x.sbrm_dataverseeventid));
+    dv.create(EVENTS, { sbrm_eventid: `hc2-${minutesAgo}`, sbrm_kind: 'health check', sbrm_reasoncode: 'drift', sbrm_signal: true, sbrm_status: 'open', sbrm_name: 'Health check: 6 problem(s)', sbrm_machine: 'LAPTOP' });
+    const row = eventRows(dv).find((x) => !before.has(x.sbrm_dataverseeventid));
+    row.createdon = new Date(Date.now() - minutesAgo * 60000).toISOString();
+    return row;
+  };
+  const [a, head] = [30, 10].map(mk);
+  const next = openReport(dv);
+  let writing = false;
+  const flaky = Object.create(dv);
+  flaky.update = (...x) => { writing = true; return dv.update(...x); };
+  flaky.get = (p) => { if (writing && p.startsWith(`${EVENTS}(${next.sbrm_dataverseeventid})`)) throw new DataverseError('the connection dropped'); return dv.get(p); };
+  const { out } = go(['resolve', head.sbrm_number, a.sbrm_number, next.sbrm_number, 'fixed', 'x'], deps(flaky));
+  assert.match(out, new RegExp(`Also closed: ${a.sbrm_number}\\.`), out);
+  assert.doesNotMatch(out, /Skipped|Not attempted/, out);
+  assert.match(out, new RegExp(`${next.sbrm_number} was not changed`), out);
+});
+
 test('batch resolve: cancel leaves every item open', () => {
   const dv = fakeDv();
   const rows = [openReport(dv), openReport(dv)];

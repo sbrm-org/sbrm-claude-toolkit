@@ -5,7 +5,7 @@
 // who is asking, whether they may write, which columns exist and what they are called,
 // each target's CURRENT values, duplicates, and the linked records' real names.
 
-const { loadTable, choiceLabels, refTable, dateBehaviours, isChoice, NUMERIC, OWNER, OWNER_SETS } = require('./meta');
+const { loadTable, choiceLabels, refTable, dateBehaviours, textLimits, isChoice, NUMERIC, OWNER, OWNER_SETS } = require('./meta');
 const closedYear = require('./closedyear');
 const { toLocalMidnight, dateOnlyErrors } = require('./localdate');
 const { resolveAccess, TOOLKIT_SETS, LOG_TABLES, APP_DEFINITION_SETS } = require('./access');
@@ -251,6 +251,20 @@ function planJob(dv, job, { envs, access, warnRows }) {
     if (dateErrs.length) throw new PlanRefused(dateErrs, 'invalid_job');
   }
 
+  // Text longer than a column holds is refused here, per row, not by Dataverse part-way through an apply (pool
+  // #6j9Rj59j4qjcjgwr: D-3039 wrote 1 of 2, S-1202 wrote 6 of 7). Read only when the job writes a text column.
+  const textTypes = [...new Set(Object.values(columns).filter((c) => c.kind === 'plain' && (c.type === 'String' || c.type === 'Memo')).map((c) => c.type))];
+  const maxLen = textTypes.length ? textLimits(dv, table, textTypes) : new Map();
+  const tooLong = (body) => {
+    for (const [key, v] of Object.entries(body)) {
+      const col = columns[key];
+      if (!col || typeof v !== 'string' || !maxLen.has(col.attr)) continue;
+      const max = maxLen.get(col.attr);
+      if (v.length > max) return `${col.label} is ${v.length} characters long; the column holds at most ${max}. Shorten it and plan again`;
+    }
+    return null;
+  };
+
   const hasState = table.attrs.has('statecode');
   // The closed-year guard (DESIGN.md §8d): the book-date column of a guarded table, from envs.json.
   const guard = closedYear.guardFor(envInfo, job.table);
@@ -308,6 +322,7 @@ function planJob(dv, job, { envs, access, warnRows }) {
     const changes = [];
     let why = null;
     const warnings = r.warning ? [r.warning] : [];
+    why = tooLong(r.body);
 
     // Expected values in read-back form (lookups compare by GUID).
     const expected = {};

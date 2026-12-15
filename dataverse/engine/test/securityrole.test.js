@@ -484,3 +484,22 @@ test('mutation gaps (11/9, round 2): a name taken while the approval waits is re
   const { res } = await applied(plan, dv);
   assert.match(res.entry.rows[0].outcome, /unexpected prvWriteSharePointData \(Global\)/);
 });
+
+// Pool #6j9WcPGC4QJ4w96r: a read-back that throws after the write landed is "read-back failed", never "failed".
+test('a new role or a delete that went through but could not be read back is never logged as failed', async () => {
+  const { readsFailAfter, READ_BACK_FAILED } = require('./reads_fail_after');
+  let dv = dvAs();
+  const plan = await S.planSecurityRole(dv, valid(job()), ctx());
+  readsFailAfter(dv, 'addRolePrivileges');
+  let { res } = await applied(plan, dv);
+  assert.equal(res.outcome, 'applied with problems');
+  assert.match(res.entry.rows[0].outcome, READ_BACK_FAILED, 'create');
+  assert.ok(res.entry.rows[0].id, 'the role id is logged');
+
+  dv = dvAs();
+  const made = await applied(await S.planSecurityRole(dv, valid(job()), ctx()), dv);
+  const undo = await S.planSecurityRoleRevert(dv, entryFrom(made.res), ctx());
+  readsFailAfter(dv, 'deleteRole');
+  ({ res } = await applied(undo, dv));
+  assert.match(res.entry.rows[0].outcome, READ_BACK_FAILED, 'delete');
+});

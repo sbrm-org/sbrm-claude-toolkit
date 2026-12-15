@@ -128,6 +128,10 @@ must also allow the change (the health check says when it does not). Want more a
 `node "<toolkit>/dataverse/engine/dataverse-write.js" <command>`, where `<toolkit>` is this plugin's
 folder: two levels up from this skill's own base directory (`<base>/../..`). Go by the base directory, not
 a guessed cache path: a machine can hold several toolkit versions, or run one from a local folder.
+⚠ **Never pick the newest version folder on disk.** An update can land while this session runs; the session's
+guard accepts an apply only on the engine of the toolkit it LOADED, which is this skill's base directory, so an
+apply on a newer folder is refused. Run `plan` with the engine at the base directory, then apply with the exact
+`To write it:` line that plan printed. Don't carry an engine path from notes or an earlier session either.
 Verify the path on first use and say it in full whenever you hand the person a command.
 
 ## Making a change

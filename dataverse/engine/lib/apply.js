@@ -186,7 +186,32 @@ function landedAfterTimeout(dv, plan, row, e, sleep, clock) {
 //   a gift: Daian 10/13 and 10/15), the row is re-checked as step 1 does and written ONCE more with the fresh stamp;
 //   when they did move, the refusal stands.
 //   a timeout: the outcome comes from re-reading the record (landedAfterTimeout), never from the error.
-function writeOne(dv, plan, row, etag, now, sleep, clock) {
+// A read-back that disagrees is re-read ONCE, strong, after SETTLE_MS (pool #6j9Rj4C4HjCPM3GJ (b)): an app's own flow can
+// rework a record for some seconds after a write (Sober Living plan 20261125-162852-4bbf73bb: every planned value on the
+// record, modifiedon 11 s after, logged 0 written). Clean on the re-read = written, with a note; still off, or a re-read
+// that fails, = the mismatch stands. Never a second write.
+// At most SETTLE_MAX_WAITS waits per apply (advisor review 12/14/26): with no cap, a job where something rewrote a column
+// on every row waited count x 15 s with nothing logged until the end. Past the cap a mismatch stands as read.
+const SETTLE_MS = 15 * 1000;
+const SETTLE_MAX_WAITS = 3;
+function settled(dv, plan, row, res, sleep, budget) {
+  if (!res || !res.w || !res.w.bad.length) return res;
+  if (!budget || budget.left <= 0) return res;
+  budget.left -= 1;
+  sleep(SETTLE_MS);
+  let again;
+  try { again = readBack(dv, plan, row, res.w.rid, { strong: true }); } catch { return res; }
+  const note = again.bad.length
+    ? null
+    : `read back as planned on a second read ${SETTLE_MS / 1000} s after the write (the first read showed ${res.w.bad.join(', ')} not yet as planned, likely while an app flow was still working on the record)`;
+  return { ...res, w: again, note: [res.note, note].filter(Boolean).join('; ') || null };
+}
+
+function writeOne(dv, plan, row, etag, now, sleep, clock, budget) {
+  return settled(dv, plan, row, writeOneRaw(dv, plan, row, etag, now, sleep, clock), sleep, budget);
+}
+
+function writeOneRaw(dv, plan, row, etag, now, sleep, clock) {
   let note = null;
   try {
     try {
@@ -307,9 +332,26 @@ function finishApply({ plan, view, standing, moved, me, dv, confirm, now, file, 
 
   // 3. write, read back, log, consume
   const rows = [];
-  for (const { row, etag } of standing) {
+  // 1.11.53 C1 review round 4 F2 (pool #6j9W5p6r3HXQj2RJ): the lock is read again before each LATER row (one GET), so a
+  // lock declared mid-loop stops the rest instead of letting them land in the newly closed year (hard rule 5). An
+  // unreadable lock stops them too (fail closed). Rows already written stay in the entry as written.
+  let stopped = null;
+  const settleBudget = { left: SETTLE_MAX_WAITS };
+  for (const [i, { row, etag }] of standing.entries()) {
     const out = { name: row.name, id: row.id, changes: row.changes, before: row.before, body: row.body };
-    const { w, note, outcome, rid } = writeOne(dv, plan, row, etag, now, sleep, clock);
+    if (!stopped && i > 0 && plan.closed_year_column) {
+      try {
+        if (JSON.stringify(closedYear.load(dv)) !== JSON.stringify(fyLock)) stopped = 'the fiscal-year lock (sbrm_ClosedFiscalYears) changed during the apply';
+      } catch (e) {
+        stopped = `the fiscal-year lock (sbrm_ClosedFiscalYears) could not be read again during the apply (${(e && e.message) || e})`;
+      }
+    }
+    if (stopped) {
+      out.outcome = `not attempted: ${stopped}, so this row was not sent. Make a new plan to re-check it`;
+      rows.push(out);
+      continue;
+    }
+    const { w, note, outcome, rid } = writeOne(dv, plan, row, etag, now, sleep, clock, settleBudget);
     if (w) {
       out.id = w.rid;
       out.after = w.after;

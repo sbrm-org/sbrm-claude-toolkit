@@ -326,6 +326,51 @@ test('an undo with no env named reports why a Write Log row was refused, not tha
   assert.doesNotMatch(out, /no applied entry/);
 });
 
+// 1.11.53 C1 review round 4 F5 (pool #6j9W5qMqqcG9QQ9r): a Write Log row whose entry has no JSON block, malformed JSON,
+// or a split payload that does not join into JSON threw a plain Error that locate() swallowed, so the undo said
+// "no applied entry" for a row that is there but damaged.
+test('an undo with no env named reports a damaged Write Log entry, not that there is no entry', () => {
+  const LOG = 'sbrm_dataversewritelogs';
+  const other = '20261007-000000-0000abce';
+  const fenced = (o) => '```json\n' + JSON.stringify(o) + '\n```';
+  const cases = {
+    'no JSON block': { [other]: 'a row someone typed with no entry block' },
+    'malformed JSON': { [other]: '```json\n{"plan_id": "' + other + '", \n```' },
+    'JSON that is not an entry': { [other]: '```json\n"only a string"\n```' },
+    'a JSON array': { [other]: '```json\n[]\n```' }, // 1.11.54 C1 review F7, with the three below
+    'a split payload that joins into an array': { [other]: fenced({ plan_id: other, log_trimmed: 'split', parts: 1, part: 1, chunk: '[]' }) },
+    'a split payload that joins into null': { [other]: fenced({ plan_id: other, log_trimmed: 'split', parts: 1, part: 1, chunk: 'null' }) },
+    'a later part that is an array': {
+      [other]: fenced({ plan_id: other, log_trimmed: 'split', parts: 2, part: 1, chunk: '{' }),
+      [`${other}-p2`]: '```json\n[]\n```',
+    },
+    'a first part whose slice is not text': { [other]: fenced({ plan_id: other, log_trimmed: 'split', parts: 2, part: 1, chunk: 5 }) }, // r2 F8
+    'a second part with another number': {
+      [other]: fenced({ plan_id: other, log_trimmed: 'split', parts: 2, part: 1, chunk: '{' }),
+      [`${other}-p2`]: fenced({ plan_id: other, log_trimmed: 'split', parts: 2, part: 3, chunk: '}' }),
+    },
+    'damaged split payload': {
+      [other]: fenced({ plan_id: other, log_trimmed: 'split', parts: 2, part: 1, chunk: '{"plan_id":' }),
+      [`${other}-p2`]: fenced({ plan_id: other, log_trimmed: 'split', parts: 2, part: 2, chunk: ' not json at all' }),
+    },
+  };
+  for (const [label, rows] of Object.entries(cases)) {
+    const dv = fakeDv();
+    let n = 0;
+    for (const [key, entry] of Object.entries(rows)) {
+      n += 1;
+      dv.data[LOG] = dv.data[LOG] || {};
+      dv.data[LOG][`eeeeeeee-0000-0000-0000-00000000000${n}`] = { sbrm_planid: key, sbrm_entry: entry, createdon: new Date().toISOString() };
+    }
+    const { code, run } = go(['revert', other], deps(dv));
+    assert.notEqual(code, 0, label);
+    const out = run.output.join('\n');
+    assert.match(out, new RegExp(`Write Log entry for plan ${other} (is damaged|says it is split, but|does not match it)`), `${label}: ${out}`);
+    assert.match(out, /local log on the computer that applied it/, label);
+    assert.doesNotMatch(out, /no applied entry/, label);
+  }
+});
+
 test('the real CLI refuses apply and resolve with a substitute Dataverse CLI named (final re-verify)', () => {
   const { spawnSync } = require('child_process');
   const engine = path.join(__dirname, '..', 'dataverse-write.js');

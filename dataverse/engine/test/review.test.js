@@ -141,16 +141,53 @@ test('toolkit: a machine line says how old its last check-in is', () => {
   assert.match(render(s), /Alex Rivera +current 1\.11\.9 +ALEX-MAC, checked 10\/8 9:00 AM \(6 days ago\)/);
 });
 
-test('toolkit: check-ins that stop while the person\'s other events keep arriving are flagged', () => {
+// Pool #6j9Rj8qJ4Gg9Hrwr: a check-in is sent only when the running/installed/main/state key CHANGES, so a machine that
+// stays current between releases sends none and was flagged (12/14: Dylan's DGROSS-LT, last check-in 12/9, current, its
+// health check passing). Flagged only when its state SHOULD have changed (a release out after its last check-in, with
+// the person active after the release) or the person's health check lists events set aside.
+const LATER = ci('slee@example.org', 'Sam Lee', '2026-10-10T09:00:00', 'SAM-PC', '1.11.10', '1.11.10', '1.11.10', 'current'); // 1.11.10 out 10/10
+test('toolkit: a machine that stays current between releases is never flagged as check-ins not arriving', () => {
   const s = summarize(toolkitWeek([
     ci('arivera@example.org', 'Alex Rivera', '2026-10-08T09:00:00', 'ALEX-MAC', '1.11.9', '1.11.9', '1.11.9', 'current'),
   ], { events: [ev('arivera@example.org', 'Alex Rivera', '2026-10-13T15:00:00', { machine: 'ALEX-MAC' })] }));
+  assert.ok(!/not arriving/i.test(render(s)), render(s));
+  assert.match(render(s), /Alex Rivera +current 1\.11\.9 +ALEX-MAC, checked 10\/8 9:00 AM \(6 days ago\)/);
+});
+
+test('toolkit: a release after the last check-in does not flag a person who has not been active since it came out', () => {
+  // 1.11.10 out 10/12 (Sam's check-in); Alex's last check-in 10/8, last other event 10/10: nothing to have checked in with
+  const s = summarize(toolkitWeek([
+    ci('arivera@example.org', 'Alex Rivera', '2026-10-08T09:00:00', 'ALEX-MAC', '1.11.9', '1.11.9', '1.11.9', 'current'),
+    ci('slee@example.org', 'Sam Lee', '2026-10-12T09:00:00', 'SAM-PC', '1.11.10', '1.11.10', '1.11.10', 'current'),
+  ], { main: { version: '1.11.10', fetched: true }, events: [ev('arivera@example.org', 'Alex Rivera', '2026-10-10T15:00:00', { machine: 'ALEX-MAC' })] }));
+  assert.ok(!/not arriving/i.test(render(s)), render(s));
+});
+
+test('toolkit: a health check listing set-aside events flags check-ins not arriving even with no release since', () => {
+  const s = summarize(toolkitWeek([
+    ci('arivera@example.org', 'Alex Rivera', '2026-10-08T09:00:00', 'ALEX-MAC', '1.11.9', '1.11.9', '1.11.9', 'current'),
+  ], { events: [ev('arivera@example.org', 'Alex Rivera', '2026-10-13T15:00:00', { machine: 'ALEX-MAC', kind: 'health check', code: 'health_failed', headline: 'Health check: 1 problem(s): Set aside on this machine' })] }));
+  assert.match(render(s), /Alex Rivera +WARN check-ins not arriving/);
+});
+
+// 1.11.54 C1 review F9: a check that also finds an extra connection is recorded as "drift", with both labels in its headline.
+test('toolkit: a health check with drift AND set-aside events flags it too', () => {
+  const s = summarize(toolkitWeek([
+    ci('arivera@example.org', 'Alex Rivera', '2026-10-08T09:00:00', 'ALEX-MAC', '1.11.9', '1.11.9', '1.11.9', 'current'),
+  ], { events: [ev('arivera@example.org', 'Alex Rivera', '2026-10-13T15:00:00', { machine: 'ALEX-MAC', kind: 'health check', code: 'drift', headline: 'Health check: 2 problem(s): Set aside on this machine; Extra Dataverse connection' })] }));
+  assert.match(render(s), /Alex Rivera +WARN check-ins not arriving/);
+});
+
+test('toolkit: check-ins that stop while the person\'s other events keep arriving are flagged', () => {
+  const s = summarize(toolkitWeek([
+    ci('arivera@example.org', 'Alex Rivera', '2026-10-08T09:00:00', 'ALEX-MAC', '1.11.9', '1.11.9', '1.11.9', 'current'), LATER,
+  ], { main: { version: '1.11.10', fetched: true }, events: [ev('arivera@example.org', 'Alex Rivera', '2026-10-13T15:00:00', { machine: 'ALEX-MAC' })] }));
   const out = render(s);
   assert.match(out, /Alex Rivera +WARN check-ins not arriving: last 10\/8 9:00 AM \(6 days ago\), other events up to 10\/13 3:00 PM/);
   assert.match(brief(s), /Alex CHECK-INS NOT ARRIVING/);
   // Check-ins fresh, or no other events since the last one: no flag.
-  const fresh = summarize(toolkitWeek([ci('arivera@example.org', 'Alex Rivera', '2026-10-13T16:00:00', 'ALEX-MAC', '1.11.9', '1.11.9', '1.11.9', 'current')],
-    { events: [ev('arivera@example.org', 'Alex Rivera', '2026-10-13T15:00:00', { machine: 'ALEX-MAC' })] }));
+  const fresh = summarize(toolkitWeek([ci('arivera@example.org', 'Alex Rivera', '2026-10-13T16:00:00', 'ALEX-MAC', '1.11.10', '1.11.10', '1.11.10', 'current'), LATER],
+    { main: { version: '1.11.10', fetched: true }, events: [ev('arivera@example.org', 'Alex Rivera', '2026-10-13T15:00:00', { machine: 'ALEX-MAC' })] }));
   assert.ok(!/not arriving/.test(render(fresh)));
 });
 
@@ -158,8 +195,8 @@ test('toolkit: check-ins that stop while the person\'s other events keep arrivin
 // and the flag was never reached, so the warning vanished exactly when the stoppage had lasted longest.
 test('toolkit: check-ins stopped for longer than the machine window are still flagged while other events arrive', () => {
   const s = summarize(toolkitWeek([
-    ci('arivera@example.org', 'Alex Rivera', '2026-09-20T09:00:00', 'ALEX-MAC', '1.11.9', '1.11.9', '1.11.9', 'current'),
-  ], { events: [ev('arivera@example.org', 'Alex Rivera', '2026-10-13T15:00:00', { machine: 'ALEX-MAC' })] }));
+    ci('arivera@example.org', 'Alex Rivera', '2026-09-20T09:00:00', 'ALEX-MAC', '1.11.9', '1.11.9', '1.11.9', 'current'), LATER,
+  ], { main: { version: '1.11.10', fetched: true }, events: [ev('arivera@example.org', 'Alex Rivera', '2026-10-13T15:00:00', { machine: 'ALEX-MAC' })] }));
   assert.match(render(s), /Alex Rivera +WARN check-ins not arriving: last 9\/20 9:00 AM \(24 days ago\), other events up to 10\/13 3:00 PM/);
   assert.match(brief(s), /Alex CHECK-INS NOT ARRIVING/);
   // no other events since: still the quiet line
@@ -192,7 +229,9 @@ test('toolkit: three days after a release with no stale proof = not updated; no 
     ci('jpark@example.org', 'Jordan Park', '2026-10-13T09:00:00', 'JP', '1.11.8', 'unknown', '1.11.9', 'unknown'),
   ]));
   const out = render(s);
-  assert.match(out, /Alex Rivera +WARN not updated 4 days after 1\.11\.9 shipped \(no session open 1h\+ since; ask them to update by hand\)/);
+  // Pool #6j9Rj8qJ4Gg9Hrwr (b): an observation, never "ask them to update by hand" (ruled 10/19/26: never nudge staff).
+  assert.match(out, /Alex Rivera +WARN not updated 4 days after 1\.11\.9 shipped \(no session open 1h\+ since; the automatic update has not brought it yet\)/);
+  assert.doesNotMatch(out, /ask them to update/);
   assert.match(out, /Sam Lee +no check-in since 9\/20 \(OLD-PC\)/);
   assert.match(out, /Dylan Gross +ahead of main \(1\.11\.10\)/, 'numeric order; never "current"');
   assert.match(out, /Jordan Park +install record missing \(JP\): a dev copy, or installed_plugins\.json unreadable; ask/);

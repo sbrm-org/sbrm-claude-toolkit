@@ -127,3 +127,41 @@ test('CLI: the warning line carries the note, and is empty when the file went', 
   assert.equal(planLeftLine({ plan_left: 'the plan file could not be removed (EACCES): x.json.' }),
     'WARNING: the plan file could not be removed (EACCES): x.json.');
 });
+
+// 1.11.53 C1 release review round 2 F2 (pool #6j9VrPHr55mpfJrJ): the leftover file was only warned about. A rows CREATE's
+// recheck reads only the closed year and the optional dup_filter, so the same create applied again (approved) wrote its
+// records twice and a second Write Log row with the same plan id, after which neither could be undone from the log.
+// Now spending a plan leaves a marker outside the plans folder, and loading a plan with a marker refuses.
+test('a create whose plan file could not be removed is refused on a second apply, before any write', () => {
+  const { findEntry } = require('../lib/revert');
+  const dv = fakeDv();
+  const res0 = validateJob({
+    contract: 'sbrm-dv-job/1', kind: 'rows', env: 'donorapp', table: 'contacts', source: 'test', reason: 'Test.', mode: 'create',
+    intent: { verb: 'create', count: 1, table: 'contacts', fields: ['lastname'] },
+    rows: [{ name: 'Twice Only', body: { lastname: 'Twice' } }],
+  }, { envs: ENVS });
+  assert.deepEqual(res0.errors, []);
+  const { id, file } = savePlan(planJob(dv, res0.job, { envs: ENVS, access: ACCESS }));
+  const count = () => Object.values(dv.data.contacts).filter((c) => c.lastname === 'Twice').length;
+  const first = applyPlan(id, { access: ACCESS, connect: () => dv, confirm: () => ({ approved: true }), fs: lockedFs() });
+  assert.equal(first.outcome, 'applied');
+  assert.equal(count(), 1);
+  assert.ok(fs.existsSync(file), 'the plan file is still there');
+  const writesBefore = dv.calls.filter((c) => c.method !== 'GET').length;
+  assert.throws(() => applyPlan(id, { access: ACCESS, connect: () => dv, confirm: () => ({ approved: true }) }), /already applied/);
+  assert.equal(count(), 1, 'no second record');
+  assert.equal(dv.calls.filter((c) => c.method !== 'GET').length, writesBefore, 'nothing sent');
+  assert.equal(findEntry(dv, id).plan_id, id, 'the first entry is still the one the log returns');
+});
+
+test('a plan file removed normally leaves no marker problem: a fresh plan still applies', () => {
+  const dv = fakeDv();
+  const res0 = validateJob({
+    contract: 'sbrm-dv-job/1', kind: 'rows', env: 'donorapp', table: 'contacts', source: 'test', reason: 'Test.', mode: 'update',
+    intent: { verb: 'update', count: 1, table: 'contacts', fields: ['address1_city'] },
+    rows: [{ name: 'Bob Sample', id: IDS.bob, body: { address1_city: 'Carpinteria' } }],
+  }, { envs: ENVS });
+  const { id } = savePlan(planJob(dv, res0.job, { envs: ENVS, access: ACCESS }));
+  assert.equal(applyPlan(id, { access: ACCESS, connect: () => dv, confirm: () => ({ approved: true }) }).outcome, 'applied');
+  assert.throws(() => applyPlan(id, { access: ACCESS, connect: () => dv, confirm: () => ({ approved: true }) }), /already applied|no plan/);
+});

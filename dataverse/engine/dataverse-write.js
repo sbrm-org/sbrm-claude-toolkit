@@ -213,13 +213,15 @@ function config() {
 
 // A refusal raised by the CLI itself. `nothing` says what did not happen ("planned" / "written").
 class Refusal extends Error {
-  constructor(code, title, reasons, { nothing = code === 'usage' ? 'done' : 'planned', exitCode = 1 } = {}) {
+  // `written`, when given, replaces "Nothing was <nothing>." for a stop after some writes (resolve part-way, 1.11.54).
+  constructor(code, title, reasons, { nothing = code === 'usage' ? 'done' : 'planned', exitCode = 1, written = null } = {}) {
     super(`${title}: ${reasons.join(' ')}`);
     this.name = 'Refusal';
     this.code = code;
     this.title = title;
     this.reasons = reasons;
     this.nothing = nothing;
+    this.written = written;
     this.exitCode = exitCode;
   }
 }
@@ -379,7 +381,7 @@ async function applyMergeCmd(run, deps, id, record, file) {
     console.log(`\nCancelled. Nothing was ${record.kind === 'unmerge' ? 'written' : 'merged'}. The plan is kept: apply it again, or make a new one.`);
   } else {
     const verb = record.kind === 'unmerge' ? ['written', 'not written'] : ['merged', 'not merged'];
-    console.log(`\n${res.outcome.toUpperCase()}: ${res.written} ${verb[0]}, ${res.rows.length - res.written} ${verb[1]}, ${res.left_out.length} left out.\n`);
+    console.log(`\n${res.outcome.toUpperCase()}: ${res.written} ${verb[0]}, ${res.rows.length - res.written} ${verb[1]}${log.unverified(res)}, ${res.left_out.length} left out.\n`);
     for (const r of res.rows) console.log(`  ${r.outcome === 'written' ? 'OK ' : '!! '} ${r.name}${r.outcome === 'written' ? '' : `  ${r.outcome}`}`);
   }
   console.log(logged.rowOk
@@ -403,7 +405,7 @@ async function applyAppCmd(run, deps, id, record, file, app) {
   if (res.outcome === 'cancelled') {
     console.log(`\nCancelled. Nothing was changed.${res.entry.note ? ` (${res.entry.note})` : ''} The plan is kept: apply it again, or make a new one.`);
   } else {
-    console.log(`\n${res.outcome.toUpperCase()}: ${res.written} done, ${res.rows.length - res.written} not done, ${res.left_out.length} left out.\n`);
+    console.log(`\n${res.outcome.toUpperCase()}: ${res.written} done, ${res.rows.length - res.written} not done${log.unverified(res)}, ${res.left_out.length} left out.\n`);
     for (const r of res.rows) console.log(`  ${r.outcome === 'written' ? 'OK ' : '!! '} ${r.name}${r.outcome === 'written' ? '' : `  ${r.outcome}`}`);
   }
   console.log(logged.rowOk
@@ -957,7 +959,7 @@ function cmdDoctor(run, deps, args = []) {
     used,
     chosen: chosen ? chosen.filter((a) => envs[a]) : null,
     profiles: chosen ? (deps.authList || realAuthList)() : null,
-    pending: () => ({ events: events.pendingCount(), logs: pendingLogCount(), parked: events.parkedCount() }),
+    pending: () => ({ events: events.pendingCount(), logs: pendingLogCount(), parked: events.parkedCount(), parkedList: events.parkedList() }),
     sendPending: (reached) => {
       for (const env of reached) {
         events.flush(deps.eventConnection(envs[env].host), env);
@@ -1258,20 +1260,51 @@ function cmdResolve(run, deps, args) {
   const closed = [];
   const skipped = [];
   const also = [];
-  for (const { want, id, repeats } of items) {
-    // Re-read just before writing: an earlier item's health-check fold, or someone else, may have closed it.
-    const cur = dv.get(`${events.EVENT_SET}(${id})?$select=sbrm_status`);
-    if (cur.sbrm_status !== 'open') { skipped.push(want); continue; }
-    dv.update(events.EVENT_SET, id, body, cur['@odata.etag']);
-    const back = dv.get(`${events.EVENT_SET}(${id})?$select=sbrm_status,sbrm_resolution`);
-    if (back.sbrm_status !== 'resolved') throw new Error(`${want} did not read back as resolved (status ${back.sbrm_status})${closed.length ? `; already closed in this set: ${closed.join(', ')}` : ''}`);
-    closed.push(want);
-    for (const r of repeats) {
-      const rc = dv.get(`${events.EVENT_SET}(${r.sbrm_dataverseeventid})?$select=sbrm_status`);
-      if (rc.sbrm_status !== 'open') continue;
-      dv.update(events.EVENT_SET, r.sbrm_dataverseeventid, { ...body, sbrm_resolutionnote: `${note} (closed with ${want}: same machine, earlier run)` }, rc['@odata.etag']);
-      if (dv.get(`${events.EVENT_SET}(${r.sbrm_dataverseeventid})?$select=sbrm_status`).sbrm_status === 'resolved') also.push(r.sbrm_number);
+  // 1.11.53 C1 review round 4 F4 (pool #6j9W5pqQ2h2VmF2r): an error once updates have started must say what closed,
+  // not reach failure()'s "Nothing was written". `attempting` = the number in hand (an item, or one of a
+  // health check's earlier runs: 1.11.54 C1 review F5); `sent` = its update was sent but not yet read back resolved (so
+  // it may have closed); `gone` = an earlier run found already closed. Every number the approval named is in one group.
+  let attempting = null;
+  let sent = null;
+  const gone = [];
+  try {
+    for (const { want, id, repeats } of items) {
+      attempting = want;
+      // Re-read just before writing: an earlier item's health-check fold, or someone else, may have closed it.
+      const cur = dv.get(`${events.EVENT_SET}(${id})?$select=sbrm_status`);
+      if (cur.sbrm_status !== 'open') { skipped.push(want); continue; }
+      sent = want;
+      dv.update(events.EVENT_SET, id, body, cur['@odata.etag']);
+      const back = dv.get(`${events.EVENT_SET}(${id})?$select=sbrm_status,sbrm_resolution`);
+      if (back.sbrm_status !== 'resolved') throw new Error(`it did not read back as resolved (status ${back.sbrm_status})`);
+      sent = null;
+      closed.push(want);
+      for (const r of repeats) {
+        attempting = r.sbrm_number;
+        const rc = dv.get(`${events.EVENT_SET}(${r.sbrm_dataverseeventid})?$select=sbrm_status`);
+        if (rc.sbrm_status !== 'open') { gone.push(r.sbrm_number); continue; }
+        sent = r.sbrm_number;
+        dv.update(events.EVENT_SET, r.sbrm_dataverseeventid, { ...body, sbrm_resolutionnote: `${note} (closed with ${want}: same machine, earlier run)` }, rc['@odata.etag']);
+        const rb = dv.get(`${events.EVENT_SET}(${r.sbrm_dataverseeventid})?$select=sbrm_status`);
+        if (rb.sbrm_status !== 'resolved') throw new Error(`it did not read back as resolved (status ${rb.sbrm_status})`);
+        sent = null;
+        also.push(r.sbrm_number);
+      }
     }
+  } catch (e) {
+    const why = (e && e.message) || String(e);
+    const lines = [closed.length ? `Closed before the failure: ${closed.join(', ')}.` : 'Nothing in this set was closed before the failure.'];
+    if (also.length) lines.push(`Also closed: ${also.join(', ')}.`);
+    if (sent) lines.push(`${sent} may have closed: its update was sent, but ${why}. Check it in the review before resolving it again.`);
+    else if (attempting && also.includes(attempting)) lines.push(`Stopped reading ${attempting} again: ${why}`);
+    else if (attempting) lines.push(`${attempting} was not changed: ${why}`);
+    const every = items.flatMap((it) => [it.want, ...it.repeats.map((r) => r.sbrm_number)]);
+    const left = [...new Set(every)].filter((x) => x !== attempting && ![...closed, ...also, ...skipped, ...gone].includes(x));
+    if (left.length) lines.push(`Not attempted: ${left.join(', ')}.`);
+    const already = [...new Set([...skipped, ...gone])].filter((x) => x !== attempting && ![...closed, ...also].includes(x));
+    if (already.length) lines.push(`Skipped (already closed): ${already.join(', ')}.`);
+    throw new Refusal(e instanceof DataverseError ? 'dataverse_error' : 'crash', 'resolve stopped part-way', lines,
+      { written: closed.length || also.length || sent ? 'Part of it was written: see below.' : 'Nothing was written.' });
   }
   const alsoText = also.length ? ` Also closed: ${also.join(', ')}.` : '';
   if (!batch) {
@@ -1317,7 +1350,7 @@ function failure(run, e) {
   let headline;
   let exitCode = 1;
   if (e instanceof Refusal) {
-    console.log(`\nREFUSED: ${e.title}. Nothing was ${e.nothing}.\n`);
+    console.log(e.written ? `\nSTOPPED: ${e.title}. ${e.written}\n` : `\nREFUSED: ${e.title}. Nothing was ${e.nothing}.\n`);
     for (const r of e.reasons) console.log(`  ${r}`);
     console.log('');
     headline = `Refused (${e.title}): ${e.reasons[0] || ''}`;
