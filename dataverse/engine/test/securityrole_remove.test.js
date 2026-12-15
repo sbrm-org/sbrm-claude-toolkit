@@ -582,8 +582,8 @@ test('apply (remove): a change while the approval waited to holders, team member
     await applyRefused(applied(plan, dv, { confirm: () => { change(dv); return { approved: true }; } }), re, 'snapshot_moved').catch((e) => { throw new Error(`${what}: ${e.message}`); });
     assert.deepEqual(nonGets(dv), [], what);
   }
-  // The same changes made BEFORE the prompt are refused before anyone is asked (not a team's members: a removal's plan
-  // and prompt name the teams, not their members, so the members are read just before the prompt and compared after).
+  // The same changes made BEFORE the prompt are refused before anyone is asked. (A team's members are covered by the
+  // pool #6j9Rc7wgQhx4qFqr test below: since 1.11.54 the plan carries them too.)
   const BEFORE = [/^who holds the role '#_ SBRM Normal'.* changed since the plan/, /^'#_ SBRM Normal' is in another business unit than the plan read/];
   for (const [i, [what, change]] of WAITS.slice(1).entries()) {
     const dv = dvAs();
@@ -601,6 +601,106 @@ test('apply (restore): a change while the approval waited to holders, team membe
     const undo = await S.planSecurityRoleRevert(dv, entryFrom(res), ctx());
     dv.calls.length = 0;
     await applyRefused(applied(undo, dv, { confirm: () => { change(dv); return { approved: true }; } }), re, 'snapshot_moved').catch((e) => { throw new Error(`${what}: ${e.message}`); });
+    assert.deepEqual(nonGets(dv), [], what);
+  }
+});
+
+// Pool #6j9Rc7wgQhx4qFqr: a removal's (and a restore's) plan carries each holding team's members by account, so a person
+// added to a holding team between plan and apply is compared, as an add's plan already was (1.11.52). An older plan
+// without members is refused, never passed.
+test('remove and restore plans carry team members; a member added between plan and apply is refused before the prompt', async () => {
+  const addMember = (d) => { d.data.members.push({ user: IDS.me, team: IDS.team }); };
+  {
+    const dv = dvAs();
+    const plan = await S.planSecurityRole(dv, valid(job()), ctx());
+    assert.ok(Array.isArray(plan.members), 'a removal plan carries members');
+    addMember(dv);
+    await applyRefused(applied(plan, dv, { confirm: () => { throw new Error('asked first'); } }), /changed since the plan/, 'snapshot_moved');
+    assert.deepEqual(nonGets(dv), []);
+  }
+  {
+    const dv = dvAs();
+    const { res } = await applied(await S.planSecurityRole(dv, valid(job()), ctx()), dv);
+    const undo = await S.planSecurityRoleRevert(dv, entryFrom(res), ctx());
+    assert.ok(Array.isArray(undo.members), 'a restore plan carries members');
+    addMember(dv);
+    dv.calls.length = 0;
+    await applyRefused(applied(undo, dv, { confirm: () => { throw new Error('asked first'); } }), /changed since the plan/, 'snapshot_moved');
+    assert.deepEqual(nonGets(dv), []);
+  }
+  {
+    const dv = dvAs();
+    const plan = await S.planSecurityRole(dv, valid(job()), ctx());
+    delete plan.members; // a plan made by 1.11.53 or earlier
+    await applyRefused(applied(plan, dv, { confirm: () => { throw new Error('asked first'); } }), /older toolkit/, 'stale_plan');
+    assert.deepEqual(nonGets(dv), []);
+  }
+});
+
+// 1.11.54 C1 review F1: the members were read once for the plan comparison and again, uncompared, as the picture "at the
+// prompt", so a member added between those two reads passed both checks. The member added right after the plan
+// comparison's read, before the prompt, must be refused, with nothing written.
+test('remove and restore: a member added just after the plan comparison, before the prompt, is refused', async () => {
+  const addAfterRead = (dv) => {
+    const orig = dv.get.bind(dv);
+    let done = false;
+    dv.get = (p, o) => {
+      const r = orig(p, o);
+      if (!done && /^teams\([^)]*\)\/teammembership_association\?/.test(p)) { done = true; dv.data.members.push({ user: IDS.me, team: IDS.team }); }
+      return r;
+    };
+  };
+  {
+    const dv = dvAs();
+    const plan = await S.planSecurityRole(dv, valid(job()), ctx());
+    addAfterRead(dv);
+    await applyRefused(applied(plan, dv), /changed/, 'snapshot_moved');
+    assert.deepEqual(nonGets(dv), []);
+  }
+  {
+    const dv = dvAs();
+    const { res } = await applied(await S.planSecurityRole(dv, valid(job()), ctx()), dv);
+    const undo = await S.planSecurityRoleRevert(dv, entryFrom(res), ctx());
+    dv.calls.length = 0;
+    addAfterRead(dv);
+    await applyRefused(applied(undo, dv), /changed/, 'snapshot_moved');
+    assert.deepEqual(nonGets(dv), []);
+  }
+});
+
+// 1.11.53 C1 review round 4 F1 (pool #6j9W5mRGM2wrHfxr): the role-copy, holder and team-member reads took only the first
+// page. A fake that answers each of those reads in two pages (the first row, then the rest via @odata.nextLink) keeps
+// page 1 identical while the change lands on page 2: the re-check after the Yes must still see it.
+function paged(dv) {
+  const PAGED = /(systemuserroles_association|teamroles_association|teammembership_association)\?|^roles\?\$select=roleid&\$filter=/;
+  const orig = dv.get.bind(dv);
+  dv.get = (p, o) => {
+    const m = /^\/api\/data\/v9\.2\/__page2__\?of=(.*)$/.exec(p);
+    if (m) return { value: (orig(decodeURIComponent(m[1]), o).value || []).slice(1) };
+    const r = orig(p, o);
+    if (PAGED.test(p) && r && Array.isArray(r.value)) return { ...r, value: r.value.slice(0, 1), '@odata.nextLink': `https://example.invalid/api/data/v9.2/__page2__?of=${encodeURIComponent(p)}` };
+    return r;
+  };
+  return dv;
+}
+
+test('apply (remove and restore): the re-check after the Yes reads every page of holders and team members', async () => {
+  const pageTwo = [
+    ['a team holding the role gained a member (page 2)', (d) => { d.data.members.push({ user: IDS.me, team: IDS.team }); }],
+    ['a person was given the role (page 2)', (d) => { d.data.userroles.push({ user: IDS.me, role: IDS.normal }); }],
+  ];
+  for (const [what, change] of pageTwo) {
+    const dv = paged(dvAs());
+    const plan = await S.planSecurityRole(dv, valid(job()), ctx());
+    await applyRefused(applied(plan, dv, { confirm: () => { change(dv); return { approved: true }; } }), /Something changed while the approval was waiting/, 'snapshot_moved').catch((e) => { throw new Error(`remove, ${what}: ${e.message}`); });
+    assert.deepEqual(nonGets(dv), [], what);
+  }
+  for (const [what, change] of pageTwo) {
+    const dv = paged(dvAs());
+    const { res } = await applied(await S.planSecurityRole(dv, valid(job()), ctx()), dv);
+    const undo = await S.planSecurityRoleRevert(dv, entryFrom(res), ctx());
+    dv.calls.length = 0;
+    await applyRefused(applied(undo, dv, { confirm: () => { change(dv); return { approved: true }; } }), /Something changed while the approval was waiting/, 'snapshot_moved').catch((e) => { throw new Error(`restore, ${what}: ${e.message}`); });
     assert.deepEqual(nonGets(dv), [], what);
   }
 });
@@ -669,4 +769,32 @@ test('othersText: one shared list keeps to 420 characters as well, naming fewer 
   // Short names: unchanged, all five shown.
   const SA = { name: 'System Administrator', depth: 'Global' };
   assert.equal(S.othersText(mk([['prvReadsbrm_guest', [SA]]])), 'also given by System Administrator (organization)');
+});
+
+// Pool #6j9WcPGC4QJ4w96r: a read-back that throws after every call landed is "read-back failed", never "failed"; a
+// call that itself fails part-way still says how far it got.
+test('a removal or a give-back that went through but could not be read back is never logged as failed', async () => {
+  const { readsFailAfter, READ_BACK_FAILED } = require('./reads_fail_after');
+  const J = () => valid(job({ remove: [{ table: 'sbrm_guest', access: ['create', 'append'] }] }));
+  let dv = dvAs();
+  const plan = await S.planSecurityRole(dv, J(), ctx());
+  readsFailAfter(dv, 'removeRolePrivilege');
+  let { res } = await applied(plan, dv);
+  assert.equal(res.outcome, 'applied with problems');
+  assert.match(res.entry.rows[0].outcome, READ_BACK_FAILED, 'remove');
+
+  dv = dvAs();
+  const done = await applied(await S.planSecurityRole(dv, J(), ctx()), dv);
+  const undo = await S.planSecurityRoleRevert(dv, entryFrom(done.res), ctx());
+  readsFailAfter(dv, 'addRolePrivileges');
+  ({ res } = await applied(undo, dv));
+  assert.match(res.entry.rows[0].outcome, READ_BACK_FAILED, 'restore');
+
+  dv = dvAs();
+  const p3 = await S.planSecurityRole(dv, J(), ctx());
+  const rm = dv.removeRolePrivilege.bind(dv);
+  let n = 0;
+  dv.removeRolePrivilege = (...a) => { n += 1; if (n === 2) throw new Error('the platform refused'); return rm(...a); };
+  ({ res } = await applied(p3, dv));
+  assert.match(res.entry.rows[0].outcome, /^failed: the platform refused \(1 of 2 taken off before it stopped\)/);
 });

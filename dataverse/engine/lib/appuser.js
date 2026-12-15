@@ -299,12 +299,14 @@ async function applyAppUser(plan, deps, { id, file, fs }) {
   }
 
   const row = { name: plan.action === 'create' ? `application user for ${plan.client_id}` : `${label(liveUser)} (${plan.client_id})`, action: plan.action, client_id: plan.client_id, after: null };
+  let sent = false; // the write was answered: a throw after it is the read-back's (pool #6j9WcPGC4QJ4w96r)
   try {
     if (plan.action === 'create') {
       row.id = null;
       row.before = { exists: false };
       row.unit = plan.unit;
       dv.createAppUser(plan.client_id, plan.unit.id);
+      sent = true;
       const got = usersWithApp(dv, plan.client_id, { strong: true });
       const u = got[0];
       if (got.length === 1) {
@@ -320,13 +322,14 @@ async function applyAppUser(plan, deps, { id, file, fs }) {
       row.id = plan.user.id;
       row.before = { disabled: plan.user.disabled };
       dv.setUserDisabled(plan.user.id, want, etag);
+      sent = true;
       const u = readUser(dv, plan.user.id);
       row.after = u ? { disabled: Boolean(u.isdisabled) } : null;
       row.outcome = u && Boolean(u.isdisabled) === want ? 'written' : `read-back mismatch: ${label(liveUser)} is ${u ? (u.isdisabled ? 'off' : 'on') : 'gone'}`;
       row.changes = [{ label: 'Status', old_text: plan.user.disabled ? 'off' : 'on', new_text: want ? 'off' : 'on' }];
     }
   } catch (e) {
-    row.outcome = `failed: ${e.message}`;
+    row.outcome = sent ? `read-back failed: the write went through but could not be read back: ${e.message}. Read it before doing anything else` : `failed: ${e.message}`;
     row.changes = row.changes || [];
     try {
       if (plan.action === 'create') {
@@ -361,6 +364,8 @@ async function planAppUserRevert(dv, entry, ctx) {
   const r = (entry.rows || [])[0];
   const clientId = obj(r) && typeof r.client_id === 'string' ? r.client_id.trim().toLowerCase() : '';
   if (!obj(r) || !GUID.test(clientId) || clientId === NIL || !ACTIONS.has(r.action)) throw new PlanRefused(['that log entry has no valid application user, client id or action'], 'invalid_job');
+  // 1.11.54 C1 review r2 F4: sent and answered, but never read back: refused, and never called "did not land".
+  if (!obj(r.after) && /^read-back failed/.test(String(r.outcome))) throw new PlanRefused([`that change went through but could not be read back, so the log does not say what it left and nothing is undone from it (${r.outcome}). Read the application user, then change it back with a new job.`], 'nothing_to_undo');
   let action;
   let expect;
   let expectId;

@@ -54,12 +54,15 @@ const { resolveAccess } = require('./access');
 const { ApplyRefused } = require('./apply');
 const { planTooOld, STALE_TEXT, spendPlanFile } = require('./store');
 const { DataverseError } = require('./cli');
+const { nextPath } = require('./query');
 const { GUID } = require('./contract');
 const { atLeast } = require('./levels');
 const severity = require('./severity');
 
 const CONTRACT = 'sbrm-dv-job/1';
 const MAX_AGE_MS = 24 * 3600 * 1000;
+// A throw after the write was answered is the read-back's, never "failed" (pool #6j9WcPGC4QJ4w96r, 12/14/26).
+const READ_BACK_FAILED = (e) => `read-back failed: the write went through but could not be read back: ${e.message}. Read it before doing anything else`;
 const MAX_TABLES = 50;
 const TOP_KEYS = new Set(['contract', 'kind', 'env', 'name', 'description', 'privileges', 'writes', 'role', 'remove', 'add', 'source', 'reason', 'intent']);
 const PRIV_KEYS = new Set(['table', 'access', 'depth', 'privilege']);
@@ -362,11 +365,27 @@ function rolePrivileges(dv, roleId) {
   return (r.RolePrivileges || []).map((p) => ({ name: String(p.PrivilegeName || p.PrivilegeId), id: low(p.PrivilegeId), depth: String(p.Depth) }));
 }
 
+// Every row of a collection read, following @odata.nextLink (1.11.53 C1 review round 4 F1, pool #6j9W5mRGM2wrHfxr): the
+// role-copy, holder and team-member reads took only page 1, so the post-Yes re-check of a removal or restore could miss a
+// change past it. Dataverse's default page is 5,000 rows (none of SBRM's lists comes near); 200 pages is a runaway guard.
+const MAX_PAGES = 200;
+function allRows(dv, p) {
+  const rows = [];
+  let page = dv.get(p);
+  for (let n = 1; ; n += 1) {
+    rows.push(...((page && page.value) || []));
+    const next = nextPath(page && page['@odata.nextLink']);
+    if (!next) return rows;
+    if (n >= MAX_PAGES) throw new Error(`${String(p).split('?')[0]} runs past ${MAX_PAGES} pages; it is read whole or not at all`);
+    page = dv.get(next);
+  }
+}
+
 // A role's root and every business unit's copy of it. The root itself is always included (review F30): a root whose
 // parent-root reads null (isRoot accepts that) would otherwise not be found by the filter.
 function roleCopies(dv, rootId) {
   const ids = [low(rootId)];
-  for (const c of dv.get(`roles?$select=roleid&$filter=${enc(`_parentrootroleid_value eq ${rootId}`)}`).value || []) {
+  for (const c of allRows(dv, `roles?$select=roleid&$filter=${enc(`_parentrootroleid_value eq ${rootId}`)}`)) {
     if (!ids.includes(low(c.roleid))) ids.push(low(c.roleid));
   }
   return ids;
@@ -377,8 +396,8 @@ function holders(dv, rootId) {
   const people = [];
   const teams = [];
   for (const rid of roleCopies(dv, rootId)) {
-    for (const u of dv.get(`roles(${rid})/systemuserroles_association?$select=systemuserid,fullname`).value || []) people.push(String(u.fullname || u.systemuserid));
-    for (const t of dv.get(`roles(${rid})/teamroles_association?$select=teamid,name`).value || []) teams.push(String(t.name || t.teamid));
+    for (const u of allRows(dv, `roles(${rid})/systemuserroles_association?$select=systemuserid,fullname`)) people.push(String(u.fullname || u.systemuserid));
+    for (const t of allRows(dv, `roles(${rid})/teamroles_association?$select=teamid,name`)) teams.push(String(t.name || t.teamid));
   }
   return { people: [...new Set(people)].sort(), teams: [...new Set(teams)].sort() };
 }
@@ -395,7 +414,7 @@ function holdersDetail(dv, rootId, copies = null) {
   let disabled = 0;
   const ids = [];
   for (const rid of copies || roleCopies(dv, rootId)) {
-    for (const u of dv.get(`roles(${rid})/systemuserroles_association?$select=systemuserid,fullname,isdisabled,applicationid`).value || []) {
+    for (const u of allRows(dv, `roles(${rid})/systemuserroles_association?$select=systemuserid,fullname,isdisabled,applicationid`)) {
       const k = low(u.systemuserid);
       if (seen.has(k)) continue;
       seen.add(k);
@@ -406,7 +425,7 @@ function holdersDetail(dv, rootId, copies = null) {
       else if (u.applicationid) apps.push(name);
       else people.push(name);
     }
-    for (const t of dv.get(`roles(${rid})/teamroles_association?$select=teamid,name`).value || []) { teams.push(String(t.name || t.teamid)); ids.push(`team:${low(t.teamid)}`); }
+    for (const t of allRows(dv, `roles(${rid})/teamroles_association?$select=teamid,name`)) { teams.push(String(t.name || t.teamid)); ids.push(`team:${low(t.teamid)}`); }
   }
   // `ids` (round-2 review F2): who holds it by id, so a holder swapped for another account of the same name is a change.
   return { people: people.sort(), apps: apps.sort(), teams: [...new Set(teams)].sort(), disabled, ids: [...new Set(ids)].sort() };
@@ -776,6 +795,7 @@ async function planRemove(dv, job, envInfo, identity, warnRows) {
     source: job.source, reason: job.reason, intent: job.intent, identity: identity.me, access: identity.level,
     cli_version: dv.cliVersion || null, need: 'admin', refused: [], reverts_plan_id: null,
   };
+  plan.members = teamMembers(dv, plan.holders); // pool #6j9Rc7wgQhx4qFqr: compared plan to apply
   plan.severity = severityFor(plan, warnRows);
   return plan;
 }
@@ -836,7 +856,7 @@ function teamMembers(dv, holdersRow) {
     const people = [];
     let disabled = 0;
     const ids = [];
-    for (const u of dv.get(`teams(${teamId})/teammembership_association?$select=systemuserid,fullname,isdisabled`).value || []) {
+    for (const u of allRows(dv, `teams(${teamId})/teammembership_association?$select=systemuserid,fullname,isdisabled`)) {
       // `ids` (review 12/8 F3): every member by account id, so a member swapped for another account of the same name,
       // or one disabled account for another, is a change.
       ids.push(`${low(u.systemuserid)}${u.isdisabled === true ? ':disabled' : ''}`);
@@ -1163,24 +1183,31 @@ const heldBy = (v) => ({ people: v.holders.people, apps: v.holders.apps || [], t
 const unitMoved = (role, plan) => !(plan.unit && plan.unit.id) || !same(role._businessunitid_value, plan.unit.id);
 
 // After the Yes (pool #6j86qx78rRx5P9QJ, 12/12/26; the add's review 12/8 F1 fix carried to remove and restore): who
-// holds the role and the members of each team holding it, by account, read again and compared with the read taken
-// just before the prompt. Not the other roles giving each privilege: that read is the slow one (59 s live on a
+// holds the role and the members of each team holding it, by account, read again and compared with viewNow's read, the
+// one already compared with the plan (1.11.54 C1 review F1: a second, uncompared members read before the prompt let a
+// member added between the two through). Not the other roles giving each privilege: that read is the slow one (59 s live on a
 // 14-privilege undo) and what it shows does not change what is written.
-function stillSameHolders(dv, plan, view, membersAtPrompt) {
+// A remove or restore plan made before 1.11.54 records no team members, so the plan-to-apply comparison cannot be made:
+// it is refused, never passed (pool #6j9Rc7wgQhx4qFqr).
+function needMembers(plan) {
+  if (!Array.isArray(plan.members)) refuse('this plan was made by an older toolkit and does not record the members of the teams holding the role.', 'stale_plan');
+}
+
+function stillSameHolders(dv, plan, view) {
   const holders = holdersDetail(dv, plan.role_id);
-  if (canon(holders) !== canon(view.holders) || canon(teamMembers(dv, holders)) !== canon(membersAtPrompt)) {
+  if (canon(holders) !== canon(view.holders) || canon(teamMembers(dv, holders)) !== canon(view.members)) {
     refuse(`Something changed while the approval was waiting: who holds the role '${plan.name}', or the members of a team holding it, changed (now held by ${holderText(holders)}).`, 'snapshot_moved');
   }
 }
 
 function applyRemove(plan, dv, me, acc, { id, file, fs, confirm, now }) {
+  needMembers(plan);
   const c = editChecks(dv, plan, plan.before);
   if (c.problem) refuse(`${c.problem}.`, c.code);
   if (unitMoved(c.role, plan)) refuse(`'${plan.name}' is in another business unit than the plan read.`, 'snapshot_moved');
   const rowsBad = removeRowsProblem(dv, plan, c.now);
   if (rowsBad) refuse(`${rowsBad}.`, 'plan_tampered');
   const view = viewNow(dv, plan, acc, plan.severity && plan.severity.warn_rows);
-  const membersAtPrompt = teamMembers(dv, view.holders);
   const answer = confirm({ summaryText: securityRoleSummary(view), detailText: securityRoleDetail(view, { id }), title: `SBRM: approve taking privileges off this security role in the ${plan.app}?` });
   const base = baseEntry(plan, me, id, now, view);
   if (!answer.approved) return { entry: { ...base, outcome: 'cancelled', note: answer.note || null, rows: [] }, outcome: 'cancelled', person: me, dv, written: 0, rows: [], left_out: [] };
@@ -1191,7 +1218,7 @@ function applyRemove(plan, dv, me, acc, { id, file, fs, confirm, now }) {
   if (unitMoved(again.role, plan)) refuse(`Something changed while the approval was waiting: '${plan.name}' is in another business unit than the plan read.`, 'snapshot_moved');
   const rowsAgain = removeRowsProblem(dv, plan, again.now);
   if (rowsAgain) refuse(`Something changed while the approval was waiting: ${rowsAgain}.`, 'snapshot_moved');
-  stillSameHolders(dv, plan, view, membersAtPrompt);
+  stillSameHolders(dv, plan, view);
 
   const removed = plan.privileges.map((r) => ({ name: r.privilege_name, id: r.privilege_id, depth: r.depth }));
   // `held_by` (round-2 review F20): who held the role at the approval, kept in the log (the plan file is deleted).
@@ -1214,7 +1241,9 @@ function applyRemove(plan, dv, me, acc, { id, file, fs, confirm, now }) {
     row.after = { privileges: got };
     row.outcome = judge(got);
   } catch (e) {
-    row.outcome = `failed: ${e.message}${sent ? ` (${sent} of ${removed.length} taken off before it stopped)` : ''}`;
+    // Every call answered = the throw is the read-back's (pool #6j9WcPGC4QJ4w96r).
+    row.outcome = sent === removed.length ? READ_BACK_FAILED(e)
+      : `failed: ${e.message}${sent ? ` (${sent} of ${removed.length} taken off before it stopped)` : ''}`;
     try { row.after = { privileges: rolePrivileges(dv, plan.role_id).map(({ name, id: pid, depth }) => ({ name, id: pid, depth })) }; } catch { row.after = null; }
     // A call that landed but lost its answer (a timeout; round-2 review F11): the read-back decides, never the error.
     if (row.after && judge(row.after.privileges) === 'written') {
@@ -1285,13 +1314,15 @@ function applyAdd(plan, dv, me, acc, { id, file, fs, confirm, now }) {
     const extra = got.filter((p) => !wantK.has(pkey(p)));
     return `read-back mismatch:${missing.length ? ` ${missing.map((p) => `${p.name} (${p.depth}) missing`).join(', ')}` : ''}${extra.length ? ` unexpected ${extra.map((p) => `${p.name} (${p.depth})`).join(', ')}` : ''}`;
   };
+  let sent = false;
   try {
     dv.addRolePrivileges(plan.role_id, added.map((p) => ({ PrivilegeId: p.id, Depth: p.depth, BusinessUnitId: plan.unit.id })));
+    sent = true;
     const got = rolePrivileges(dv, plan.role_id).map(({ name, id: pid, depth }) => ({ name, id: pid, depth }));
     row.after = { privileges: got };
     row.outcome = judge(got);
   } catch (e) {
-    row.outcome = `failed: ${e.message}`;
+    row.outcome = sent ? READ_BACK_FAILED(e) : `failed: ${e.message}`;
     try { row.after = { privileges: rolePrivileges(dv, plan.role_id).map(({ name, id: pid, depth }) => ({ name, id: pid, depth })) }; } catch { row.after = null; }
     // The one call landed but lost its answer: the read-back decides, never the error.
     if (row.after && judge(row.after.privileges) === 'written') {
@@ -1307,32 +1338,34 @@ function applyAdd(plan, dv, me, acc, { id, file, fs, confirm, now }) {
 }
 
 function applyRestore(plan, dv, me, acc, { id, file, fs, confirm, now }) {
+  needMembers(plan);
   const c = editChecks(dv, plan, plan.expect_privileges, { revertOf: plan.reverts_plan_id });
   if (c.problem) refuse(`${c.problem}.`, c.code);
   for (const p of plan.privileges) if (privilegeName(dv, p.id) !== p.name) refuse(`the privilege ${p.id} is not ${p.name}.`, 'plan_tampered');
   if (unitMoved(c.role, plan)) refuse(`'${plan.name}' is in another business unit than the plan read.`, 'snapshot_moved');
   const view = viewNow(dv, plan, acc, plan.severity && plan.severity.warn_rows);
-  const membersAtPrompt = teamMembers(dv, view.holders);
   const answer = confirm({ summaryText: securityRoleSummary(view), detailText: securityRoleDetail(view, { id }), title: `SBRM: approve giving privileges back to this security role in the ${plan.app}?` });
   const base = baseEntry(plan, me, id, now, view);
   if (!answer.approved) return { entry: { ...base, outcome: 'cancelled', note: answer.note || null, rows: [] }, outcome: 'cancelled', person: me, dv, written: 0, rows: [], left_out: [] };
   const again = editChecks(dv, plan, plan.expect_privileges, { revertOf: plan.reverts_plan_id });
   if (again.problem) refuse(`Something changed while the approval was waiting: ${again.problem}.`, again.code);
   if (unitMoved(again.role, plan)) refuse(`Something changed while the approval was waiting: '${plan.name}' is in another business unit than the plan read.`, 'snapshot_moved');
-  stillSameHolders(dv, plan, view, membersAtPrompt);
+  stillSameHolders(dv, plan, view);
 
   const added = plan.privileges.map((p) => ({ name: p.name, id: low(p.id), depth: p.depth }));
   const row = { name: `'${plan.name}'`, action: 'restore', id: plan.role_id, role: { name: plan.name }, before: { privileges: plan.expect_privileges }, after: null, added, held_by: heldBy(view) };
   const want = [...plan.expect_privileges, ...added];
   const judge = (got) => (sameSet(got, want) ? 'written'
     : `read-back mismatch: the role holds ${got.length} privileges, ${want.length} expected (${added.filter((p) => !got.some((g) => pkey(g) === pkey(p))).map((p) => `${p.name} (${p.depth}) missing`).join(', ') || 'others changed'})`);
+  let sent = false;
   try {
     dv.addRolePrivileges(plan.role_id, added.map((p) => ({ PrivilegeId: p.id, Depth: p.depth, BusinessUnitId: plan.unit.id })));
+    sent = true;
     const got = rolePrivileges(dv, plan.role_id).map(({ name, id: pid, depth }) => ({ name, id: pid, depth }));
     row.after = { privileges: got };
     row.outcome = judge(got);
   } catch (e) {
-    row.outcome = `failed: ${e.message}`;
+    row.outcome = sent ? READ_BACK_FAILED(e) : `failed: ${e.message}`;
     try { row.after = { privileges: rolePrivileges(dv, plan.role_id).map(({ name, id: pid, depth }) => ({ name, id: pid, depth })) }; } catch { row.after = null; }
     // The one call landed but lost its answer (round-2 review F11): the read-back decides.
     if (row.after && judge(row.after.privileges) === 'written') {
@@ -1383,6 +1416,7 @@ function applyCreate(plan, dv, me, acc, { id, file, fs, confirm, now }) {
   const asked = plan.privileges.map((r) => ({ name: r.privilege_name, depth: r.depth }));
   const row = { name: `'${plan.name}'`, action: 'create', id: null, role: { name: plan.name, unit: plan.unit }, asked, writes: plan.writes, before: { exists: false }, after: null, baseline: null };
   let roleId = null;
+  let sent = false; // the role was made and its privileges given: a throw after that is the read-back's
   try {
     const made = dv.createRole(plan.name, plan.unit.id, plan.description || undefined) || {};
     roleId = GUID.test(String(made.roleid)) ? low(made.roleid) : null;
@@ -1394,6 +1428,7 @@ function applyCreate(plan, dv, me, acc, { id, file, fs, confirm, now }) {
     row.id = roleId;
     row.baseline = rolePrivileges(dv, roleId).map(({ name, depth }) => ({ name, depth }));
     dv.addRolePrivileges(roleId, plan.privileges.map((r) => ({ PrivilegeId: r.privilege_id, Depth: r.depth, BusinessUnitId: plan.unit.id })));
+    sent = true;
     const got = rolePrivileges(dv, roleId).map(({ name, depth }) => ({ name, depth }));
     row.after = { role_id: roleId, privileges: got };
     const gotKeys = new Set(got.map((p) => key(p.name, p.depth)));
@@ -1403,7 +1438,7 @@ function applyCreate(plan, dv, me, acc, { id, file, fs, confirm, now }) {
     row.outcome = !missing.length && !extra.length ? 'written'
       : `read-back mismatch:${missing.length ? ` missing ${missing.map((p) => `${p.name} (${p.depth})`).join(', ')}` : ''}${extra.length ? ` unexpected ${extra.map((p) => `${p.name} (${p.depth})`).join(', ')}` : ''}`;
   } catch (e) {
-    row.outcome = `failed: ${e.message}`;
+    row.outcome = sent ? READ_BACK_FAILED(e) : `failed: ${e.message}`;
     // A create can commit and still lose its answer (a timeout): look for the role by its name in its unit, so the
     // log carries its id and revert can delete it (review F12 11/9).
     if (!roleId) {
@@ -1452,13 +1487,15 @@ function applyDelete(plan, dv, me, acc, { id, file, fs, confirm, now }) {
   const again = deleteChecks(dv, plan, { revertOf: null });
   if (again.problem) refuse(`Something changed while the approval was waiting: ${again.problem}.`, 'snapshot_moved');
   const row = { name: `'${plan.name}'`, action: 'delete', id: plan.role_id, role: { name: plan.name }, before: { exists: true, privileges: plan.expect_privileges }, after: null };
+  let sent = false;
   try {
     dv.deleteRole(plan.role_id, etag);
+    sent = true;
     const gone = !readRole(dv, plan.role_id);
     row.after = { exists: !gone };
     row.outcome = gone ? 'written' : `read-back mismatch: '${plan.name}' is still there`;
   } catch (e) {
-    row.outcome = `failed: ${e.message}`;
+    row.outcome = sent ? READ_BACK_FAILED(e) : `failed: ${e.message}`;
     try { row.after = { exists: Boolean(readRole(dv, plan.role_id)) }; } catch { row.after = null; }
   }
   row.changes = [{ label: 'Security role', old_text: plan.name, new_text: row.after && row.after.exists === false ? 'deleted' : 'still there' }];
@@ -1623,8 +1660,11 @@ function disclosure(dv, plan) {
   // shape is unchanged). An add never reads which OTHER roles give each privilege: who gains it is what the person
   // approves, and that read is one call per role copy (measured 12/8/26 in HGS: 12 privileges, notes among them, ran
   // past 10 minutes and was cut off).
-  if (plan.action === 'add') out.members = teamMembers(dv, out.holders);
-  else {
+  // Every action carries each holding team's members by account (pool #6j9Rc7wgQhx4qFqr, 1.11.54): a removal's or
+  // restore's plan named the teams but not their members, so a person added to a holding team between plan and apply was
+  // never compared. Only an add's prompt prints them; a removal's prompt and severity are unchanged.
+  out.members = teamMembers(dv, out.holders);
+  if (plan.action !== 'add') {
     const memo = alsoGivenMemo(); // one memo across the privileges (pool #6j86r2GV4MwFjMHJ)
     prefetchAlsoGiven(dv, privs.map((r) => r.privilege_id), memo);
     out.also_given = privs.map((r) => ({ privilege_name: r.privilege_name, roles: alsoGiven(dv, r.privilege_id, plan.role_id, memo) }));

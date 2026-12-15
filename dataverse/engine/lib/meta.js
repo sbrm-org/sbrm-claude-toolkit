@@ -122,6 +122,21 @@ function dateBehaviours(dv, table) {
   return map;
 }
 
+// Max length of the table's text columns (String, Memo), cached on the table: logical name -> characters (pool
+// #6j9Rj59j4qjcjgwr). Only the kinds in `types` are read; a column whose limit does not come back has none checked.
+function textLimits(dv, table, types) {
+  if (!table.textLimits) table.textLimits = { read: new Set(), map: new Map() };
+  const cache = table.textLimits;
+  for (const type of types) {
+    if (cache.read.has(type)) continue;
+    const r = dv.get(`EntityDefinitions(LogicalName='${q(table.entity.logical)}')/Attributes/Microsoft.Dynamics.CRM.${type}AttributeMetadata`
+      + '?$select=LogicalName,MaxLength');
+    for (const a of r.value || []) if (typeof a.MaxLength === 'number' && a.MaxLength > 0) cache.map.set(a.LogicalName, a.MaxLength);
+    cache.read.add(type);
+  }
+  return cache.map;
+}
+
 // Referenced table info for a lookup target (set name + primary name), cached on the table.
 function refTable(dv, table, logical) {
   if (!table.refs.has(logical)) table.refs.set(logical, loadEntityByLogical(dv, logical));
@@ -148,4 +163,4 @@ function ownerSetOf(dv, guid) {
   return null;
 }
 
-module.exports = { loadTable, choiceLabels, refTable, dateBehaviours, isChoice, NUMERIC, label, OWNER, OWNER_SETS, ownerSetOf };
+module.exports = { loadTable, choiceLabels, refTable, dateBehaviours, textLimits, isChoice, NUMERIC, label, OWNER, OWNER_SETS, ownerSetOf };

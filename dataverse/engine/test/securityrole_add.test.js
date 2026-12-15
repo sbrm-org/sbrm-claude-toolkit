@@ -524,3 +524,14 @@ test('remove on notes now resolves (prv*Note belongs to annotation); a shared ac
   dv.data.roleprivs[IDS.cm].push({ name: 'prvCreateActivity', depth: 'Global' });
   await refused(S.planSecurityRole(dv, valid({ ...job(), add: undefined, remove: [{ table: 'task', access: ['create'] }], intent: { verb: 'securityrole', role: ROLE, action: 'remove', privileges: 1 } }), ctx()), /which is not task's own/, 'invalid_job');
 });
+
+// Pool #6j9WcPGC4QJ4w96r: a read-back that throws after the write landed is "read-back failed", never "failed".
+test('an add that went through but could not be read back is never logged as failed', async () => {
+  const { readsFailAfter, READ_BACK_FAILED } = require('./reads_fail_after');
+  const dv = dvAs();
+  const plan = await S.planSecurityRole(dv, valid(job()), ctx());
+  readsFailAfter(dv, 'addRolePrivileges');
+  const { res } = await applied(plan, dv);
+  assert.equal(res.outcome, 'applied with problems');
+  assert.match(res.entry.rows[0].outcome, READ_BACK_FAILED);
+});

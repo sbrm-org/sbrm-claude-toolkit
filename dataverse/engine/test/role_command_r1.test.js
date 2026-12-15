@@ -208,7 +208,8 @@ test('review F21: a flip that landed but could not be read back is logged; a fli
     return get(p, opts);
   };
   let { res } = await cmdApply(plan, dv);
-  assert.match(res.entry.rows[0].outcome, /^failed: Service unavailable$/);
+  // pool #6j9WcPGC4QJ4w96r (12/14/26): the flip landed, so this is a failed read-back, never "failed"
+  assert.match(res.entry.rows[0].outcome, /^read-back failed: the write went through but could not be read back: Service unavailable\. Read it before doing anything else$/);
   assert.deepEqual([res.entry.rows[0].after.id, res.entry.rows[0].after.hidden], [o.appactionid, true]);
   const undo = await C.planCommandRevert(dv, entryFrom(res), cmdCtx());
   assert.deepEqual(undo.steps.map((s) => s.row.id), [o.appactionid]);
@@ -255,7 +256,7 @@ test('advisor 11/23: a hide that failed after linking every rule is not called s
   let n = 0;
   d2.get = (p, o) => { if (made && p.startsWith(`appactions(${made})`) && n++ === 0) throw new DataverseError('Service unavailable', { status: 503 }); return g2(p, o); };
   const r2 = await cmdApply(p2, d2);
-  assert.match(r2.res.entry.rows[0].outcome, /2 of 2 rules linked/);
+  assert.match(r2.res.entry.rows[0].outcome, /^read-back failed: .*2 of 2 rules linked/);
   const undo = await C.planCommandRevert(d2, entryFrom(r2.res), cmdCtx());
   assert.doesNotMatch(C.commandSummary(undo), /stopped part-way/);
 });

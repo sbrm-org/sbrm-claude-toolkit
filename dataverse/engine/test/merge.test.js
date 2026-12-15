@@ -203,6 +203,84 @@ test('a child the platform did not move is caught by the read-back, never report
   assert.match(r.out, /read-back mismatch: Transactions: 2 not moved/);
 });
 
+// Pool #6j9Rj4C4HjCPM3GJ (a): the Merge call and its read-back shared one try, so a read-back that threw (Daian 12/11,
+// a DNS failure after the merge landed) was logged "failed" and printed 0 merged. A read-back failure after the Merge
+// was answered is "read-back failed: the merge went through ..." (counted as went-through-unverified), never "failed".
+test('a merge that went through but whose read-back failed says so, and is never logged as failed', async () => {
+  const dv = fakeDv();
+  const { run } = await planned(dv);
+  const merge = dv.merge.bind(dv);
+  const get = dv.get.bind(dv);
+  let merged = false;
+  dv.merge = (...a) => { const r = merge(...a); merged = true; return r; };
+  dv.get = (p, o) => { if (merged && p.startsWith(`accounts(${IDS.acme2})`)) throw new Error('getaddrinfo ENOTFOUND sbrmdonorapp.crm.dynamics.com'); return get(p, o); };
+  const r = await go(['apply', run.planId], deps(dv));
+  assert.equal(r.code, 1);
+  assert.equal(dv.data.accounts[IDS.acme2].merged, true, 'the merge did land');
+  const row = Object.values(dv.data[LOG]).find((x) => x.sbrm_planid === run.planId);
+  const entry = JSON.parse(/```json\n([\s\S]*?)\n```/.exec(row.sbrm_entry)[1]);
+  assert.match(entry.rows[0].outcome, /^read-back failed: the merge went through but could not be read back: .*ENOTFOUND/);
+  assert.match(row.sbrm_entry, /went through but could not be verified/);
+  // a Merge call that itself fails is still "failed"
+  const dv2 = fakeDv();
+  const p2 = await planned(dv2);
+  dv2.merge = () => { throw new Error('the platform refused'); };
+  await go(['apply', p2.run.planId], deps(dv2));
+  const row2 = Object.values(dv2.data[LOG]).find((x) => x.sbrm_planid === p2.run.planId);
+  assert.match(JSON.parse(/```json\n([\s\S]*?)\n```/.exec(row2.sbrm_entry)[1]).rows[0].outcome, /^failed: the platform refused/);
+});
+
+// 1.11.54 C1 review F3: the undo planner took only rows logged "written", so a merge that landed but could not be read back
+// was left out without a word (two merges) or refused with an empty list (one). It is undone when the duplicate reads
+// merged into that kept record now; otherwise it is named with the reason. F2: the result line says it went through.
+async function landedUnread(dv) {
+  const { run } = await planned(dv);
+  const real = { merge: dv.merge, get: dv.get };
+  const merge = dv.merge.bind(dv);
+  const get = dv.get.bind(dv);
+  let merged = false;
+  dv.merge = (...a) => { const r = merge(...a); merged = true; return r; };
+  dv.get = (p, o) => { if (merged && p.startsWith(`accounts(${IDS.acme2})`)) throw new Error('getaddrinfo ENOTFOUND'); return get(p, o); };
+  const r = await go(['apply', run.planId], deps(dv));
+  dv.merge = real.merge; dv.get = real.get;
+  return { id: run.planId, out: r.out };
+}
+
+test('undo: a merge that landed but could not be read back is undone, not left out in silence', async () => {
+  const dv = fakeDv();
+  const { id, out } = await landedUnread(dv);
+  assert.match(out, /0 merged, 1 not merged \(1 of them went through but could not be verified\), 0 left out/);
+  const u = await go(['revert', id, 'donorapp'], deps(dv));
+  assert.equal(u.code, 0, u.out);
+  assert.match(u.out, /Undo 1 merge in the Donor App/);
+  assert.match(u.out, /moves back 2 transactions/);
+  const r = await go(['apply', u.run.planId], deps(dv));
+  assert.equal(r.code, 0, r.out);
+  assert.equal(dv.data.accounts[IDS.acme2].statecode, 0, 'reactivated');
+  assert.equal(dv.data.msnfp_transactions[IDS.t1]._msnfp_customerid_value, IDS.acme2);
+});
+
+test('undo: a merge not read back whose duplicate is not merged into the kept record now is named, never undone', async () => {
+  for (const over of [{ merged: false, statecode: 0, _masterid_value: null }, { _masterid_value: IDS.zeta }]) {
+    const dv = fakeDv();
+    const { id } = await landedUnread(dv);
+    dv.touch('accounts', IDS.acme2, over);
+    const u = await go(['revert', id, 'donorapp'], deps(dv));
+    assert.notEqual(u.code, 0);
+    assert.match(u.out, /nothing to undo:[\s\S]*Acme Foundation, Inc\. into Acme Foundation: .*does not read as merged into the kept record now/, u.out);
+  }
+});
+
+test('undo: a merge that failed is named with its outcome, never an empty list', async () => {
+  const dv = fakeDv();
+  const { run } = await planned(dv);
+  dv.merge = () => { throw new Error('the platform refused'); };
+  await go(['apply', run.planId], deps(dv));
+  const u = await go(['revert', run.planId, 'donorapp'], deps(dv));
+  assert.notEqual(u.code, 0);
+  assert.match(u.out, /nothing to undo:[\s\S]*Acme Foundation, Inc\. into Acme Foundation: .*failed: the platform refused/, u.out);
+});
+
 test('cancel merges nothing and is logged', async () => {
   const dv = fakeDv();
   const { run } = await planned(dv);
@@ -247,6 +325,23 @@ test('undo: reactivates the duplicate, moves its children back, restores the fil
   assert.equal(row.sbrm_mode, 'unmerge');
 });
 
+test('undo: a step whose update went through but whose read-back failed is never logged as failed (pool #6j9Rj4C4HjCPM3GJ)', async () => {
+  const dv = fakeDv();
+  const mergeId = await merged(dv);
+  const u = await go(['revert', mergeId], deps(dv));
+  assert.equal(u.code, 0, u.out);
+  const update = dv.update.bind(dv);
+  const get = dv.get.bind(dv);
+  let sent = false;
+  dv.update = (...a) => { const r = update(...a); if (a[1] === IDS.acme2) sent = true; return r; };
+  dv.get = (p, o) => { if (sent && p.startsWith(`accounts(${IDS.acme2})?$select=statecode`)) throw new Error('getaddrinfo ENOTFOUND'); return get(p, o); };
+  await go(['apply', u.run.planId], deps(dv));
+  const row = Object.values(dv.data[LOG]).find((x) => x.sbrm_planid === u.run.planId);
+  const entry = JSON.parse(/```json\n([\s\S]*?)\n```/.exec(row.sbrm_entry)[1]);
+  const step = entry.rows.find((r) => r.step === 'reactivate');
+  assert.match(step.outcome, /^read-back failed: the write went through but could not be read back: getaddrinfo ENOTFOUND/);
+});
+
 test('undo leaves alone what changed since the merge: a moved child and an edited field', async () => {
   const dv = fakeDv();
   const mergeId = await merged(dv);
@@ -260,6 +355,78 @@ test('undo leaves alone what changed since the merge: a moved child and an edite
   assert.equal(dv.data.msnfp_transactions[IDS.t2]._msnfp_customerid_value, IDS.zeta);
   assert.equal(dv.data.accounts[IDS.acme].telephone1, '805-555-7777');
   assert.equal(dv.data.msnfp_transactions[IDS.t1]._msnfp_customerid_value, IDS.acme2);
+});
+
+// 1.11.54 C1 review r2 F1: reactivating a duplicate clears its merged mark, so an undo of D into A must leave D alone once D
+// is merged into another record, at plan and again at apply.
+test('undo: a duplicate since merged into ANOTHER record is never reactivated, at plan or at apply', async () => {
+  const other = { statecode: 1, merged: true, _masterid_value: IDS.zeta };
+  const dv = fakeDv();
+  const mergeId = await merged(dv);
+  const u = await go(['revert', mergeId, 'donorapp'], deps(dv));
+  assert.equal(u.code, 0, u.out);
+  dv.touch('accounts', IDS.acme2, other); // after the undo was planned
+  const r = await go(['apply', u.run.planId], deps(dv));
+  assert.notEqual(r.code, 0);
+  assert.match(r.out, /Acme Foundation, Inc\.: .*merged into another record since/, r.out);
+  assert.deepEqual([dv.data.accounts[IDS.acme2].statecode, dv.data.accounts[IDS.acme2]._masterid_value], [1, IDS.zeta]);
+  assert.equal(dv.data.msnfp_transactions[IDS.t1]._msnfp_customerid_value, IDS.acme, 'its gifts are not moved to it either');
+  const again = await go(['revert', mergeId, 'donorapp'], deps(dv)); // and before the undo is planned
+  assert.notEqual(again.code, 0);
+  assert.match(again.out, /nothing to undo:[\s\S]*merged into another record since/, again.out);
+});
+
+// 1.11.54 C1 review r3 F1 (Dylan 12/15/26: "Fix those two first"): each step of an undo ran on its own, so when the duplicate
+// could not be put back its gifts were still moved onto it, inactive and merged.
+test('undo: when the duplicate is not read back active, its gifts stay put and the kept record is not changed', async () => {
+  const cases = {
+    'the reactivation is refused': (dv, real) => (...a) => { if (a[1] === IDS.acme2) throw new Error('412 precondition failed'); return real(...a); },
+    'the reactivation is answered but did not take': (dv, real) => (...a) => (a[1] === IDS.acme2 ? {} : real(...a)),
+  };
+  for (const [label, make] of Object.entries(cases)) {
+    const dv = fakeDv();
+    const mergeId = await merged(dv);
+    const u = await go(['revert', mergeId], deps(dv));
+    dv.update = make(dv, dv.update.bind(dv));
+    const r = await go(['apply', u.run.planId], deps(dv));
+    assert.equal(r.code, 1, label);
+    assert.equal(dv.data.msnfp_transactions[IDS.t1]._msnfp_customerid_value, IDS.acme, label);
+    assert.equal(dv.data.msnfp_transactions[IDS.t2]._msnfp_customerid_value, IDS.acme, label);
+    assert.equal(dv.data.accounts[IDS.acme].telephone1, '805-555-0100', `${label}: the kept record's filled phone stays`);
+    const row = Object.values(dv.data[LOG]).find((x) => x.sbrm_planid === u.run.planId);
+    const rows = JSON.parse(/```json\n([\s\S]*?)\n```/.exec(row.sbrm_entry)[1]).rows;
+    assert.deepEqual(rows.map((x) => x.step), ['reactivate', 'child', 'child', 'restore'], label);
+    for (const x of rows.slice(1)) assert.match(x.outcome, /^not attempted: Acme Foundation, Inc\. was not read back active/, label);
+  }
+});
+
+test('undo: a duplicate already active at plan but inactive at apply gets nothing moved onto it (review r4 F2)', async () => {
+  const dv = fakeDv();
+  const mergeId = await merged(dv);
+  dv.touch('accounts', IDS.acme2, { statecode: 0, merged: false, _masterid_value: null }); // put back by hand; its gifts were not
+  const u = await go(['revert', mergeId], deps(dv));
+  assert.equal(u.code, 0, u.out);
+  assert.doesNotMatch(u.out, /\n {4}reactivates it/);
+  dv.touch('accounts', IDS.acme2, { statecode: 1 }); // made inactive again before the undo runs
+  const r = await go(['apply', u.run.planId], deps(dv));
+  assert.notEqual(r.code, 0);
+  assert.match(r.out, /Acme Foundation, Inc\.: it was made inactive since the plan/, r.out);
+  assert.equal(dv.data.msnfp_transactions[IDS.t1]._msnfp_customerid_value, IDS.acme);
+  assert.equal(dv.data.accounts[IDS.acme].telephone1, '805-555-0100');
+});
+
+test('undo: one pair whose duplicate could not be put back does not stop another pair', async () => {
+  const dv = fakeDv();
+  dv.data.accounts['0a0a0a0a-0000-0000-0000-00000000c0d1'] = { ...dv.data.accounts[IDS.zeta], accountid: '0a0a0a0a-0000-0000-0000-00000000c0d1', name: 'Zeta Corp.', telephone1: '805-555-0199' };
+  const { run } = await planned(dv, [ACME, { keep: { id: IDS.zeta, name: 'Zeta Corp' }, duplicate: { id: '0a0a0a0a-0000-0000-0000-00000000c0d1', name: 'Zeta Corp.' }, fill_blank: ['telephone1'] }]);
+  assert.equal((await go(['apply', run.planId], deps(dv))).code, 0);
+  const u = await go(['revert', run.planId], deps(dv));
+  const real = dv.update.bind(dv);
+  dv.update = (...a) => { if (a[1] === IDS.acme2) throw new Error('412 precondition failed'); return real(...a); };
+  await go(['apply', u.run.planId], deps(dv));
+  assert.equal(dv.data.accounts['0a0a0a0a-0000-0000-0000-00000000c0d1'].statecode, 0, 'the other pair is undone');
+  assert.equal(dv.data.accounts[IDS.zeta].telephone1, null);
+  assert.equal(dv.data.msnfp_transactions[IDS.t1]._msnfp_customerid_value, IDS.acme);
 });
 
 test('undo re-checks at apply: a child moved after the undo was planned is left out', async () => {

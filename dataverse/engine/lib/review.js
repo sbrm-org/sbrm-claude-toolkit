@@ -72,7 +72,7 @@ function gradeToolkit({ now, people, checkins, events, toolkit, main, machineDay
     if (cmpVersion(c.installed, mainV) < 0) {
       if (c.state === 'stale') return { rank: 'stale', short: 'AUTO-UPDATE NOT PULLING', text: `WARN auto-update not pulling: ${c.installed} installed, ${mainV} out since ${md(out || now)}; a session ran 1h+ without it` };
       const age = out ? Math.floor((now - out) / DAY) : 0;
-      if (age >= pendingDays) return { rank: 'old', short: 'NOT UPDATED', text: `WARN not updated ${age} days after ${mainV} shipped (no session open 1h+ since; ask them to update by hand)` };
+      if (age >= pendingDays) return { rank: 'old', short: 'NOT UPDATED', text: `WARN not updated ${age} days after ${mainV} shipped (no session open 1h+ since; the automatic update has not brought it yet)` }; // never a nudge (ruled 10/19/26)
       return { rank: 'pending', short: 'pending', text: `${mainV} pending (out since ${out ? when(out) : 'now'}; last check-in ${when(c.time)})` };
     }
     return { rank: 'current', short: 'current', text: `current ${mainV}` };
@@ -95,7 +95,12 @@ function gradeToolkit({ now, people, checkins, events, toolkit, main, machineDay
     // window (1.11.27 review F6), or the flag vanished once the stoppage outlasted it.
     const lastCheckin = new Date(mine[mine.length - 1].time);
     const lastOther = theirs.length ? new Date(Math.max(...theirs.map((e) => new Date(e.time)))) : null;
-    const stopped = now - lastCheckin > DAY && lastOther && lastOther - lastCheckin > DAY;
+    // Pool #6j9Rj8qJ4Gg9Hrwr: a check-in goes only when the running/installed/main/state key CHANGES (checkin.js), so a
+    // machine that stays current sends none. Silence counts only when the state SHOULD have changed (a release out after
+    // the last check-in, the person active after it) or a health check of theirs lists events set aside.
+    const releasedSince = out && out > lastCheckin && lastOther && lastOther > out;
+    const setAside = theirs.some((e) => (e.code === 'health_failed' || e.code === 'drift') && /Set aside on this machine/.test(e.headline || ''));
+    const stopped = now - lastCheckin > DAY && lastOther && lastOther - lastCheckin > DAY && (releasedSince || setAside);
     const blocked = (state) => ({ name: p.name, lastSeen: p.lastSeen, rank: 'blocked', short: 'CHECK-INS NOT ARRIVING',
       text: `WARN check-ins not arriving: last ${when(lastCheckin)}${ago(lastCheckin)}, other events up to ${when(lastOther)}; a check-in may be stuck in that machine's queue (its health check lists any set aside). Last state: ${state}` });
     if (!live.length) {

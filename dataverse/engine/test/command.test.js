@@ -499,3 +499,30 @@ test('the log keeps what the undo reads when an entry is too big for one row; th
   const R = require('../lib/resolve');
   assert.equal(typeof R.PlanRefused, 'function');
 });
+
+// Pool #6j9WcPGC4QJ4w96r: a read-back that throws after the write landed is "read-back failed", never "failed".
+test('a hide (new row or flip) or a show that went through but could not be read back is never logged as failed', async () => {
+  const { readsFailAfter, READ_BACK_FAILED } = require('./reads_fail_after');
+  let dv = dvAs();
+  let plan = await C.planCommand(dv, valid(job({ where: ['list'] })), ctx());
+  readsFailAfter(dv, 'linkCommandRule');
+  let { res } = await applied(plan, dv);
+  assert.equal(res.outcome, 'applied with problems');
+  assert.match(res.entry.rows[0].outcome, READ_BACK_FAILED, 'new row');
+  assert.ok(res.entry.rows[0].after, 'revert can still show what was made');
+
+  dv = dvAs();
+  override(dv.data, { location: 1, hidden: false });
+  plan = await C.planCommand(dv, valid(job({ where: ['list'] })), ctx());
+  readsFailAfter(dv, 'setCommandHidden');
+  ({ res } = await applied(plan, dv));
+  assert.match(res.entry.rows[0].outcome, READ_BACK_FAILED, 'flip');
+
+  dv = dvAs();
+  const first = await applied(await C.planCommand(dv, valid(job({ where: ['list'] })), ctx()), dv);
+  const undo = await C.planCommandRevert(dv, entryFrom(first.res), ctx());
+  readsFailAfter(dv, 'setCommandHidden');
+  ({ res } = await applied(undo, dv));
+  assert.match(res.entry.rows[0].outcome, READ_BACK_FAILED, 'show');
+  assert.match(res.entry.rows[0].changes[0].new_text, /^read-back failed/);
+});

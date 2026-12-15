@@ -153,6 +153,27 @@ test('waiting items: sent first, then only what is still stuck counts', () => {
   assert.match(stuck.failed[0].detail, /0 Write Log row\(s\) and 1 event\(s\) not yet sent/);
 });
 
+// Pool #6j9Rj7hJVr5JgFrr: the line said "tell Dylan", which nobody could act on; it now names what is parked and says
+// the retry rule, so the review can judge it from the event alone.
+test('set-aside events: the line names each one\'s kind and date and whether its one retry was used, never "tell Dylan"', () => {
+  const list = [
+    { kind: 'version check-in', time: '2026-12-03T16:02:11.000Z', error: 'The length of the entry exceeds the limit', retried: false },
+    { kind: 'report', time: '2026-12-08T09:00:00.000Z', error: 'x', retried: true },
+  ];
+  const r = doctor(base({ pending: () => ({ events: 0, logs: 0, parked: 2, parkedList: list }) }));
+  const line = r.failed.find((c) => c.label === 'Set aside on this machine');
+  assert.match(line.detail, /version check-in \(12\/3\/26; not yet retried\)/);
+  assert.match(line.detail, /report \(12\/8\/26; retried once, set aside again\)/);
+  assert.match(line.detail, /The length of the entry exceeds the limit/);
+  assert.doesNotMatch(line.fix, /tell Dylan/i);
+  assert.match(line.fix, /tried once more a day after/);
+});
+
+test('source: the CLI hands the health check the parked list, not only the count', () => {
+  const src = require('fs').readFileSync(require('path').join(__dirname, '..', 'dataverse-write.js'), 'utf8');
+  assert.match(src, /pending: \(\) => \(\{[^\n]*parked: events\.parkedCount\(\), parkedList: events\.parkedList\(\) \}\)/);
+});
+
 test('the guard check: missing, not blocking, or hooks switched off all fail; a working guard passes', () => {
   const g = (x) => doctor(base({ guard: () => x }));
   assert.equal(g({ present: true, blocksBypass: true, hooksOff: null }).code, 'health_passed');

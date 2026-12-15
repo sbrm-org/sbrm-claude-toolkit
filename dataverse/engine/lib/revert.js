@@ -54,6 +54,18 @@ function rowsMadeBy(entry, rows, planId) {
 }
 
 function findEntry(dv, planId) {
+  // 1.11.53 C1 review round 4 F5 (pool #6j9W5qMqqcG9QQ9r): a row whose entry cannot be read (no JSON block, malformed
+  // JSON, a split payload that does not join) is refused as damaged, so the env search reports it instead of saying
+  // no applied entry exists. Connection errors still pass through untouched.
+  const LOCAL = "The full entry is in the writer's local log on the computer that applied it (~/.sbrm-dataverse/log/).";
+  const damaged = () => new PlanRefused([`the Write Log entry for plan ${planId} is damaged (it does not hold a readable entry), so nothing is undone from it. ${LOCAL}`], 'nothing_to_undo');
+  const isEntry = (v) => Boolean(v) && typeof v === 'object' && !Array.isArray(v);
+  const readEntry = (text) => {
+    let v;
+    try { v = parseEntry(text); } catch (e) { throw damaged(); }
+    if (!isEntry(v)) throw damaged();
+    return v;
+  };
   // 1.11.53 C1 review F4: two rows are asked for, so a second row carrying the same key is seen and refused rather
   // than one picked by Dataverse's order (measured 12/14/26 over all five apps: none today).
   const rowOf = (key) => {
@@ -64,7 +76,7 @@ function findEntry(dv, planId) {
   };
   const row = rowOf(planId);
   if (!row) return null;
-  const first = parseEntry(row.sbrm_entry);
+  const first = readEntry(row.sbrm_entry);
   // Split or not (round 2 F1: the split branch had no such check), the entry must name the plan it was found under.
   const otherPlan = () => new PlanRefused([`the Write Log row for plan ${planId} holds an entry that names another plan, so nothing is undone from it`], 'nothing_to_undo');
   if (first.plan_id !== planId) throw otherPlan();
@@ -75,21 +87,23 @@ function findEntry(dv, planId) {
   // An entry split across Write Log rows (lib/log.js fitRows, ruled 10/23): every part present, numbered, and from
   // this plan, or nothing is undone.
   const n = first.parts;
-  if (!Number.isInteger(n) || n < 1 || n > MAX_PARTS || first.part !== 1 || typeof first.chunk !== 'string') throw new PlanRefused([`the Write Log entry for plan ${planId} says it is split, but its part numbering is damaged`], 'nothing_to_undo');
+  if (!Number.isInteger(n) || n < 1 || n > MAX_PARTS || first.part !== 1 || typeof first.chunk !== 'string') throw new PlanRefused([`the Write Log entry for plan ${planId} says it is split, but its part numbering is damaged, so nothing is undone from it. ${LOCAL}`], 'nothing_to_undo');
   const chunks = [first.chunk];
   const rows = [row];
   for (let k = 2; k <= n; k += 1) {
     const r = rowOf(`${planId}-p${k}`);
     if (r) rows.push(r);
-    if (!r) throw new PlanRefused([`part ${k} of ${n} of the Write Log entry for plan ${planId} is missing, so it cannot be undone from the log. The full entry is in the writer's local log on the computer that applied it (~/.sbrm-dataverse/log/).`], 'nothing_to_undo');
-    const p = parseEntry(r.sbrm_entry);
+    if (!r) throw new PlanRefused([`part ${k} of ${n} of the Write Log entry for plan ${planId} is missing, so it cannot be undone from the log. ${LOCAL}`], 'nothing_to_undo');
+    const p = readEntry(r.sbrm_entry);
     if (p.plan_id !== first.plan_id || p.part !== k || p.parts !== n || typeof p.chunk !== 'string') {
-      throw new PlanRefused([`part ${k} of ${n} of the Write Log entry for plan ${planId} does not match it (another plan, or another numbering), so nothing is undone`], 'nothing_to_undo');
+      throw new PlanRefused([`part ${k} of ${n} of the Write Log entry for plan ${planId} does not match it (another plan, or another numbering), so nothing is undone. ${LOCAL}`], 'nothing_to_undo');
     }
     chunks.push(p.chunk);
   }
-  const whole = JSON.parse(chunks.join(''));
-  if (!whole || whole.plan_id !== planId) throw otherPlan();
+  let whole;
+  try { whole = JSON.parse(chunks.join('')); } catch (e) { throw damaged(); }
+  if (!isEntry(whole)) throw damaged();
+  if (whole.plan_id !== planId) throw otherPlan();
   rowsMadeBy(whole, rows, planId);
   return whole;
 }

@@ -41,13 +41,14 @@ const SIGNAL = {
   mcp_failed: true, // an app's read connection could not start (once per app per machine per day)
   // the gate doing its job (counted, never listed)
   invalid_job: false, intent_mismatch: false, every_row_refused: false, every_row_moved: false,
-  stale_plan: false, no_plan: false, nothing_to_undo: false, table_missing: false,
+  stale_plan: false, no_plan: false, already_running: false, nothing_to_undo: false, table_missing: false,
   client_info_exposed: false, usage: false, health_passed: false, not_found: false, not_open: false,
   // app development (DESIGN.md §10): a definition that moved since the person's read; a change that grew
   // between plan and apply; nothing left to change (a re-plan of an applied schema job)
   snapshot_moved: false, severity_grew: false, nothing_to_change: false,
   approval_expired: false, // the person answered Claude Code's prompt after the ticket's time (three minutes in 1.11.0, ten from 1.11.7)
   blocked: false, // a guard block (1.11.6): counted by rule in the review; a report about one is false_block
+  mcp_retried: false, // a read connection read the sign-in list only on a retry (1.11.54, pool #6j9Rj68Jxw27X5cr): evidence, counted
   approval_unused: false, // Claude Code asked and the change never ran (declined or left): counted (1.11.6)
   checkin: false, // a version check-in (1.11.9, DESIGN.md §12): graded in the review's Toolkit block, never counted
 };
@@ -179,7 +180,41 @@ function readTries() {
 //   - none of the next PROBE_AHEAD files sends, or there is none: the app or the connection is down, so stop and count nothing (the
 //     rest would fail the same way).
 // Returns { sent, left, error, skipped, parked }; `error` is set only when the queue stopped.
-function flush(conn, env) {
+// A parked file's sidecar, <file>.meta in the parked folder: { at, retried, error } (pool #6j9Rj7hJVr5JgFrr). Each
+// parked event is tried ONCE more, a day after it was set aside, IN PLACE: sent straight from parked/ after the queue,
+// and only in a flush that sent something (the app answered, so a failure is the file's own and the retry is not spent
+// on an outage). Sent = removed; failed = stays parked, retried: true, never tried again. Never moved back into the
+// queue: several that still fail would read there as an outage and hold every later check-in again (advisor review
+// 12/14/26, the D-1255 .. D-1482 failure). A file parked before 1.11.54 has no sidecar: its own time stands in for `at`.
+const RETRY_PARKED_AFTER_MS = 24 * 3600 * 1000;
+const metaOf = (f) => path.join(parkedDir(), `${f}.meta`);
+function readMeta(f) {
+  try { return JSON.parse(fs.readFileSync(metaOf(f), 'utf8')); } catch { /* none */ }
+  try { return { at: fs.statSync(path.join(parkedDir(), f)).mtime.toISOString(), retried: false, error: null }; } catch { return null; }
+}
+const ownedBy = (f, env) => f.endsWith('.json') && (f.startsWith(`${env}--`) || f.startsWith('machine--'));
+function retryParked(conn, env, now) {
+  const tried = [];
+  for (const f of fs.readdirSync(parkedDir()).filter((x) => ownedBy(x, env)).sort()) {
+    const m = readMeta(f);
+    if (!m || m.retried || !(now - Date.parse(m.at) >= RETRY_PARKED_AFTER_MS)) continue;
+    const file = path.join(parkedDir(), f);
+    let err = null;
+    try {
+      conn.createEvent(rowFor(JSON.parse(fs.readFileSync(file, 'utf8'))));
+    } catch (e) {
+      if (!isDuplicateKey(e)) err = e;
+    }
+    try {
+      if (err) fs.writeFileSync(metaOf(f), JSON.stringify({ ...m, retried: true, error: String(err.message).slice(0, 300) }), 'utf8');
+      else { fs.rmSync(file, { force: true }); fs.rmSync(metaOf(f), { force: true }); }
+    } catch { /* best effort: it stays parked and is named by the health check */ }
+    tried.push(f);
+  }
+  return tried;
+}
+
+function flush(conn, env, { now = Date.now() } = {}) {
   const files = pendingFor(env);
   const tries = readTries();
   const skipped = [];
@@ -217,14 +252,29 @@ function flush(conn, env) {
       tries[f] = { n, error: String(e.message).slice(0, 300), at: new Date().toISOString() };
       if (n >= PARK_AFTER) {
         fs.renameSync(path.join(pendingDir(), f), path.join(parkedDir(), f));
+        try {
+          fs.writeFileSync(metaOf(f), JSON.stringify({ at: new Date(now).toISOString(), retried: false, error: String(e.message).slice(0, 300) }), 'utf8');
+        } catch { /* without it the file's own time stands in, and it may be retried once more */ }
         delete tries[f];
         parked.push(f);
       } else skipped.push(f);
     }
   }
   try { fs.writeFileSync(triesFile(), JSON.stringify(tries), 'utf8'); } catch { /* counting is best effort */ }
+  // The parked events' one retry, in place and after the queue: only when this flush sent something (the app answered).
+  const retried = !stopped && sent > 0 ? retryParked(conn, env, now) : [];
   const left = pendingFor(env).length;
-  return { sent, left, error: stopped, skipped, parked };
+  return { sent, left, error: stopped, skipped, parked, retried };
+}
+
+// What is parked, for the health check: each event's kind, its own time, the last error and whether it was retried.
+function parkedList() {
+  return fs.readdirSync(parkedDir()).filter((f) => f.endsWith('.json')).sort().map((f) => {
+    let e = {};
+    try { e = JSON.parse(fs.readFileSync(path.join(parkedDir(), f), 'utf8')); } catch { /* unreadable: named by file */ }
+    const m = readMeta(f) || {};
+    return { file: f, kind: e.kind || '(unreadable)', time: e.time || m.at || null, error: m.error || null, retried: m.retried === true };
+  });
 }
 
 function pendingCount() {
@@ -236,6 +286,6 @@ function parkedCount() {
 }
 
 module.exports = {
-  newRun, record, flush, rowFor, eventConnection, isSignal, pendingFor, pendingCount, parkedCount, versions,
-  SIGNAL, EVENT_SET, ENGINE_VERSION, PARK_AFTER,
+  newRun, record, flush, rowFor, eventConnection, isSignal, pendingFor, pendingCount, parkedCount, parkedList, versions,
+  SIGNAL, EVENT_SET, ENGINE_VERSION, PARK_AFTER, RETRY_PARKED_AFTER_MS,
 };

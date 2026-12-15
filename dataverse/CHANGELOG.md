@@ -3,6 +3,115 @@
 One line per release from 1.11.5. Earlier releases are described in their pull requests and squash commits
 (`git log -- dataverse hooks`).
 
+- **1.11.54** (2026-12-15: the pooled fixes, staged 2026-12-14)
+  - The 1.11.53 review's round-4 gaps and the 12/14 event-table review's P1 to P6. Fixed in this release's own C1 review
+    (`reviews/2026-12-15_toolkit_1_11_54`, round 1): the merge undo took only merges logged "written" and left the rest
+    out without a word: one that went through but was not read back as planned is undone when the duplicate reads merged
+    into that kept record now, and any other is named with the reason (F3); the merge and app result lines say how many
+    "went through but could not be verified", as the rows line did (F2); a removal or restore read the team members twice
+    before the prompt and compared only the first read with the plan, so it now reads once (F1); a `resolve` stopped on a
+    health check's earlier run names that run and the ones not reached, never the item just closed (F5); an unpublish
+    sent but never seen to land says the rule "may be" UNPUBLISHED (F6); a JSON array or a joined payload that is not an
+    object is damaged, not "another plan" (F7); a health check recorded as "drift" that also lists set-aside events
+    counts for the check-ins warning (F9). Round 2: a merge undo leaves alone a duplicate since merged into another
+    record, at plan and at apply (reactivating it would undo the newer merge); `resolve` stops when a health check's
+    earlier run does not read back closed, and lists the ones found already closed; the undo of an application user or
+    role change that went through unread no longer says it "did not land", and a role undo that is
+    planned names the rows it leaves out; a split entry refused for its numbering or a mismatched part names the local log.
+    Round 3 found older gaps only, pooled for the next release, except the two below.
+    Round 4 found two gaps in those two fixes, closed test-first; round 5 found nothing that writes wrongly, and its five
+    narrow points are pooled.
+  - **One plan cannot run twice at the same moment** (review r2 F7, ruled in by Dylan 12/15). The spent marker is written
+    after the writes, so a second approved apply started while the first was running could create the records twice.
+    The in-flight marker is now an exclusive claim taken before the plan is loaded to apply (`already_running`); if it
+    cannot be made, nothing is written. A plan whose apply was cut off is never applied again: the refusal says to read
+    what it changed and plan again. Five cases in `cli.test.js`.
+  - **A merge undo stops for a pair whose duplicate was not put back** (r3 F1, same ruling). The gifts and the kept
+    record's fields were still written after a refused reactivation, onto a record still inactive and merged. They are
+    now "not attempted" unless the duplicate reads back active (or was
+    active at plan and still is); other pairs go on. Three cases in `merge.test.js`.
+  - **An undo from a damaged Write Log entry says the entry is damaged** (1.11.53 review r4, pool `#6j9W5qMqqcG9QQ9r`).
+    An entry with no readable JSON block, bad JSON, or a split payload that does not join read as "no entry for this
+    plan"; `revert.findEntry` now refuses it as damaged and points at the writer's local log. Case in `cli.test.js`.
+  - **`resolve` that fails part-way says what it closed** (r4, pool `#6j9W5pqQ2h2VmF2r`). Any error once updates began
+    printed "Nothing was written". The batch now stops with "Closed before the failure", "<n> may have closed: its update
+    was sent, but ...", "Not attempted" and "Skipped (already closed)", printed as STOPPED (a `Refusal` takes a `written`
+    line). Two cases in `commands.test.js`.
+  - **A role's holders, its copies and its teams' members are read whole** (r4, pool `#6j9W5mRGM2wrHfxr`). Those reads
+    took the first page only, so the after-the-Yes re-check of a removal or restore could miss a change on page 2. They
+    follow `@odata.nextLink` now (200-page runaway guard). Case in `securityrole_remove.test.js`.
+  - **A removal's or restore's plan carries the holding teams' members** (pool `#6j9Rc7wgQhx4qFqr`). Only an add's plan
+    did, so a person added to a holding team between plan and apply was never compared. Plan and apply now compare them
+    for every action (refused as `snapshot_moved` before the prompt); a plan from 1.11.53 or earlier, without members,
+    is refused as `stale_plan`. The prompt and severity are unchanged. Case in `securityrole_remove.test.js`.
+  - **The fiscal-year lock is read again before each later row of a rows apply** (r4, pool `#6j9W5p6r3HXQj2RJ`). It was
+    read once after the Yes, so a lock declared mid-loop let the later rows land in the newly closed year. A changed or
+    unreadable lock now stops the rest, each logged "not attempted: the fiscal-year lock ...". Case in
+    `closedyear_engine.test.js` (declared and unreadable).
+  - **A plan whose file could not be removed is never applied twice** (r2 F2, pool `#6j9VrPHr55mpfJrJ`). The 1.11.53
+    warning only named the file; a rows CREATE applied again wrote its records twice. Spending a plan now writes a
+    marker (`<store>/spent/<id>`, kept two days) before the removal, and `loadPlan` refuses a marked plan whose file is
+    still there. Two cases in `plan_file_removal.test.js`.
+  - **Text longer than its column is refused at plan** (pool `#6j9Rj59j4qjcjgwr`; D-3039 wrote 1 of 2, S-1202 6 of 7).
+    `planJob` reads each written text column's MaxLength (`meta.textLimits`, the String/Memo metadata casts, only when
+    the job writes text) and refuses that row: "<column> is N characters long; the column holds at most M". Checked
+    live read-only 12/14 (donorapp contact: city 80, description 2,000). Two cases in `resolve.test.js`.
+  - **A write that landed is not logged as not written** (pool `#6j9Rj4C4HjCPM3GJ`; D-3283, S-1203). A merge (and a
+    merge undo step) whose read-back threw after the call was answered was logged "failed"; it is now "read-back failed:
+    the ... went through but could not be read back", counted as went-through-unverified. A rows read-back that
+    disagrees is re-read once, strong, 15 s later (an app flow can still be working on the record); clean then =
+    written, with a note. At most three such waits per apply (past them a mismatch stands as read), so a job where
+    something rewrites every row cannot stall with nothing logged. Never a second write. Cases in `apply.test.js` (4)
+    and `merge.test.js` (2).
+  - **A parked event gets one more try** (pool `#6j9Rj7hJVr5JgFrr`; D-2402, D-3152). An event set aside after three
+    failures was never sent again, and the health check said "tell Dylan". `events.flush` now tries each parked event of
+    that app once more, a day after it was set aside, IN PLACE: after the queue, and only in a flush that sent something
+    (so an outage does not spend the retry). Sent = removed; failed = stays parked, marked retried. Never moved back into
+    the queue, where several still failing would read as an outage and hold every later check-in again (caught in the
+    12/14 advisor review before release). A `.meta` sidecar holds when, whether retried and the last error (older files
+    use their own time). The health line names up to ten (kind, date, retry state), a count of the rest, and up to three distinct last errors. Cases in
+    `events_flush.test.js` (6) and `health.test.js` (2, one a source check of the CLI wiring).
+  - **The review's Toolkit block stops two false alarms** (pool `#6j9Rj8qJ4Gg9Hrwr`). "Check-ins not arriving" fired for a
+    machine that simply stayed current (a check-in is sent only when its state changes); it now needs a release out
+    after the last check-in with the person active since, or a health check of theirs listing events set aside. The
+    NOT UPDATED line no longer says "ask them to update by hand" (ruled 10/19/26: never nudge staff). `review.test.js`.
+  - **The same landed-but-logged-failed fix in five more kinds** (pool `#6j9WcPGC4QJ4w96r`, found while fixing merge):
+    application users, roles, command-bar hides and shows, duplicate rules and security roles (new, add, take off, give
+    back, delete) logged "failed" when the write was answered and only its read-back threw. Each now says "read-back
+    failed: the write went through but could not be read back ... Read it before doing anything else" (counted as went
+    through, unverified). Duplicate rules: a read that throws in the publish wait or a turn-off's wait, or in the final
+    read, is the read-back's (it used to read "failed" or "read-back mismatch"), and a rule whose publish was sent, or a
+    turn-off, is never called UNPUBLISHED; an update whose unpublish wait could not be read still stops as "failed" and
+    now warns the rule may be unpublished. A security-role removal that failed part-way still says how far it got. The
+    role and command undo planners accept such a row when its second read came back (they skipped it). Older tests in
+    `role_command_r1.test.js` that pinned "failed" for this case now expect the new wording. `test/reads_fail_after.js`
+    (shared helper); cases in `appuser`, `role` (2), `command`, `duperule`, `securityrole`, `securityrole_add` and
+    `securityrole_remove` tests.
+  - **The skill says never to use the newest version folder on disk** (pool `#6j9RmH9c4WVR4fjr`). Measured 12/14: 6 of
+    Daian's 7 "another toolkit version folder's engine" blocks (11/9 to 12/11) came from a session started before an
+    update and never reloaded, whose Claude built the line on the NEWEST folder on disk rather than its skill's base
+    directory; the seventh carried an older folder's path. `plan` already prints the exact apply line from the engine
+    that made it, so the fix is the skill's "The engine" section: why the newest folder is refused, plan with the base
+    directory's engine, apply with the line plan printed, never a path from notes. Text only; the next event-table
+    reviews show whether the block stops.
+  - **A read connection no longer says "nobody is signed in" on a misread** (pool `#6j9Rj68Jxw27X5cr`; R-1258, H-1277,
+    D-2216, D-2231, H-1362, F-1521, D-2451, H-1405, H-1468, H-1469, H-1470, H-1496, H-1511, H-1515). The staff Macs
+    logged 14 of these while signed in (each followed within 2 minutes by a signed-in check-in from the same machine):
+    the launcher read ANY sign-in list answer without a profile row (an empty or error answer from one of five CLIs
+    started together) as nobody signed in. Five at once did not reproduce on Windows (0 of 20 runs, 12/14), so
+    `mcp/launch.js` `checkSignIn` tries the list up to three times, 2 s apart, says "nobody is signed in" only when the
+    CLI itself said "No authentication profiles", and otherwise reports "could not read this machine's Dataverse
+    sign-in list (it said: <its first line>)", so the next event names the real cause. A spawn error (the 11/30
+    ETIMEDOUT burst) is not retried: each try can take its 30 s timeout. A retry that WORKED leaves a trace too (advisor
+    12/14: otherwise a misread the retry hid could never be named): `recordRetry` files one quiet event per app per
+    machine per day, reason `mcp_retried` (routine in the code table, counted in the review, never an open item),
+    "The <app> read connection read the sign-in list on a second try; the first said: <its first line>".
+    `mcp_launch.test.js` (3); `repro_auth_list_burst.js` (dev folder) is the repro.
+  - Mutation pass `mutate_1_11_54_pool.js`: 109 mutants, all killed; it now exports its mutants, and `node
+    check_unmutated.js mutate_1_11_54_pool.js` reads 109 clean (survivors on earlier runs closed with tests: a JSON
+    entry that is not an object, the printed STOPPED line, a release with no activity after it, another app's parked
+    event in a flush that sends, a duplicate rule whose publish was sent but did not take, which must still say
+    UNPUBLISHED). Suite 1,478 / 1,477 pass / 1 skip; guard 265.
 - **1.11.53** (2026-12-14: the pooled fixes, staged 2026-12-12)
   - **A plan file that cannot be removed after a write no longer hides the write** (1.11.51 C1 review F1, pool
     `#6j7vQgw2p7j4VHJr`). Every apply path removed its plan file with `fs.rmSync(file, { force: true })` after the

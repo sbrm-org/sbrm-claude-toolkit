@@ -514,6 +514,7 @@ async function applyMerge(plan, deps, { id, file, fs }) {
       keep_before: p.keep_before, duplicate_before: p.duplicate_before, inventory: p.inventory, unreadable: p.unreadable,
       content: p.content, children: p.children, closed_year_children: p.closed_year_children, name_override: p.name_override, changes: [],
     };
+    let sent = false;
     try {
       dv.merge({
         Target: { '@odata.type': T.odata_type, [T.primary_id]: p.keep_id },
@@ -521,10 +522,15 @@ async function applyMerge(plan, deps, { id, file, fs }) {
         UpdateContent: { '@odata.type': T.odata_type, ...p.content },
         PerformParentingChecks: false,
       });
+      sent = true;
       const bad = await readBack(dv, plan, p);
       out.outcome = bad.length ? `read-back mismatch: ${bad.join('; ')}` : 'written';
     } catch (e) {
-      out.outcome = `failed: ${e.message}`;
+      // Pool #6j9Rj4C4HjCPM3GJ (a): once the Merge was answered, a failure is the read-back's, never "failed" (Daian 12/11:
+      // a DNS failure after the merge landed was logged as not merged).
+      out.outcome = sent
+        ? `read-back failed: the merge went through but could not be read back: ${e.message}. Read both records before doing anything else`
+        : `failed: ${e.message}`;
     }
     rows.push(out);
   }
@@ -571,8 +577,23 @@ async function planUnmerge(dv, entry, { envs, access }) {
 
   const pairs = [];
   const refused = [];
-  for (const r of entry.rows.filter((x) => x.outcome === 'written')) {
+  // 1.11.54 C1 review F3: a merge not logged "written" was skipped without a word. One that went through but was not read
+  // back as planned is undone when the duplicate reads merged into that kept record now; any other is named with why.
+  for (const r of entry.rows) {
+    const outcome = String(r.outcome);
+    if (!/^(written$|read-back failed|read-back mismatch)/.test(outcome)) {
+      refused.push({ name: r.name, id: r.id, why: `that merge was logged "${outcome}", so it is not undone from the log; if it may have landed, read both records` });
+      continue;
+    }
     const dup = raw(dv.get(`${entry.table}(${r.id})?$select=statecode,merged,_masterid_value,${T.name}`));
+    if (outcome !== 'written' && !(dup.merged === true && String(dup._masterid_value || '').toLowerCase() === String(r.keep_id).toLowerCase())) {
+      refused.push({ name: r.name, id: r.id, why: `it was logged "${outcome.split(':')[0]}" and does not read as merged into the kept record now (undone since, or it never landed); read both records` });
+      continue;
+    }
+    if (mergedElsewhere(dup, r.keep_id)) {
+      refused.push({ name: r.name, id: r.id, why: ELSEWHERE });
+      continue;
+    }
     const keep = raw(dv.get(`${entry.table}(${r.keep_id})?$select=${[...Object.keys(r.content), T.name, 'statecode'].join(',')}`));
     // Children: still on the kept record -> moved back; anywhere else -> left out.
     const kids = Object.values(r.inventory || {}).flatMap((c) => c.ids.map((id) => ({ ...c, id })));
@@ -671,6 +692,13 @@ function groupKids(kids) {
   return g;
 }
 
+// 1.11.54 C1 review r2 F1: reactivating a duplicate clears its merged mark, so one merged into ANOTHER record since is left
+// alone (its children and the kept record's fields too), at plan and again at apply.
+const ELSEWHERE = 'it was merged into another record since, so this undo leaves it alone; undo that merge first';
+function mergedElsewhere(dup, keepId) {
+  return dup.merged === true && String(dup._masterid_value || '').toLowerCase() !== String(keepId).toLowerCase();
+}
+
 async function applyUnmerge(plan, deps, { id, file, fs }) {
   const { access, connect, confirm, now = new Date() } = deps;
   if (planTooOld(plan, now, MAX_AGE_MS)) throw new ApplyRefused(STALE_TEXT, 'stale_plan');
@@ -687,8 +715,11 @@ async function applyUnmerge(plan, deps, { id, file, fs }) {
   const steps = [];
   const leftOut = [];
   for (const p of plan.pairs) {
+    const d = dv.get(`${plan.table}(${p.duplicate_id})?$select=statecode,merged,_masterid_value`);
+    if (mergedElsewhere(d, p.keep_id)) { leftOut.push({ name: p.duplicate_name, id: p.duplicate_id, why: ELSEWHERE }); continue; }
+    // Already active at plan, so the plan has no step to put it back: inactive now means nothing is moved onto it (r4 F2).
+    if (!p.reactivate && d.statecode !== 0) { leftOut.push({ name: p.duplicate_name, id: p.duplicate_id, why: 'it was made inactive since the plan, so nothing is moved back onto it; plan the undo again' }); continue; }
     if (p.reactivate) {
-      const d = dv.get(`${plan.table}(${p.duplicate_id})?$select=statecode`);
       if (d.statecode === 0) leftOut.push({ name: p.duplicate_name, id: p.duplicate_id, why: 'already active' });
       else steps.push({ kind: 'reactivate', p, set: plan.table, id: p.duplicate_id, body: p.reactivate, etag: d['@odata.etag'] });
     }
@@ -720,12 +751,21 @@ async function applyUnmerge(plan, deps, { id, file, fs }) {
 
   // Order: the duplicate first (so children point at an active record), then the children, then the kept record.
   const order = { reactivate: 0, child: 1, restore: 2 };
+  // 1.11.54 C1 review r3 F1 (ruled in by Dylan 12/15/26): nothing else of a pair is written unless its duplicate read back
+  // active; its gifts would land on a record still inactive and merged. Undoing the merge again picks up what is left.
+  const notBack = new Set();
   const rows = [];
   for (const s of steps.sort((a, b) => order[a.kind] - order[b.kind])) {
     const name = s.kind === 'child' ? `${s.k.singular} back to ${s.p.duplicate_name}` : s.kind === 'reactivate' ? `reactivate ${s.p.duplicate_name}` : `restore fields on ${s.p.keep_name}`;
     const out = { name, id: s.id, step: s.kind, set: s.set, body: s.body };
+    if (notBack.has(s.p)) {
+      rows.push({ ...out, outcome: `not attempted: ${s.p.duplicate_name} was not read back active (see its own line), so nothing else of this pair was changed` });
+      continue;
+    }
+    let sent = false;
     try {
       dv.update(s.set, s.id, s.body, s.etag);
+      sent = true;
       const cols = s.kind === 'child' ? [`_${s.k.attr}_value`] : Object.keys(s.body);
       const backRow = dv.get(`${s.set}(${s.id})?$select=${cols.join(',')}`);
       const ok = s.kind === 'child'
@@ -733,8 +773,10 @@ async function applyUnmerge(plan, deps, { id, file, fs }) {
         : Object.entries(s.body).every(([c, v]) => same(backRow[c], v));
       out.outcome = ok ? 'written' : 'read-back mismatch';
     } catch (e) {
-      out.outcome = `failed: ${e.message}`;
+      // As for the merge itself (pool #6j9Rj4C4HjCPM3GJ): once the update was answered, a failure is the read-back's.
+      out.outcome = sent ? `read-back failed: the write went through but could not be read back: ${e.message}` : `failed: ${e.message}`;
     }
+    if (s.kind === 'reactivate' && out.outcome !== 'written') notBack.add(s.p);
     rows.push(out);
   }
   const planLeft = spendPlanFile(file, fs);

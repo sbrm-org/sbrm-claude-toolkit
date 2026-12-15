@@ -440,14 +440,16 @@ async function applyRole(plan, deps, { id, file, fs }) {
       changes: [{ label: r.role.name, old_text: r.before.held ? 'held' : 'not held', new_text: want ? 'held' : 'not held' }],
       before: { held: r.before.held }, after: null, via: r.via, ends_access: r.ends_access,
     };
+    let sent = false; // the call was answered: a throw after it is the read-back's (pool #6j9WcPGC4QJ4w96r)
     try {
       if (r.action === 'add') dv.grantRole(r.user.id, r.role.id);
       else dv.revokeRole(r.user.id, r.role.id);
+      sent = true;
       const got = heldNow(r);
       row.after = { held: got };
       row.outcome = got === want ? 'written' : `read-back mismatch: ${r.user.fullname} ${got ? 'still holds' : 'does not hold'} '${r.role.name}'`;
     } catch (e) {
-      row.outcome = `failed: ${e.message}`;
+      row.outcome = sent ? `read-back failed: the write went through but could not be read back: ${e.message}. Read it before doing anything else` : `failed: ${e.message}`;
       try { row.after = { held: heldNow(r) }; } catch { row.after = null; }
     }
     return row;
@@ -473,10 +475,18 @@ async function planRoleRevert(dv, entry, ctx) {
   if (dv.host && low(dv.host) !== low(envs[entry.env].host)) {
     throw new PlanRefused([`that change was made in the ${envs[entry.env].name}; this revert was planned against another environment. Revert it in the ${envs[entry.env].name}.`], 'invalid_job');
   }
-  const landed = (entry.rows || []).filter((r) => obj(r) && obj(r.after) && /^(written|read-back mismatch)/.test(String(r.outcome)));
+  // A failed read-back whose second read (in the apply's catch) came back is undone like any landed row (pool
+  // #6j9WcPGC4QJ4w96r): the undo plan reads the live grant again either way.
+  const isLanded = (r) => obj(r) && obj(r.after) && /^(written|read-back mismatch|read-back failed)/.test(String(r.outcome));
+  const landed = (entry.rows || []).filter(isLanded);
+  // 1.11.54 C1 review r2 F4: sent and answered but never read back is never called "did not land"; and a row the undo
+  // leaves out is named with why, not dropped.
+  const whyNot = (r) => (r && /^read-back failed/.test(String(r.outcome))
+    ? `that change went through but could not be read back, so the log does not say what it left and it is not undone (${r.outcome}). Read who holds the role, then change it back with a new job`
+    : `that change did not land (${r ? r.outcome : 'no rows'}); there is nothing to undo`);
   if (!landed.length) {
-    const r = (entry.rows || [])[0];
-    throw new PlanRefused([`that change did not land (${r ? r.outcome : 'no rows'}); there is nothing to undo`], 'nothing_to_undo');
+    const all = entry.rows || [];
+    throw new PlanRefused(all.length > 1 ? all.map((r) => `${(r && r.name) || '?'}: ${whyNot(r)}`) : [whyNot(all[0])], 'nothing_to_undo');
   }
   const rows = [];
   const expect = new Map();
@@ -500,7 +510,13 @@ async function planRoleRevert(dv, entry, ctx) {
     reason: `Undo plan ${entry.plan_id} ("${entry.headline}", by ${entry.person ? entry.person.fullname : 'unknown'}).`.replace(/[\r\n]+/g, ' ').slice(0, 500),
     intent: { verb: 'roles', add: adds, remove: rows.length - adds },
   };
-  return planCore(dv, job, ctx, { revertOf: entry.plan_id, expect });
+  const plan = await planCore(dv, job, ctx, { revertOf: entry.plan_id, expect });
+  (entry.rows || []).forEach((r, i) => {
+    if (isLanded(r)) return;
+    const u = obj(r) && obj(r.user) ? r.user : {};
+    plan.refused.push({ row: i + 1, user: String(u.email || u.client_id || '?'), role: String((obj(r) && obj(r.role) && r.role.name) || '?'), action: r && r.action === 'add' ? 'remove' : 'add', why: whyNot(r) });
+  });
+  return plan;
 }
 
 module.exports = {

@@ -485,3 +485,51 @@ test('review F2: a role renamed since the plan is refused at apply (the prompt a
   await applyRefused(applied(plan, dv), /is now named '#_ Different Role'/, 'snapshot_moved');
   assert.deepEqual(nonGets(dv), []);
 });
+
+// Pool #6j9WcPGC4QJ4w96r: a read-back that throws after the write landed is "read-back failed", never "failed".
+test('a grant or a removal that went through but could not be read back is never logged as failed', async () => {
+  const { readsFailAfter, READ_BACK_FAILED } = require('./reads_fail_after');
+  for (const [r, verb] of [[row('tim@example.org', '#_ SBRM Normal', 'remove'), 'revokeRole'], [row('daian@example.org', '#_ SBRM Clerical', 'add'), 'grantRole']]) {
+    const dv = dvAs('admin');
+    const plan = await R.planRole(dv, valid(job([r])), ctx());
+    readsFailAfter(dv, verb);
+    const { res } = await applied(plan, dv);
+    assert.equal(res.outcome, 'applied with problems');
+    assert.match(res.entry.rows[0].outcome, READ_BACK_FAILED, verb);
+    // 1.11.54 C1 review r2 F4
+    const e = { ...res.entry };
+    await refused(R.planRoleRevert(dvAs('admin'), e, ctx()), /went through but could not be read back/, 'nothing_to_undo');
+    await assert.rejects(R.planRoleRevert(dvAs('admin'), e, ctx()), (x) => !/did not land/.test(x.message));
+  }
+});
+
+test('an undo of several role changes names each one it leaves out, with why (1.11.54 C1 review r2 F4)', async () => {
+  const dv = dvAs('admin');
+  const entry = await appliedEntry(dv, await R.planRole(dv, valid(job()), ctx()));
+  const good = entry.rows[0];
+  const lost = { ...good, user: { ...good.user, email: 'daian@example.org', fullname: 'Daian Martinez' }, after: null, outcome: 'read-back failed: the write went through but could not be read back: x' };
+  const failed = { ...good, user: { ...good.user, email: 'kayleen@example.org' }, after: null, outcome: 'failed: x' };
+  const plan = await R.planRoleRevert(dv, { ...entry, rows: [good, lost, failed] }, ctx());
+  assert.equal(plan.rows.length, 1);
+  assert.deepEqual(plan.refused.map((x) => x.user), ['daian@example.org', 'kayleen@example.org']);
+  assert.match(plan.refused[0].why, /went through but could not be read back/);
+  assert.match(plan.refused[1].why, /did not land/);
+  assert.match(R.roleSummary(plan), /Left out \(2\):/);
+});
+
+test('a removal whose first read-back failed but whose second read came back can still be undone (pool #6j9WcPGC4QJ4w96r)', async () => {
+  const dv = dvAs('admin');
+  const plan = await R.planRole(dv, valid(job()), ctx());
+  const revoke = dv.revokeRole.bind(dv);
+  const get = dv.get.bind(dv);
+  let landed = false;
+  let thrown = false;
+  dv.revokeRole = (...a) => { const r = revoke(...a); landed = true; return r; };
+  dv.get = (...a) => { if (landed && !thrown) { thrown = true; throw new Error('getaddrinfo ENOTFOUND example.crm.dynamics.com'); } return get(...a); };
+  const { res } = await applied(plan, dv);
+  assert.match(res.entry.rows[0].outcome, /^read-back failed/);
+  assert.deepEqual(res.entry.rows[0].after, { held: false });
+  const entry = JSON.parse(JSON.stringify({ ...res.entry, plan_id: '20261019-120000-abcdef01' }));
+  const rp = await R.planRoleRevert(dv, entry, ctx());
+  assert.equal(rp.rows[0].action, 'add');
+});

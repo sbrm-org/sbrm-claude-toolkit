@@ -382,3 +382,19 @@ test('review F6: a Microsoft role given while the approval waits stops the switc
   assert.deepEqual(nonGets(dv), []);
   assert.equal(userOf(dv, IDS.ourAppClient).isdisabled, false);
 });
+
+// Pool #6j9WcPGC4QJ4w96r: a read-back that throws after the write landed is "read-back failed", never "failed".
+test('a create or a switch that went through but could not be read back is never logged as failed', async () => {
+  const { readsFailAfter, READ_BACK_FAILED } = require('./reads_fail_after');
+  for (const [make, verb] of [[() => valid(job()), 'createAppUser'], [() => sw('disable', IDS.ourAppClient), 'setUserDisabled']]) {
+    const dv = dvAs();
+    const plan = await A.planAppUser(dv, make(), ctx());
+    readsFailAfter(dv, verb);
+    const { res } = await applied(plan, dv);
+    assert.equal(res.outcome, 'applied with problems');
+    assert.match(res.entry.rows[0].outcome, READ_BACK_FAILED, verb);
+    // 1.11.54 C1 review r2 F4: the undo refuses (nothing was read back), and never says the change did not land
+    await refused(A.planAppUserRevert(dvAs(), entryFrom(res), ctx()), /went through but could not be read back/, 'nothing_to_undo');
+    await assert.rejects(A.planAppUserRevert(dvAs(), entryFrom(res), ctx()), (e) => !/did not land/.test(e.message));
+  }
+});

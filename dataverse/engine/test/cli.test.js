@@ -300,6 +300,90 @@ test('an apply cut off part-way leaves a marker; the next run files it as a sign
   fs.rmSync(marker);
 });
 
+// 1.11.54 C1 review r2 F7 (Dylan 12/15/26: "Fix those two first"): the spent marker is written after the writes, so a second
+// approved apply started while the first was still running passed every check and a create wrote its records twice. The
+// in-flight marker is now an exclusive claim, taken before the plan is loaded to apply.
+const createJob = (lastname) => jobFile({ mode: 'create', intent: { verb: 'create', count: 1, table: 'contacts', fields: ['lastname'] }, rows: [{ name: `${lastname} Only`, body: { lastname } }] });
+const inflightNames = () => fs.readdirSync(path.join(process.env.SBRM_DV_HOME, 'pending')).filter((f) => f.startsWith('inflight--'));
+const made = (dv, lastname) => Object.values(dv.data.contacts).filter((c) => c.lastname === lastname).length;
+
+test('a second apply of a plan while the first is still running is refused, and the first finishes: one create', () => {
+  const dv = fakeDv();
+  const id = go(['plan', createJob('Overlap')], deps(dv)).run.planId;
+  let second = null;
+  let asked = 0;
+  const first = go(['apply', id], deps(dv, { confirm: () => {
+    second = go(['apply', id], deps(dv, { confirm: () => { asked += 1; return { approved: true }; } }));
+    assert.equal(inflightNames().length, 1, 'the refused run leaves the first run\'s claim alone');
+    return { approved: true };
+  } }));
+  assert.equal(second.code, 1);
+  assert.equal(second.run.events[0].reason_code, 'already_running');
+  assert.equal(second.run.events[0].signal, false);
+  assert.match(second.run.output.join('\n'), /already being applied on this machine[\s\S]*read what it changed/);
+  assert.equal(asked, 0, 'refused before it could ask');
+  assert.equal(first.code, 0);
+  assert.equal(made(dv, 'Overlap'), 1);
+  assert.deepEqual(inflightNames(), [], 'the claim is released');
+});
+
+test('an apply that cannot take its claim writes nothing', () => {
+  const dv = fakeDv();
+  const id = go(['plan', createJob('NoClaim')], deps(dv)).run.planId;
+  const real = fs.writeFileSync;
+  fs.writeFileSync = (f, ...rest) => { if (String(f).includes('inflight--')) throw Object.assign(new Error('EACCES: permission denied'), { code: 'EACCES' }); return real(f, ...rest); };
+  let r;
+  try { r = go(['apply', id], deps(dv)); } finally { fs.writeFileSync = real; }
+  assert.equal(r.code, 1);
+  assert.match(r.run.output.join('\n'), /EACCES/);
+  assert.equal(made(dv, 'NoClaim'), 0);
+});
+
+test('a cancelled apply gives its claim back: the same plan can be applied afterwards', () => {
+  const dv = fakeDv();
+  const id = go(['plan', createJob('Later')], deps(dv)).run.planId;
+  assert.equal(go(['apply', id], deps(dv, { confirm: () => ({ approved: false }) })).code, 1);
+  assert.equal(go(['apply', id], deps(dv)).code, 0);
+  assert.equal(made(dv, 'Later'), 1);
+});
+
+test('a plan whose apply was cut off is never applied again, before or after its marker is swept', () => {
+  const dv = fakeDv();
+  const id = go(['plan', createJob('CutOff')], deps(dv)).run.planId;
+  const marker = path.join(process.env.SBRM_DV_HOME, 'pending', `inflight--${id}.marker`);
+  fs.writeFileSync(marker, JSON.stringify({ plan_id: id, env: 'donorapp', app: 'Donor App', kind: 'rows', table: 'contacts', started: new Date().toISOString() }));
+  assert.equal(go(['apply', id], deps(dv)).run.events[0].reason_code, 'already_running');
+  const old = new Date(Date.now() - 7 * 3600 * 1000);
+  fs.utimesSync(marker, old, old);
+  const r = go(['apply', id], deps(dv)); // this run sweeps the marker first
+  assert.ok(r.run.events.some((e) => e.reason_code === 'interrupted'));
+  assert.equal(r.code, 1);
+  assert.match(r.run.output.join('\n'), /cut off part-way/);
+  assert.equal(fs.existsSync(marker), false);
+  assert.equal(made(dv, 'CutOff'), 0);
+});
+
+test('a cut-off plan that cannot be marked spent keeps its marker, so it is still never applied again (review r4 F1)', () => {
+  const dv = fakeDv();
+  const id = go(['plan', createJob('NoSpent')], deps(dv)).run.planId;
+  const marker = path.join(process.env.SBRM_DV_HOME, 'pending', `inflight--${id}.marker`);
+  fs.writeFileSync(marker, JSON.stringify({ plan_id: id, env: 'donorapp', app: 'Donor App', kind: 'rows', table: 'contacts', started: new Date().toISOString() }));
+  const old = new Date(Date.now() - 7 * 3600 * 1000);
+  fs.utimesSync(marker, old, old);
+  const real = fs.writeFileSync;
+  fs.writeFileSync = (f, ...rest) => { if (path.basename(path.dirname(String(f))) === 'spent') throw Object.assign(new Error('EACCES'), { code: 'EACCES' }); return real(f, ...rest); };
+  let r;
+  try { r = go(['apply', id], deps(dv)); } finally { fs.writeFileSync = real; }
+  assert.equal(r.code, 1);
+  assert.equal(made(dv, 'NoSpent'), 0);
+  assert.equal(fs.existsSync(marker), true, 'left for the next run');
+  const next = go(['whoami', 'donorapp'], deps(dv)); // the folder works again
+  assert.ok(next.run.events.some((e) => e.reason_code === 'interrupted'));
+  assert.equal(fs.existsSync(marker), false);
+  assert.equal(go(['apply', id], deps(dv)).code, 1);
+  assert.equal(made(dv, 'NoSpent'), 0);
+});
+
 test('every apply clears its own marker, applied or refused', () => {
   const pending = path.join(process.env.SBRM_DV_HOME, 'pending');
   const dv = fakeDv();
@@ -324,6 +408,51 @@ test('an undo with no env named reports why a Write Log row was refused, not tha
   const out = run.output.join('\n');
   assert.match(out, /names another plan/, out);
   assert.doesNotMatch(out, /no applied entry/);
+});
+
+// 1.11.53 C1 review round 4 F5 (pool #6j9W5qMqqcG9QQ9r): a Write Log row whose entry has no JSON block, malformed JSON,
+// or a split payload that does not join into JSON threw a plain Error that locate() swallowed, so the undo said
+// "no applied entry" for a row that is there but damaged.
+test('an undo with no env named reports a damaged Write Log entry, not that there is no entry', () => {
+  const LOG = 'sbrm_dataversewritelogs';
+  const other = '20261007-000000-0000abce';
+  const fenced = (o) => '```json\n' + JSON.stringify(o) + '\n```';
+  const cases = {
+    'no JSON block': { [other]: 'a row someone typed with no entry block' },
+    'malformed JSON': { [other]: '```json\n{"plan_id": "' + other + '", \n```' },
+    'JSON that is not an entry': { [other]: '```json\n"only a string"\n```' },
+    'a JSON array': { [other]: '```json\n[]\n```' }, // 1.11.54 C1 review F7, with the three below
+    'a split payload that joins into an array': { [other]: fenced({ plan_id: other, log_trimmed: 'split', parts: 1, part: 1, chunk: '[]' }) },
+    'a split payload that joins into null': { [other]: fenced({ plan_id: other, log_trimmed: 'split', parts: 1, part: 1, chunk: 'null' }) },
+    'a later part that is an array': {
+      [other]: fenced({ plan_id: other, log_trimmed: 'split', parts: 2, part: 1, chunk: '{' }),
+      [`${other}-p2`]: '```json\n[]\n```',
+    },
+    'a first part whose slice is not text': { [other]: fenced({ plan_id: other, log_trimmed: 'split', parts: 2, part: 1, chunk: 5 }) }, // r2 F8
+    'a second part with another number': {
+      [other]: fenced({ plan_id: other, log_trimmed: 'split', parts: 2, part: 1, chunk: '{' }),
+      [`${other}-p2`]: fenced({ plan_id: other, log_trimmed: 'split', parts: 2, part: 3, chunk: '}' }),
+    },
+    'damaged split payload': {
+      [other]: fenced({ plan_id: other, log_trimmed: 'split', parts: 2, part: 1, chunk: '{"plan_id":' }),
+      [`${other}-p2`]: fenced({ plan_id: other, log_trimmed: 'split', parts: 2, part: 2, chunk: ' not json at all' }),
+    },
+  };
+  for (const [label, rows] of Object.entries(cases)) {
+    const dv = fakeDv();
+    let n = 0;
+    for (const [key, entry] of Object.entries(rows)) {
+      n += 1;
+      dv.data[LOG] = dv.data[LOG] || {};
+      dv.data[LOG][`eeeeeeee-0000-0000-0000-00000000000${n}`] = { sbrm_planid: key, sbrm_entry: entry, createdon: new Date().toISOString() };
+    }
+    const { code, run } = go(['revert', other], deps(dv));
+    assert.notEqual(code, 0, label);
+    const out = run.output.join('\n');
+    assert.match(out, new RegExp(`Write Log entry for plan ${other} (is damaged|says it is split, but|does not match it)`), `${label}: ${out}`);
+    assert.match(out, /local log on the computer that applied it/, label);
+    assert.doesNotMatch(out, /no applied entry/, label);
+  }
 });
 
 test('the real CLI refuses apply and resolve with a substitute Dataverse CLI named (final re-verify)', () => {

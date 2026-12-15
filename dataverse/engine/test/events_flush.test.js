@@ -111,3 +111,93 @@ test('failing files with nothing sendable behind them stop the queue and count n
   assert.deepEqual(r.skipped, []);
   assert.equal(events.parkedCount(), 0);
 });
+
+// Pool #6j9Rj7hJVr5JgFrr: a parked event was never sent again and the health check FAILed "tell Dylan", which nobody
+// could act on (Daian: 5 parked by 11/18, 9 from 12/3, one FAIL per health check). Now each parked event is tried ONCE
+// more a day after it was set aside, and the health line names what is parked (kind and date).
+function parkOne() {
+  reset();
+  const [a] = checkins(2, true);
+  for (let i = 0; i < 3; i++) { checkins(1); events.flush(conn({ bad: [a] }), 'donorapp'); }
+  assert.equal(events.parkedCount(), 1);
+  return a;
+}
+const DAY = 24 * 3600 * 1000;
+
+test('a parked event is tried once more a day after it was set aside, and sends when it can', () => {
+  const a = parkOne();
+  checkins(1);
+  const early = events.flush(conn(), 'donorapp', { now: Date.now() + DAY - 60000 });
+  assert.equal(events.parkedCount(), 1, 'not before a day');
+  assert.deepEqual(early.retried, []);
+  checkins(1);
+  const c = conn();
+  const r = events.flush(c, 'donorapp', { now: Date.now() + DAY + 60000 });
+  assert.ok(c.got.includes(a), 'sent on the retry');
+  assert.equal(events.parkedCount(), 0);
+  assert.deepEqual(events.parkedList(), []);
+  assert.deepEqual(r.retried, [`machine--${a}.json`]);
+});
+
+test('a retried event that still fails stays parked, marked retried, and is never tried again', () => {
+  const a = parkOne();
+  const later = Date.now() + DAY + 60000;
+  checkins(1);
+  events.flush(conn({ bad: [a] }), 'donorapp', { now: later });
+  assert.equal(events.parkedCount(), 1);
+  assert.equal(events.parkedList()[0].retried, true);
+  assert.match(events.parkedList()[0].error, /exceeds the limit/);
+  checkins(1);
+  const c = conn();
+  events.flush(c, 'donorapp', { now: later + 5 * DAY });
+  assert.ok(!c.got.includes(a), 'not tried a third time');
+  assert.equal(events.parkedCount(), 1);
+});
+
+// Advisor review 12/14: moving the parked events back INTO the queue let six or more that still fail read as an outage
+// (flush probes PROBE_AHEAD files), so every later check-in waited behind them again (the D-1255 .. D-1482 failure).
+// They are retried in place, after the queue, and only in a flush that sent something (the app answered).
+test('many parked events that still fail never block the queue behind them', () => {
+  reset();
+  const run = events.newRun(['test']);
+  const bad = Array.from({ length: 8 }, (_, i) => events.record(run, { kind: 'report', headline: `b${i}`, env: 'machine', signal: false }).event_id);
+  for (const id of bad) fs.renameSync(path.join(pendingDir(), `machine--${id}.json`), path.join(store.dir(path.join('events', 'parked')), `machine--${id}.json`));
+  const [good] = checkins(1, true);
+  const c = conn({ bad });
+  const r = events.flush(c, 'donorapp', { now: Date.now() + 2 * DAY });
+  assert.ok(c.got.includes(good), 'the check-in behind them went up');
+  assert.equal(r.error, null);
+  assert.deepEqual(left(), []);
+  assert.equal(events.parkedCount(), 8);
+  assert.ok(events.parkedList().every((p) => p.retried), 'each used its one retry');
+});
+
+test('parked events are not retried in a flush that sent nothing (the app may be down)', () => {
+  parkOne();
+  const r = events.flush(conn({ all: true }), 'donorapp', { now: Date.now() + 2 * DAY });
+  assert.deepEqual(r.retried, []);
+  assert.equal(events.parkedList()[0].retried, false, 'the retry is not spent on an outage');
+});
+
+test('another app\'s parked event is not moved by this app\'s flush', () => {
+  reset();
+  const run = events.newRun(['test']);
+  const e = events.record(run, { kind: 'report', headline: 'x', env: 'hgs', signal: false });
+  fs.renameSync(path.join(pendingDir(), `hgs--${e.event_id}.json`), path.join(store.dir(path.join('events', 'parked')), `hgs--${e.event_id}.json`));
+  events.record(run, { kind: 'version check-in', headline: 'c', env: 'machine', signal: false }); // this flush sends, so retries run
+  const c = conn();
+  const r = events.flush(c, 'donorapp', { now: Date.now() + 2 * DAY });
+  assert.equal(r.sent, 1);
+  assert.ok(!c.got.includes(e.event_id), 'the HGS event is not sent to the Donor App');
+  assert.equal(events.parkedCount(), 1);
+  assert.equal(events.parkedList()[0].retried, false);
+});
+
+test('parkedList names each parked event\'s kind, date and last error', () => {
+  parkOne();
+  const [p] = events.parkedList();
+  assert.equal(p.kind, 'version check-in');
+  assert.match(p.time, /^\d{4}-\d{2}-\d{2}T/);
+  assert.match(p.error, /exceeds the limit/);
+  assert.equal(p.retried, false);
+});
