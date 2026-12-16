@@ -342,6 +342,10 @@ function buildPosix(tokens, src, depth) {
   let cur = newCmd('posix', pipeline, pos, depth);
   let mode = null; // 'dbl' [[ ]], 'casePat', 'caseHead', 'forVar', 'forHeader'
   let caseDepth = 0;
+  // `cond` marks a command that may not run (after && or ||, or inside if / while / until / case / select / a brace
+  // group), so the guard never takes its assignment as certain (#6j9Xf6x6cP6Wr56r, 1.11.55). Over-marking is the safe
+  // side. `frames` is the open compound commands; a `for` frame alone is not conditional, one after && or || is.
+  const frames = [];
   const touch = (t) => {
     if (cur.first === null) cur.first = t.start;
     cur.last = t.end;
@@ -353,6 +357,7 @@ function buildPosix(tokens, src, depth) {
       out.push(cur);
     }
     cur = newCmd('posix', pipeline, pos, depth);
+    if (frames.some((f) => f !== 'for')) cur.cond = true;
   };
   for (let k = 0; k < tokens.length; k += 1) {
     const t = tokens[k];
@@ -372,11 +377,14 @@ function buildPosix(tokens, src, depth) {
       if (v === '\n' || v === ';' || v === '&' || v === '&&' || v === '||') {
         if (mode === 'casePat' && v === '\n') continue;
         if (mode === 'forVar' || mode === 'forHeader') mode = null;
+        // a line break right after && or || continues the list: the mark carries over
+        const waiting = v === '\n' && cur.cond && cur.first === null;
         finish();
         pipeline += 1;
         pos = 0;
         cur.pipeline = pipeline;
         cur.pos = 0;
+        if (v === '&&' || v === '||' || waiting) cur.cond = true;
         continue;
       }
       if (v === ';;' || v === ';&' || v === ';;&') {
@@ -401,7 +409,7 @@ function buildPosix(tokens, src, depth) {
         continue;
       }
       if (v === ')') {
-        if (mode === 'casePat') { mode = null; continue; }
+        if (mode === 'casePat') { mode = null; cur.cond = true; continue; }
         finish();
         continue;
       }
@@ -446,7 +454,7 @@ function buildPosix(tokens, src, depth) {
     const L = literal(t);
     subsOf(t);
     if (mode === 'casePat') {
-      if (L === 'esac') { caseDepth -= 1; mode = null; }
+      if (L === 'esac') { caseDepth -= 1; mode = null; frames.pop(); }
       continue;
     }
     if (mode === 'caseHead') {
@@ -465,9 +473,13 @@ function buildPosix(tokens, src, depth) {
       continue;
     }
     if (!cur.words.length) {
-      if (!cur.assigns.length && L !== null && SKIP_AT_START.has(L)) continue;
-      if (!cur.assigns.length && (L === 'for' || L === 'select')) { mode = 'forVar'; continue; }
-      if (!cur.assigns.length && L === 'case') { caseDepth += 1; mode = 'caseHead'; continue; }
+      if (!cur.assigns.length && L !== null && SKIP_AT_START.has(L)) {
+        if (L === 'if' || L === 'while' || L === 'until' || L === '{') frames.push(L);
+        else if (L === 'fi' || L === 'done' || L === '}') frames.pop();
+        continue;
+      }
+      if (!cur.assigns.length && (L === 'for' || L === 'select')) { mode = 'forVar'; frames.push(cur.cond ? `${L} (may not run)` : L); continue; }
+      if (!cur.assigns.length && L === 'case') { caseDepth += 1; mode = 'caseHead'; frames.push('case'); continue; }
       if (!cur.assigns.length && L === '[[') { mode = 'dbl'; touch(t); continue; }
       if (!cur.assigns.length && L === 'function') { k += 1; continue; }
       const a = splitAssign(t);

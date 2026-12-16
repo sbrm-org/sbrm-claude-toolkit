@@ -451,3 +451,17 @@ test('records are never deleted (ruled 10/8): a delete plan from an earlier tool
   assert.equal(asked, false, 'refused before any approval is used');
   assert.deepEqual(writes(dv), []);
 });
+
+// ---- 1.11.55 (the 12/15/26 pool) ----
+
+// Pool #Ljg7PvQG57wp5cCF (4): Dataverse answered the create, so the record exists; "failed" invites a second one.
+test('a create answered without its new id is logged as gone through but unread, never as failed', () => {
+  const dv = fakeDv();
+  const id = makePlan({ mode: 'create', rows: [{ name: 'New Person', body: { lastname: 'Person' } }] }, dv);
+  const create = dv.create.bind(dv);
+  dv.create = (set, body) => { const r = create(set, body); return set === 'contacts' ? {} : r; };
+  const res = run(id, dv);
+  assert.equal(res.outcome, 'applied with problems');
+  assert.match(res.rows[0].outcome, /^read-back failed: the create went through but its new id did not come back/);
+  assert.match(logRows(dv)[0].sbrm_entry, /1 of them went through but could not be verified/);
+});

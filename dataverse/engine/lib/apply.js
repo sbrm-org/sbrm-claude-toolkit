@@ -55,6 +55,10 @@ function loadLock(dv) {
   }
 }
 
+// The donor exception tells the person to check the 990 lists, so it holds only when the plan showed that note: a year
+// declared closed since the plan needs a new one (1.11.55 C1 review round 4 F1).
+const donorNoteShown = (row, bookdate) => (row.warnings || []).includes(closedYear.donorFixNote(bookdate));
+
 function recheck(dv, plan, row, fyLock = null) {
   const col = plan.closed_year_column;
   const today = col ? (fyLock || loadLock(dv)) : null; // the lock, read once per apply by the caller
@@ -71,8 +75,10 @@ function recheck(dv, plan, row, fyLock = null) {
       .map((k) => `${(plan.verify.find((v) => v.read_key === k) || {}).label || k}: ${row.before[k]} -> ${now[k]}`);
     if (moved.length) return { why: `changed since the plan (${moved.join('; ')})` };
     if (!now['@odata.etag']) return { why: 'no version tag came back, so the write could not be protected' };
+    if (col && closedYear.bookDay(now[col]) === null) return { why: `this record ${closedYear.why(now[col], today)}` }; // no exception without a date (review round 5 F1)
     if (col && !closedYear.isOpen(now[col], today) && !closedYear.lateEntry(now[col], now.createdon, row.body, col, today)
-      && !closedYear.linkFix(row.body, plan.closed_year_links)) return { why: `this record ${closedYear.why(now[col], today)}` };
+      && !closedYear.linkFix(row.body, plan.closed_year_links)
+      && !(closedYear.donorFix(row.body, plan.closed_year_donor) && donorNoteShown(row, now[col]))) return { why: `this record ${closedYear.why(now[col], today)}` };
     if (col && col in row.body && !closedYear.isOpen(row.body[col], today)) return { why: `the new book date ${closedYear.why(row.body[col], today)}` };
     return { etag: now['@odata.etag'] };
   }
@@ -125,7 +131,8 @@ function writeRow(dv, plan, row, etag) {
   if (plan.mode === 'create') {
     const res = dv.create(plan.table, row.body);
     rid = res[plan.labels.primary_id];
-    if (!rid) throw new Error('the new record id did not come back');
+    // Answered, so the record exists: never logged as "failed", which invites a second one (1.11.55).
+    if (!rid) throw Object.assign(new Error('the new record id did not come back'), { noId: true });
   } else {
     dv.update(plan.table, row.id, row.body, etag);
   }
@@ -207,24 +214,38 @@ function settled(dv, plan, row, res, sleep, budget) {
   return { ...res, w: again, note: [res.note, note].filter(Boolean).join('; ') || null };
 }
 
-function writeOne(dv, plan, row, etag, now, sleep, clock, budget) {
-  return settled(dv, plan, row, writeOneRaw(dv, plan, row, etag, now, sleep, clock), sleep, budget);
+function writeOne(dv, plan, row, etag, now, sleep, clock, budget, fyLock) {
+  return settled(dv, plan, row, writeOneRaw(dv, plan, row, etag, now, sleep, clock, fyLock), sleep, budget);
 }
 
-function writeOneRaw(dv, plan, row, etag, now, sleep, clock) {
+// The approved closed-year lock against the live one, read fresh: null when it still stands, else why the apply stops.
+function lockMoved(dv, fyLock) {
+  try {
+    return JSON.stringify(closedYear.load(dv)) !== JSON.stringify(fyLock) ? 'the fiscal-year lock (sbrm_ClosedFiscalYears) changed during the apply' : null;
+  } catch (e) {
+    return `the fiscal-year lock (sbrm_ClosedFiscalYears) could not be read again during the apply (${(e && e.message) || e})`;
+  }
+}
+
+function writeOneRaw(dv, plan, row, etag, now, sleep, clock, fyLock) {
   let note = null;
   try {
     try {
       return { w: writeRow(dv, plan, row, etag) };
     } catch (e) {
       if (!(e && e.code === VERSION_MOVED && plan.mode === 'update')) throw e;
-      const r = recheck(dv, plan, row);
+      // The second try is held to the APPROVED lock, as every row is (1.11.55, pool #LX64QCfjVW4RpMXp); one that changed or
+      // cannot be read stops the rows after this one too (`stop`).
+      const stop = plan.closed_year_column ? lockMoved(dv, fyLock) : null;
+      if (stop) return { outcome: `failed: ${MOVED_TEXT} (${stop}); nothing was written to it`, stop };
+      const r = recheck(dv, plan, row, fyLock);
       if (r.why) return { outcome: `failed: ${MOVED_TEXT} (${r.why}); nothing was written to it` };
       note = 'the version stamp moved after the check but the planned columns had not, so it was re-checked and written on a second try';
       return { w: writeRow(dv, plan, row, r.etag), note };
     }
   } catch (e) {
     if (e && e.code === VERSION_MOVED) return { outcome: `failed: ${MOVED_TEXT}; nothing was written to it` };
+    if (e && e.noId) return { outcome: 'read-back failed: the create went through but its new id did not come back, so it could not be read back: find the record before running it again' };
     if (!isTimeout(e)) return { rid: e && e.rid, outcome: e && e.rid ? `read-back failed: the write went through but the record could not be read back: ${e.message}` : `failed: ${e.message}` };
     const l = landedAfterTimeout(dv, plan, row, e, sleep, clock);
     return l.w ? { w: l.w, note: [note, l.note].filter(Boolean).join('; ') } : l;
@@ -339,19 +360,14 @@ function finishApply({ plan, view, standing, moved, me, dv, confirm, now, file, 
   const settleBudget = { left: SETTLE_MAX_WAITS };
   for (const [i, { row, etag }] of standing.entries()) {
     const out = { name: row.name, id: row.id, changes: row.changes, before: row.before, body: row.body };
-    if (!stopped && i > 0 && plan.closed_year_column) {
-      try {
-        if (JSON.stringify(closedYear.load(dv)) !== JSON.stringify(fyLock)) stopped = 'the fiscal-year lock (sbrm_ClosedFiscalYears) changed during the apply';
-      } catch (e) {
-        stopped = `the fiscal-year lock (sbrm_ClosedFiscalYears) could not be read again during the apply (${(e && e.message) || e})`;
-      }
-    }
+    if (!stopped && i > 0 && plan.closed_year_column) stopped = lockMoved(dv, fyLock);
     if (stopped) {
       out.outcome = `not attempted: ${stopped}, so this row was not sent. Make a new plan to re-check it`;
       rows.push(out);
       continue;
     }
-    const { w, note, outcome, rid } = writeOne(dv, plan, row, etag, now, sleep, clock, settleBudget);
+    const { w, note, outcome, rid, stop } = writeOne(dv, plan, row, etag, now, sleep, clock, settleBudget, fyLock);
+    if (stop) stopped = stop;
     if (w) {
       out.id = w.rid;
       out.after = w.after;

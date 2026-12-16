@@ -15,7 +15,7 @@ const HOME = fs.mkdtempSync(path.join(os.tmpdir(), 'sbrmdv-revfields-'));
 process.env.SBRM_DV_HOME = path.join(HOME, 'store');
 
 const C = require('../lib/component');
-const { fakeComponentDv, devDv, IDS, ENVS, ACCESS, LAYOUT } = require('./fake_component');
+const { fakeComponentDv, devDv, IDS, ENVS, ACCESS, LAYOUT, FETCH } = require('./fake_component');
 
 const ctx = { envs: ENVS, access: ACCESS, warnRows: 50, readEnv: () => devDv({}) };
 const dvAs = () => fakeComponentDv({ email: 'dev@example.org' });
@@ -168,4 +168,31 @@ test('a forged sent_fields naming a field the set does not have is ignored, neve
   entry.rows[0].sent_fields = ['layoutxml', 'statecode', 'ownerid'];
   const r = await C.planComponentRevert(dv, entry, ctx);
   assert.deepEqual(Object.keys(C.bodyFor(r)), ['layoutxml']);
+});
+
+// ---- 1.11.55 (the 12/15/26 pool) ----
+
+// Pool #Ljg7PvQG57wp5cCF (2): "that change did not land" was said of one that went through but could not be read back.
+test('the undo of an app part that went through but could not be read back never says it did not land', async () => {
+  const dv = dvAs();
+  const { res } = await applied(await C.planComponent(dv, layout(dv), ctx), dv);
+  const entry = revertable(res);
+  const unread = { ...entry, rows: [{ ...entry.rows[0], after: null, outcome: "read-back failed: the write went through but 'Active Donors' could not be read back: x. Read it before doing anything else" }] };
+  await assert.rejects(C.planComponentRevert(dv, unread, ctx), (e) => e.code === 'nothing_to_undo' && /went through but could not be read back/.test(e.message) && !/did not land/.test(e.message));
+  const failed = { ...entry, rows: [{ ...entry.rows[0], after: null, outcome: 'failed: x' }] };
+  await assert.rejects(C.planComponentRevert(dv, failed, ctx), /did not land \(failed: x\)/);
+});
+
+// 1.11.55 C1 review F3: Dataverse answered the create, so the part exists; "failed" and "did not land" invite a second one.
+test('a new app part answered without its id is logged as gone through, never as failed, and its undo says so', async () => {
+  const dv = dvAs();
+  const raw = { ...base, mode: 'create', solution: 'SBRMAdHocChanges', component: { set: 'savedqueries', name: 'Recent Donors' }, definition: { returnedtypecode: 'contact', querytype: 0, fetchxml: FETCH, layoutxml: LAYOUT }, intent: { verb: 'create', component: 'view', name: 'Recent Donors' } };
+  const p = await C.planComponent(dv, valid(raw), ctx);
+  const create = dv.create.bind(dv);
+  dv.create = (...a) => { create(...a); return {}; };
+  const { res } = await applied(p, dv);
+  assert.equal(res.outcome, 'applied with problems');
+  const row = res.entry.rows[0];
+  assert.match(row.outcome, /^read-back failed: the write went through but 'Recent Donors' could not be read back: its new id did not come back/);
+  await assert.rejects(C.planComponentRevert(dv, revertable(res), ctx), (e) => /went through but could not be read back/.test(e.message) && !/did not land/.test(e.message));
 });

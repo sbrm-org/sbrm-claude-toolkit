@@ -3,6 +3,83 @@
 One line per release from 1.11.5. Earlier releases are described in their pull requests and squash commits
 (`git log -- dataverse hooks`).
 
+- **1.11.55** (2026-12-16: the pooled fixes, two guard tightenings and the closed-year donor exception)
+  - **A closed-year gift or soft credit may have its donor changed** (Dylan 12/16/26; asked by Daian on TRN-00293188). Who a
+    gift is credited to moves no money. The donor must be the ONLY thing in the row, one lookup listed in envs.json's new
+    `closed_year_donor` (donorapp + fedev), and never blank; anything else is still refused. The plan says it is only for
+    fixing a mistake, and to check the 990 donor lists first when it is the main donor and not a soft credit. Apply honours
+    it only from the signed plan, so a plan made before this release gets no exception. Same rule in `Donor App
+    Reference\audited_fy.py` (`donor_fix`). Known limit, there before: the automatic undo refuses a donor moved from an
+    account to a person (or back); the reverse donor-only job does it.
+  - **An undo with no app named says which app it could not read** (pool #LfP397x6xXm9g2q9). A network or sign-in error was
+    swallowed, so it said no applied entry exists "in any environment's log". An entry in another app still wins; with
+    none, the refusal names each unread app, its error, and the command that names the app. Recorded as routine
+    (`undo_app_unread`): most people cannot read all five apps.
+  - **A merge too large for one log row can be undone** (pool #Ljg7PvQG57wp5cCF). The trimmed entry dropped the filled fields
+    and their old values, and planning its undo crashed. They are kept now; an entry already trimmed (or damaged) is
+    refused in plain words naming the local log that holds the full one.
+  - **A change that went through is never called "failed" or "did not land"** (same card): an app setting whose read-back
+    threw; the undo of a setting, an app part and a duplicate rule; a new security role whose privileges were not given
+    ("part-way: the role was made, but ..."); a create answered without its new id; a role deletion that could not be
+    read back is "not known", not "still there". None of these can be undone that could not be before.
+  - Same card: a duplicate rule still publishing is "written" with a note, so the result, the log text and the log row
+    count it the same, and an app change prints its note; a role undo refused as a whole names the rows it had left out
+    too; `resolve` stopped on a number already closed as an item no longer also says it "was not changed".
+  - **The merge-undo prompt lists only what will run** (pool #LRF2H7gr6CF7pPqF part 2). It was built from the plan, so a gift
+    moved or a record edited since showed as undone and, below, as left out.
+  - **A merge undo reads the duplicate again just before moving anything onto it** (pool #Lq8M29X4vvvgM79c), for every pair:
+    one made inactive or merged elsewhere in between, or that cannot be read, gets nothing, and each step says so. The
+    seconds between that read and the writes remain.
+  - **The second try after a moved version stamp is held to the approved year lock** (pool #LX64QCfjVW4RpMXp). It read the lock
+    on its own; a changed or unreadable one now leaves that record unwritten and stops the rows after it.
+  - **A plan whose "already applied" marker cannot be looked up is refused** (pool #LJFGChxhxWxWgg98); it counted as no marker, so
+    a plan whose file was never removed could run twice.
+  - **Role changes read every page** (pool #L2hGxHxQr4g3MxW2): users by email and by Entra app, role copies, direct roles, teams,
+    team roles and administrators took only the first page (5,000 rows; none of SBRM's lists comes near).
+  - **Guard: engine output is never run as a program** (pool #6j9XCM62qMx5QWRr). With `--print` it is record data, so text typed into
+    Dataverse could reach a shell. Blocked: a bare shell or interpreter, `-`, `-s`, `iex`, awk's `system()` and pipes, sed's
+    `e`. A program with its own code (`python3 x.py`, `python3 -c`, `-m json.tool`, a heredoc, plain sed and awk) still reads
+    it as data. An engine run through a variable path (`node "$E" ...`) is now seen by this rule; the older
+    pipe rule sees it only for a removal, a shell, or `xargs` fed `--print` output. A saved read's path handed to a reader
+    (`... | grep sbrm-reads | xargs -I{} python -c ...`) still runs.
+  - **Guard: a name set another way is no longer judged at its old value** (pool #6j9Xf6x6cP6Wr56r). `printf -v`, `mapfile`,
+    `readarray`, `getopts` and `let` make their name unknown; `eval`, `source` and `iex` make every name unknown. An
+    assignment that may not run (after `&&` or `||`, inside `if`, `while`, `case`) cannot hide an earlier value that names the
+    store or the plugin. Still taken as run: a `break` before it, and a `for` over an empty list. Checked on real calls:
+    none of the recorded allowed ones is newly stopped, and over 14 days of transcripts (`guard_review/compare_guards.js`,
+    23,496 different calls) this guard and 1.11.54's answer every one the same.
+  - **Guard: code that starts a shell holding code of its own gets an answer** (found by that comparison, in every release
+    so far). `subprocess.run(['powershell', '-Command', ...])` inside `python -c` sent the reader round the same call for
+    ever: Claude Code waited out the hook, then blocked the command. Nothing got past the guard; ordinary work stalled (a
+    read on 12/3/26 stood for 10 minutes). What the inner shell runs is judged as before.
+  - Fixed in this release's own C1 review (`reviews/2026-12-15_toolkit_1_11_55`, round 1): a merge entry damaged INSIDE its
+    parts (a moved-records group without its ids, an empty row) is refused, never a crash (F1), and so is one that lost the
+    old value of a field, which the undo would have cleared (F2); a new app part (F3), duplicate rule (F4), security role
+    (F5) or hidden button (found with them) that Dataverse answered without its id is "read-back failed", never "failed",
+    and its undo says it went through; an undo lookup that finds a refused log row still names the apps it could not read
+    (F8). Guard: sed's `e` is found after any address and in any way a script is given (F6); `read`, `mapfile` and
+    `readarray` with no name, `read -aNAME` and `getopts`' OPTARG make the name Bash fills unknown (F7); an awk comment is
+    not read as code, and a division is not read as a pattern (F9).
+  - Round 2 of the same review (`reviews/2026-12-15_toolkit_1_11_55_r2`): a hidden button whose row is found only on the
+    second look is "read-back failed" too (F1); a merge entry without its description stamp is refused, since every merge
+    writes one (F5); a security role looked up by its name is looked for on every page (F6); the guard knows the options of
+    node, perl, ruby, a shell and PowerShell that take a separate value, so `node --input-type module` fed from a pipe is
+    seen to run it, and `python3 -I x.py` is still a script (F7).
+  - Round 3 (`..._r3`): the engine is still seen as the pipe's source behind a node option with its own value (F1); gawk reads
+    every `-e` and `--source` (F2); a slash inside `[...]` is text to sed, so `sed 's/[/]/x/e'` blocks and
+    `sed 's/[/]/hello/g'` runs (F3); a merge entry whose list of moved records is empty is refused (F5); the roles that also
+    give a privilege are read on every page (F6); `let ++P` and a second name in one `let` word make those names unknown (F7).
+  - Round 4 (`..._r4`): the donor exception holds at apply only when the approved plan showed its 990 reminder, so a year
+    declared closed after the plan needs a new one (F1); a merge entry with fewer moved records than it says it moved is
+    refused (F2); a new role Dataverse refused because someone else had just made it is "failed", and theirs is never
+    taken for ours (F3); a gift with no book date is refused, not a crash (F4); `perl -W x.pl`, `perl -X x.pl` and
+    `ruby -W x.rb` are scripts to the guard (F5).
+  - Round 5 (`..._r5`): a record read back at apply without its book date is refused, never let through an exception (F1). Not in
+    this release (pooled): a merge entry damaged so one moved id stands twice (F2) or a group is named like a JavaScript
+    built-in (F5); an empty answer after deleting a role reads "still there" (F3); the log's count line calls a part-way role
+    "not written", though its row says it was made (F4).
+    Also not in it: undoing two duplicates merged into one record leaves the stamps in its description (F4, there before;
+    pooled).
 - **1.11.54** (2026-12-15: the pooled fixes, staged 2026-12-14)
   - The 1.11.53 review's round-4 gaps and the 12/14 event-table review's P1 to P6. Fixed in this release's own C1 review
     (`reviews/2026-12-15_toolkit_1_11_54`, round 1): the merge undo took only merges logged "written" and left the rest

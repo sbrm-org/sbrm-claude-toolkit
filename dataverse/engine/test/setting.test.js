@@ -377,3 +377,27 @@ test('the fiscal-year lock: apply checks the rule again (a lock gone stale, or a
   assert.equal(back.outcome, 'applied');
   assert.equal(valueOf(reopenDv, LOCK_VAL), OPEN26);
 });
+
+// ---- 1.11.55 (the 12/15/26 pool) ----
+
+// Pool #Ljg7PvQG57wp5cCF (2): a setting whose write was answered but whose read-back threw was logged "failed", and its undo
+// said it "did not land".
+test('a setting change that went through but could not be read back is never called failed, or "did not land" by its undo', async () => {
+  const { readsFailAfter, READ_BACK_FAILED } = require('./reads_fail_after');
+  const dv = dvAs();
+  const plan = await S.planSetting(dv, valid(job()), ctx());
+  readsFailAfter(dv, 'update');
+  const { res } = await applied(plan, dv);
+  assert.equal(res.outcome, 'applied with problems');
+  assert.match(res.entry.rows[0].outcome, READ_BACK_FAILED);
+  const entry = JSON.parse(JSON.stringify({ ...res.entry, plan_id: '20261018-120000-abcdef01' }));
+  await assert.rejects(S.planSettingRevert(dvAs(), entry, ctx()), (e) => e.code === 'nothing_to_undo' && /went through but could not be read back/.test(e.message) && !/did not land/.test(e.message));
+});
+
+test('a setting change that was refused is still logged failed', async () => {
+  const dv = dvAs();
+  const plan = await S.planSetting(dv, valid(job()), ctx());
+  dv.update = () => { throw new Error('denied'); };
+  const { res } = await applied(plan, dv);
+  assert.match(res.entry.rows[0].outcome, /^failed: denied/);
+});

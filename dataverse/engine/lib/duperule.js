@@ -502,7 +502,8 @@ async function applyDupeRule(plan, deps, { id, file, fs }) {
     if (plan.mode === 'create') {
       const made = dv.create(RULE_SET, { name: a.name, description: a.description, baseentityname: plan.rule.table, matchingentityname: plan.rule.table, iscasesensitive: a.iscasesensitive, excludeinactiverecords: a.excludeinactiverecords });
       ruleId = String((made && made.duplicateruleid) || '').toLowerCase();
-      if (!GUID.test(ruleId)) throw new Error('the new rule came back with no id');
+      // Answered, so the rule exists, with no conditions yet (1.11.55 C1 review F4).
+      if (!GUID.test(ruleId)) throw Object.assign(new Error('the new rule came back with no id'), { noId: true });
       row.id = ruleId;
       step('created the rule');
     } else if (b.published) {
@@ -567,15 +568,20 @@ async function applyDupeRule(plan, deps, { id, file, fs }) {
       else step(r && r.statuscode === 2 ? 'published' : `publish sent; still ${r ? STATUS[r.statuscode] || r.statuscode : 'unreadable'} after ${PUBLISH_CEILING_MS / 60000} min (the platform finishes it)`);
     }
   } catch (e) {
-    row.outcome = `failed: ${e.message}`;
+    row.outcome = e && e.noId
+      ? 'read-back failed: the rule was made but its new id did not come back, so its conditions were not added and it was not turned on. Find the rule by its name before running it again'
+      : `failed: ${e.message}`;
   }
   try { row.after = readState(dv, ruleId); } catch (e) { row.after = null; readErr = readErr || e; }
   if (!row.outcome && !row.after && readErr) {
     row.outcome = `read-back failed: the change went through but the rule could not be read back: ${readErr.message}. Read it before doing anything else`;
   } else if (!row.outcome) {
     const got = row.after;
-    if (sameState(got, a)) row.outcome = got.status === 'publishing' ? 'written; still publishing (the platform finishes it)' : 'written';
-    else row.outcome = 'read-back mismatch: the rule does not read what was written';
+    // The log counts only the exact outcome "written", so still publishing is a note on it (1.11.55).
+    if (sameState(got, a)) {
+      row.outcome = 'written';
+      if (got.status === 'publishing') row.note = 'still publishing (the platform finishes it)';
+    } else row.outcome = 'read-back mismatch: the rule does not read what was written';
   }
   // The UNPUBLISHED warning also when the read-back itself failed after an unpublish (F5): the steps say what was sent.
   // Not on a turn-off (unpublished is what it asked for). A rule that READS unpublished is said so even after a publish
@@ -606,6 +612,8 @@ async function planDupeRuleRevert(dv, entry, ctx) {
   if (!entry || entry.mode !== 'duperule') throw new PlanRefused(['that plan is not a duplicate rule change'], 'nothing_to_undo');
   if (!['applied', 'applied with problems'].includes(entry.outcome)) throw new PlanRefused([`that change's outcome is "${entry.outcome}"; there is nothing to undo`], 'nothing_to_undo');
   const row = (entry.rows || [])[0];
+  // Sent and answered, but never read back: refused, and never said to have left no rule (1.11.55, as kind appuser).
+  if (row && !obj(row.after) && /^read-back failed/.test(String(row.outcome))) throw new PlanRefused([`that change went through but could not be read back, so the log does not say what it left and nothing is undone from it (${row.outcome}). Read the rule, then change it back with a new job.`], 'nothing_to_undo');
   if (!row || !obj(row.after) || typeof row.id !== 'string' || !GUID.test(row.id)) throw new PlanRefused([`that change did not leave a rule to undo (${row ? row.outcome : 'no row'})`], 'nothing_to_undo');
   const envs = (ctx && ctx.envs) || {};
   if (typeof entry.env !== 'string' || !has(envs, entry.env)) throw new PlanRefused([`that log entry names an environment the toolkit does not know ("${entry.env}")`], 'invalid_job');

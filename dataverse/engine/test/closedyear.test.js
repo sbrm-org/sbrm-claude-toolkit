@@ -7,7 +7,7 @@ const test = require('node:test');
 const assert = require('node:assert/strict');
 const {
   parse, load, closedThrough, bookDay, isOpen, why, guardFor, lateEntry, lateEntryNote, linksFor, linkFix, linkFixNote,
-  ClosedYearUnavailable, SCHEMA,
+  donorFor, donorFix, donorFixNote, ClosedYearUnavailable, SCHEMA,
 } = require('../lib/closedyear');
 const { fakeDv } = require('./fake');
 
@@ -162,6 +162,34 @@ test('pledge link: a closed-year gift may have ONLY its pledge link set or clear
   assert.equal(linkFix({ [bind]: null }, []), false, 'no list, no exception');
   assert.equal(linkFix({ [bind]: null }, undefined), false, 'a plan made before 1.11.12 carries no list');
   assert.match(linkFixNote('2025-07-31T07:00:00Z'), /^closed FY25 gift: only its pledge link changes/);
+});
+
+test('donor: a closed-year gift may have ONLY its donor changed, never blanked (Dylan 12/16/26)', () => {
+  const navs = ['msnfp_CustomerId_account', 'msnfp_CustomerId_contact'];
+  const c = 'msnfp_CustomerId_contact@odata.bind';
+  const a = 'msnfp_CustomerId_account@odata.bind';
+  const to = '/contacts(71368f88-2946-ef11-8409-000d3a3add4a)';
+  assert.equal(donorFix({ [c]: to }, navs), true, 'to a person');
+  assert.equal(donorFix({ [a]: '/accounts(de8337ad-759d-f011-b41c-6045bd069dde)' }, navs), true, 'to an account');
+  assert.equal(donorFix({ [c]: null }, navs), false, 'a gift is never left without a donor');
+  assert.equal(donorFix({ [c]: ' ' }, navs), false, 'nor blanked');
+  assert.equal(donorFix({ [c]: to, msnfp_amount: 1 }, navs), false, 'the amount rides along');
+  assert.equal(donorFix({ [c]: to, [a]: null }, navs), false, 'one donor key only');
+  assert.equal(donorFix({ [c]: to, 'msnfp_DonorCommitmentId@odata.bind': null }, navs), false, 'the pledge link rides along');
+  assert.equal(donorFix({ 'msnfp_AppealId@odata.bind': '/msnfp_appeals(x)' }, navs), false, 'a lookup not on the list');
+  assert.equal(donorFix({ msnfp_CustomerId_contact: to }, navs), false, 'not a bind key');
+  assert.equal(donorFix({}, navs), false, 'an empty body');
+  assert.equal(donorFix({ [c]: to }, []), false, 'no list, no exception');
+  assert.equal(donorFix({ [c]: to }, undefined), false, 'a plan made before 1.11.55 carries no list');
+  assert.match(donorFixNote('2025-09-27T07:00:00Z'), /^closed FY25 gift: only its donor changes.*main donor.*990/);
+});
+
+test('envs.json: both donor-app environments list exactly the two donor lookups', () => {
+  const envs = require('../../envs.json');
+  for (const k of ['donorapp', 'fedev']) assert.deepEqual(donorFor(envs[k], 'msnfp_transactions'), ['msnfp_CustomerId_account', 'msnfp_CustomerId_contact'], k);
+  for (const k of ['hgs', 'recovery', 'soberliving']) assert.equal(envs[k].closed_year_donor, undefined, k);
+  assert.deepEqual(donorFor(envs.donorapp, 'contacts'), []);
+  assert.deepEqual(donorFor({}, 'msnfp_transactions'), []);
 });
 
 test('only tables listed in envs.json are guarded', () => {

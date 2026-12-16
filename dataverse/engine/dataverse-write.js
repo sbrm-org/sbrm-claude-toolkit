@@ -393,6 +393,12 @@ async function applyMergeCmd(run, deps, id, record, file) {
   return res.outcome === 'applied' ? 0 : 1;
 }
 
+// One row of an app change's result. A row that landed with a note (a duplicate rule still publishing) shows it.
+function appRowLine(r) {
+  if (r.outcome !== 'written') return `  !!  ${r.name}  ${r.outcome}`;
+  return `  OK  ${r.name}${r.note ? `  (${r.note})` : ''}`;
+}
+
 // Apply an app development plan (DESIGN.md §10). Same shape as a merge apply: the module re-checks, shows
 // the pop-up and writes; this writes the log entry it hands back.
 async function applyAppCmd(run, deps, id, record, file, app) {
@@ -406,7 +412,7 @@ async function applyAppCmd(run, deps, id, record, file, app) {
     console.log(`\nCancelled. Nothing was changed.${res.entry.note ? ` (${res.entry.note})` : ''} The plan is kept: apply it again, or make a new one.`);
   } else {
     console.log(`\n${res.outcome.toUpperCase()}: ${res.written} done, ${res.rows.length - res.written} not done${log.unverified(res)}, ${res.left_out.length} left out.\n`);
-    for (const r of res.rows) console.log(`  ${r.outcome === 'written' ? 'OK ' : '!! '} ${r.name}${r.outcome === 'written' ? '' : `  ${r.outcome}`}`);
+    for (const r of res.rows) console.log(appRowLine(r));
   }
   console.log(logged.rowOk
     ? `\nLogged in Dataverse: Dataverse Write Log row "${logged.key}"${record.reverts_plan_id ? ` (undoes plan ${record.reverts_plan_id})` : ''}.`
@@ -434,17 +440,28 @@ function locate(run, deps, id, envs) {
   if (local && envs[local.env]) return { env: local.env, local };
   // A refused row (duplicate key, entry naming another plan, wrong creator) is kept and reported when no env has a good
   // entry (1.11.53 review round 3 F1): swallowing it told the person no applied entry existed, hiding the row.
+  // An app that could not be read is kept too (1.11.55, pool #LfP397x6xXm9g2q9): "no applied entry in any environment's log"
+  // is only true when every app was read.
   let refused = null;
+  const unread = [];
   for (const env of Object.keys(envs)) {
     let entry = null;
     try { entry = findEntry(connect(run, deps, 'read', envs[env].host), id); } catch (e) {
-      if (e instanceof PlanRefused && !refused) refused = e;
+      if (e instanceof PlanRefused) refused = refused || e;
+      else unread.push({ env, why: String((e && e.message) || e).slice(0, 200) });
       entry = null;
     }
     if (entry) return { env, entry };
   }
-  if (refused) throw refused;
-  return null;
+  if (!unread.length) {
+    if (refused) throw refused;
+    return null;
+  }
+  const apps = `these apps could not be read: ${unread.map((u) => `the ${envs[u.env].name} (${u.why})`).join('; ')}.`;
+  const named = `If the change was made in one of them, name the app: ${unread.map((u) => `revert ${id} ${u.env}`).join(', or ')}.`;
+  // A refused row does not hide the apps nobody could look in: both are said (1.11.55 C1 review F8).
+  if (refused) throw new PlanRefused([...refused.reasons, `Also, ${apps}`, named], refused.code);
+  throw new Refusal('undo_app_unread', 'the undo', [`no applied entry for plan ${id} was found, but ${apps}`, named]);
 }
 
 // Undo of an app change: the module plans it from the log entry (DESIGN.md §10e).
@@ -1309,7 +1326,7 @@ function cmdResolve(run, deps, args) {
     const lines = [closed.length ? `Closed before the failure: ${closed.join(', ')}.` : 'Nothing in this set was closed before the failure.'];
     if (also.length) lines.push(`Also closed: ${also.join(', ')}.`);
     if (sent) lines.push(`${sent} may have closed: its update was sent, but ${why}. Check it in the review before resolving it again.`);
-    else if (attempting && also.includes(attempting)) lines.push(`Stopped reading ${attempting} again: ${why}`);
+    else if (attempting && [...closed, ...also].includes(attempting)) lines.push(`Stopped reading ${attempting} again: ${why}`);
     else if (attempting) lines.push(`${attempting} was not changed: ${why}`);
     const every = items.flatMap((it) => [it.want, ...it.repeats.map((r) => r.sbrm_number)]);
     const left = [...new Set(every)].filter((x) => x !== attempting && ![...closed, ...also, ...skipped, ...gone].includes(x));
@@ -1496,4 +1513,4 @@ if (require.main === module) {
     });
 }
 
-module.exports = { main: runCli, runCli, runBatch, Refusal, planLeftLine, lastRun: null };
+module.exports = { main: runCli, runCli, runBatch, Refusal, planLeftLine, appRowLine, lastRun: null };

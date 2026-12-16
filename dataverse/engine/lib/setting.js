@@ -341,7 +341,7 @@ async function applySetting(plan, deps, { id, file, fs }) {
     row.outcome = rb && got === plan.after.value ? 'written' : `read-back mismatch: the value reads "${shown(got)}", not "${shown(plan.after.value)}"`;
   } catch (e) {
     if (!wrote && e && e.code === '0x80060882') row.outcome = 'failed: the setting changed between the check and the write; nothing was written to it';
-    else row.outcome = `failed: ${e.message}`;
+    else row.outcome = wrote ? `read-back failed: the write went through but could not be read back: ${e.message}. Read it before doing anything else` : `failed: ${e.message}`;
     try { const rb = readValueRow(dv, s.value_id); row.after = rb ? { value: rb.value === undefined ? null : rb.value } : null; } catch { row.after = null; }
   }
   const planLeft = spendPlanFile(file, fs);
@@ -359,7 +359,9 @@ async function planSettingRevert(dv, entry, ctx) {
   if (!entry || entry.mode !== 'setting') throw new PlanRefused(['that plan is not an app setting change'], 'nothing_to_undo');
   if (!['applied', 'applied with problems'].includes(entry.outcome)) throw new PlanRefused([`that change's outcome is "${entry.outcome}"; there is nothing to undo`], 'nothing_to_undo');
   const row = (entry.rows || [])[0];
-  if (!row || !obj(row.after) || !/^(written|read-back mismatch)/.test(String(row.outcome))) {
+  // Sent and answered, but never read back: refused, and never called "did not land" (1.11.55, as kind appuser).
+  if (row && /^read-back failed/.test(String(row.outcome))) throw new PlanRefused([`that change went through but could not be read back when it was made, so nothing is undone from it (${row.outcome}). Read the setting, then change it back with a new job.`], 'nothing_to_undo');
+  if (!row || !obj(row.after) ||!/^(written|read-back mismatch)/.test(String(row.outcome))) {
     throw new PlanRefused([`that change did not land (${row ? row.outcome : 'no row'}); there is nothing to undo`], 'nothing_to_undo');
   }
   const envs = (ctx && ctx.envs) || {};

@@ -103,7 +103,8 @@ function entryText(entry, { rowLines = true } = {}) {
 // entry was refused, parked and retried unchanged forever). The local log always keeps the full entry; the row keeps
 // as much as fits, in steps:
 //   'bodies'  each row keeps what undo reads (lib/revert.js): name, id, outcome, note, and `changes` for an update,
-//             `after` for a create (merges and app changes keep their changes, after and the moved-record ids);
+//             `after` for a create, the kept record's filled fields, their old values and the moved-record ids for a
+//             merge (other app changes keep their changes and after);
 //             the `body` and `before` copies go
 //   'hashed'  as 'bodies', but a NEW value over 2,000 characters (a change's `new`, a create's `after`) is kept as its
 //             SHA-256 and length: undo writes back only the old value, and the hash still shows a later change
@@ -115,7 +116,15 @@ const ENTRY_MAX = 1000000; // under the column's limit, with room for the escapi
 // from 1.11.52 also `added` (what an add gave), which the undo of an add must find equal to after minus before.
 const KEEP_FOR_UNDO = { update: ['changes'], create: ['after'], duperule: ['before', 'after', 'action', 'steps', 'conditions_removed', 'conditions_added', 'conditions_changed'], securityrole: ['action', 'role', 'before', 'after', 'added'],
   // command (1.11.43): undo reads each row's button, place and the row it left hidden.
-  command: ['action', 'button', 'where', 'before', 'after'] };
+  command: ['action', 'button', 'where', 'before', 'after'],
+  // merge (1.11.55, pool #Ljg7PvQG57wp5cCF): undo reads the filled fields (`content`) and their old values (`keep_before`).
+  // Left out before, so a merge whose full copy passed 1 MB could not be undone, and planning its undo crashed.
+  merge: ['keep_id', 'inventory', 'content', 'keep_before'] };
+// Said by every undo of an entry whose row kept too little (lib/revert.js, lib/merge.js).
+const fullEntryAt = (entry) => `The full entry, with what undo needs, is in ${(entry.person || {}).email || 'the writer'}'s local log on the computer that applied it (~/.sbrm-dataverse/log/); ask Dylan.`;
+const tooLargeToUndo = (entry) => (entry.log_trimmed === 'rows' || entry.log_trimmed === 'all'
+  ? `the Write Log entry for plan ${entry.plan_id} was too large for Dataverse, so the row keeps only each record's id and outcome. ${fullEntryAt(entry)}`
+  : null);
 const BIG_VALUE = 2000;
 const sha256 = (v) => crypto.createHash('sha256').update(String(v), 'utf8').digest('hex');
 function hashBig(r) {
@@ -366,4 +375,4 @@ function readEntries(file) {
   return out;
 }
 
-module.exports = { unverified, fitForRow, fitRows, rowsFor, ENTRY_MAX, MAX_PARTS, sha256, writeEntry, entryText, entryKey, rowFor, readEntries, flushPending, fileFor, LOG_SET, LOG_ID };
+module.exports = { fullEntryAt, tooLargeToUndo, unverified, fitForRow, fitRows, rowsFor, ENTRY_MAX, MAX_PARTS, sha256, writeEntry, entryText, entryKey, rowFor, readEntries, flushPending, fileFor, LOG_SET, LOG_ID };

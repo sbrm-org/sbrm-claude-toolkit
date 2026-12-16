@@ -279,6 +279,7 @@ function planJob(dv, job, { envs, access, warnRows }) {
   }
   // The lookups a closed-year record may still have set or cleared (the pledge link, closedyear.linkFix).
   const links = guard ? closedYear.linksFor(envInfo, job.table) : [];
+  const donorNavs = guard ? closedYear.donorFor(envInfo, job.table) : []; // its donor, changed alone (closedyear.donorFix)
   // createdon rides along on a guarded table: the late-entry exception needs it (closedyear.lateEntry).
   const created = guard && table.attrs.has('createdon') ? 'createdon' : null;
   const readKeys = [...new Set([...verify.map((v) => v.readKey), ...(hasState ? ['statecode'] : []), table.entity.primaryName, guard, created].filter(Boolean))];
@@ -354,12 +355,14 @@ function planJob(dv, job, { envs, access, warnRows }) {
       // Nothing else rides along: reactivate first, then change it.
       const reactivates = r.body.statecode === 0 && Object.keys(r.body).every((k) => k === 'statecode' || k === 'statuscode');
       if (before && hasState && before.statecode !== 0 && !reactivates) why = 'the record is inactive (to make it active again, a job sets only statecode 0 and an active statuscode)';
-      // A closed-year gift is never modified, and an open one is never moved INTO a closed year. The one edit
-      // allowed on a closed-year gift: late entry moves its book date alone into an open year, and its pledge link
-      // alone may be set or cleared.
+      // A closed-year gift is never modified, and an open one is never moved INTO a closed year. The only
+      // edits allowed on a closed-year gift, each on its own: late entry moves its book date into an open year, its
+      // pledge link is set or cleared, its donor is changed.
       if (!why && before && guard && !closedYear.isOpen(before[guard], fyLock)) {
         if (closedYear.lateEntry(before[guard], before.createdon, r.body, guard, fyLock)) warnings.push(closedYear.lateEntryNote(before[guard], before.createdon));
+        else if (closedYear.bookDay(before[guard]) === null) why = `this record ${closedYear.why(before[guard], fyLock)}`; // no date, no exception (review round 4 F4)
         else if (closedYear.linkFix(r.body, links)) warnings.push(closedYear.linkFixNote(before[guard]));
+        else if (closedYear.donorFix(r.body, donorNavs)) warnings.push(closedYear.donorFixNote(before[guard]));
         else why = `this record ${closedYear.why(before[guard], fyLock)}`;
       }
       if (!why && before && guard && guard in r.body && !closedYear.isOpen(r.body[guard], fyLock)) why = `the new book date ${closedYear.why(r.body[guard], fyLock)}`;
@@ -436,6 +439,7 @@ function planJob(dv, job, { envs, access, warnRows }) {
     amount_total: amountTotal === null ? null : Math.round(amountTotal * 100) / 100,
     closed_year_column: guard, // apply re-checks it against the lock read fresh: a lock Dylan declares between plan and apply is caught
     closed_year_links: links, // apply honours the pledge-link exception only from the signed plan
+    closed_year_donor: donorNavs, // and the donor exception the same way
     severity: rowsSeverity(job.mode, rows.length, table.entity, warnRows),
     rows,
     refused,

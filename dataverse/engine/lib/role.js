@@ -29,6 +29,7 @@ const { DataverseError } = require('./cli');
 const { GUID } = require('./contract');
 const { atLeast } = require('./levels');
 const severity = require('./severity');
+const { allRows } = require('./securityrole'); // every list is read to its last page (1.11.55, pool #L2hGxHxQr4g3MxW2)
 
 const CONTRACT = 'sbrm-dv-job/1';
 const MAX_AGE_MS = 24 * 3600 * 1000;
@@ -134,11 +135,11 @@ function validateRoleJob(raw, { envs }) {
 // ---------- live reads ----------
 
 function usersWithEmail(dv, email) {
-  return dv.get(`systemusers?$select=${USER_COLS}&$filter=${enc(`domainname eq '${q(email)}'`)}`).value || [];
+  return allRows(dv, `systemusers?$select=${USER_COLS}&$filter=${enc(`domainname eq '${q(email)}'`)}`);
 }
 
 function usersWithApp(dv, clientId) {
-  return dv.get(`systemusers?$select=${USER_COLS},applicationid&$filter=${enc(`applicationid eq ${clientId}`)}`).value || [];
+  return allRows(dv, `systemusers?$select=${USER_COLS},applicationid&$filter=${enc(`applicationid eq ${clientId}`)}`);
 }
 
 function readUser(dv, id) {
@@ -151,7 +152,7 @@ function readUser(dv, id) {
 }
 
 function rolesNamed(dv, name) {
-  return dv.get(`roles?$select=${ROLE_COLS}&$filter=${enc(`name eq '${q(name)}'`)}`).value || [];
+  return allRows(dv, `roles?$select=${ROLE_COLS}&$filter=${enc(`name eq '${q(name)}'`)}`);
 }
 
 function readRole(dv, id) {
@@ -164,17 +165,17 @@ function readRole(dv, id) {
 }
 
 function directRoles(dv, userId) {
-  return dv.get(`systemusers(${userId})/systemuserroles_association?$select=${ROLE_COLS}`).value || [];
+  return allRows(dv, `systemusers(${userId})/systemuserroles_association?$select=${ROLE_COLS}`);
 }
 
 // The teams a person is in that can give roles, each with the ROOT ids of the roles it carries (a team in
 // another business unit holds a different copy of the same role, so roles are compared by root).
 function grantingTeams(dv, userId) {
-  const teams = (dv.get(`systemusers(${userId})/teammembership_association?$select=teamid,name,teamtype`).value || [])
+  const teams = allRows(dv, `systemusers(${userId})/teammembership_association?$select=teamid,name,teamtype`)
     .filter((t) => GRANTING_TEAMS.has(t.teamtype));
   return teams.map((t) => ({
     name: String(t.name || t.teamid),
-    roots: new Set((dv.get(`teams(${t.teamid})/teamroles_association?$select=roleid,name,_parentrootroleid_value`).value || [])
+    roots: new Set(allRows(dv, `teams(${t.teamid})/teamroles_association?$select=roleid,name,_parentrootroleid_value`)
       .map((r) => low(r._parentrootroleid_value || r.roleid))),
   }));
 }
@@ -183,8 +184,8 @@ function grantingTeams(dv, userId) {
 // any business unit's copy. Team grants are not counted, so this can only refuse more often, never less.
 function adminPeople(dv, saRoot) {
   const out = new Map();
-  for (const c of dv.get(`roles?$select=${ROLE_COLS}&$filter=${enc(`_parentrootroleid_value eq ${saRoot}`)}`).value || []) {
-    for (const u of dv.get(`roles(${c.roleid})/systemuserroles_association?$select=systemuserid,fullname,isdisabled,accessmode`).value || []) {
+  for (const c of allRows(dv, `roles?$select=${ROLE_COLS}&$filter=${enc(`_parentrootroleid_value eq ${saRoot}`)}`)) {
+    for (const u of allRows(dv, `roles(${c.roleid})/systemuserroles_association?$select=systemuserid,fullname,isdisabled,accessmode`)) {
       if (!u.isdisabled && u.accessmode === 0) out.set(low(u.systemuserid), u.fullname);
     }
   }
@@ -510,12 +511,19 @@ async function planRoleRevert(dv, entry, ctx) {
     reason: `Undo plan ${entry.plan_id} ("${entry.headline}", by ${entry.person ? entry.person.fullname : 'unknown'}).`.replace(/[\r\n]+/g, ' ').slice(0, 500),
     intent: { verb: 'roles', add: adds, remove: rows.length - adds },
   };
-  const plan = await planCore(dv, job, ctx, { revertOf: entry.plan_id, expect });
+  const leftOut = [];
   (entry.rows || []).forEach((r, i) => {
     if (isLanded(r)) return;
     const u = obj(r) && obj(r.user) ? r.user : {};
-    plan.refused.push({ row: i + 1, user: String(u.email || u.client_id || '?'), role: String((obj(r) && obj(r.role) && r.role.name) || '?'), action: r && r.action === 'add' ? 'remove' : 'add', why: whyNot(r) });
+    leftOut.push({ row: i + 1, user: String(u.email || u.client_id || '?'), role: String((obj(r) && obj(r.role) && r.role.name) || '?'), action: r && r.action === 'add' ? 'remove' : 'add', why: whyNot(r) });
   });
+  // Refused as a whole: the rows the undo had already left out are named too (1.11.55), not only the ones it tried.
+  let plan;
+  try { plan = await planCore(dv, job, ctx, { revertOf: entry.plan_id, expect }); } catch (e) {
+    if (!(e instanceof PlanRefused) || !leftOut.length) throw e;
+    throw new PlanRefused([...e.reasons, ...leftOut.map((x) => `${x.user} / ${x.role}: ${x.why}`)], e.code);
+  }
+  plan.refused.push(...leftOut);
   return plan;
 }
 

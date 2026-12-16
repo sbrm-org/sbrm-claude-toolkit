@@ -798,3 +798,40 @@ test('a removal or a give-back that went through but could not be read back is n
   ({ res } = await applied(p3, dv));
   assert.match(res.entry.rows[0].outcome, /^failed: the platform refused \(1 of 2 taken off before it stopped\)/);
 });
+
+// 1.11.55 C1 review round 2 F6: a role looked up by its name is looked for on every page.
+test('a role whose root is on page 2 of the name lookup, behind a business unit copy, is found', async () => {
+  const dv = dvAs();
+  const root = dv.data.roles.find((r) => r.roleid === IDS.normal);
+  dv.data.roles.unshift({ ...root, roleid: 'b2000000-0000-0000-0000-0000000000aa', _parentrootroleid_value: IDS.normal, _businessunitid_value: IDS.childBu });
+  const orig = dv.get.bind(dv);
+  let paged = 0;
+  dv.get = (p, o) => {
+    const m = /^\/api\/data\/v9\.2\/__page2__\?of=(.*)$/.exec(p);
+    if (m) return { value: orig(decodeURIComponent(m[1]), o).value.slice(1) };
+    const r = orig(p, o);
+    if (!/^roles\?\$select=roleid,name/.test(p)) return r;
+    paged += 1;
+    return { ...r, value: r.value.slice(0, 1), '@odata.nextLink': `https://example.invalid/api/data/v9.2/__page2__?of=${encodeURIComponent(p)}` };
+  };
+  const plan = await S.planSecurityRole(dv, valid(job()), ctx());
+  assert.ok(paged > 0);
+  assert.ok(JSON.stringify(plan).includes(IDS.normal));
+});
+
+// 1.11.55 C1 review round 3 F6: who else gives a privilege is read to the last page, so the approval never leaves a role out.
+test('plan: the roles that also give a privilege are read on every page', async () => {
+  const remove = [{ table: 'sbrm_guest', access: ['create', 'read', 'write'] }];
+  const plain = await S.planSecurityRole(fakeIdentityDv({ email: 'admin@example.org', d: withCaseManagement() }), valid(job({ remove })), ctx());
+  const dv = fakeIdentityDv({ email: 'admin@example.org', d: withCaseManagement() });
+  const orig = dv.get.bind(dv);
+  dv.get = (p, o) => {
+    const m = /^\/api\/data\/v9\.2\/__page2__\?of=(.*)$/.exec(p);
+    if (m) return { value: orig(decodeURIComponent(m[1]), o).value.slice(1) };
+    const r = orig(p, o);
+    return p.startsWith('roleprivilegescollection?$select=roleid,') ? { ...r, value: r.value.slice(0, 1), '@odata.nextLink': `https://example.invalid/api/data/v9.2/__page2__?of=${encodeURIComponent(p)}` } : r;
+  };
+  const plan = await S.planSecurityRole(dv, valid(job({ remove })), ctx());
+  assert.ok(plain.also_given.some((x) => x.roles.length > 1));
+  assert.deepEqual(plan.also_given, plain.also_given);
+});

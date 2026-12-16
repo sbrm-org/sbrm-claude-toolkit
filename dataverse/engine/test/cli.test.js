@@ -464,3 +464,51 @@ test('the real CLI refuses apply and resolve with a substitute Dataverse CLI nam
     assert.match(r.stdout, /runs only with the engine's own store, settings and Dataverse CLI/);
   }
 });
+
+// ---- 1.11.55 (the 12/15/26 pool) ----
+
+// Pool #LfP397x6xXm9g2q9: an app that could not be read was swallowed, so the undo said no applied entry exists in ANY app.
+test('an undo with no env named says which app could not be read; an entry in another app still wins', () => {
+  const file = path.join(process.env.SBRM_DV_CONFIG, 'envs.json');
+  const was = fs.readFileSync(file, 'utf8');
+  const LOG = 'sbrm_dataversewritelogs';
+  const dv = fakeDv();
+  const orig = planId(dv);
+  assert.equal(go(['apply', orig], deps(dv)).code, 0);
+  const row = Object.values(dv.data[LOG]).find((r) => r.sbrm_planid === orig);
+  // the unreadable app comes FIRST, so a fix that stops at it would miss the entry in the next one
+  fs.writeFileSync(file, JSON.stringify({ hgs: { host: 'https://hgs.invalid', name: 'HGS apps', hipaa: false }, donorapp: { host: 'https://example.invalid', name: 'Donor App', hipaa: false } }));
+  try {
+    const down = { get: () => { throw new Error('getaddrinfo ENOTFOUND hgs.invalid'); } };
+    const d = () => deps(dv, { readConnection: (host) => (/hgs/.test(host) ? down : dv) });
+    const none = go(['revert', '20261007-000000-0000abcf'], d());
+    const out = none.run.output.join('\n');
+    assert.equal(none.code, 1);
+    assert.match(out, /could not be read: the HGS apps \(getaddrinfo ENOTFOUND hgs\.invalid\)/, out);
+    assert.match(out, /name the app: revert 20261007-000000-0000abcf hgs/, out);
+    assert.doesNotMatch(out, /in any environment's log|the Donor App \(/, out);
+    assert.equal(events.isSignal('undo_app_unread'), false, 'ordinary for someone with no access to that app');
+    const other = '20261007-000000-0000abd0'; // no local log entry on this machine
+    dv.data[LOG]['dddddddd-0000-0000-0000-0000000000b1'] = { ...row, sbrm_planid: other, sbrm_entry: row.sbrm_entry.split(orig).join(other) };
+    const found = go(['revert', other], d());
+    assert.equal(found.code, 0, found.run.output.join('\n'));
+    // 1.11.55 C1 review F8: a refused log row in one app no longer hides that another app could not be read
+    const twice = '20261007-000000-0000abd1';
+    for (const n of ['2', '3']) dv.data[LOG][`dddddddd-0000-0000-0000-0000000000b${n}`] = { ...row, sbrm_planid: twice, sbrm_entry: row.sbrm_entry.split(orig).join(twice) };
+    const both = go(['revert', twice], d());
+    const said = both.run.output.join('\n');
+    assert.equal(both.code, 1, said);
+    assert.match(said, /2 |two |more than one/i, said);
+    assert.match(said, /could not be read: the HGS apps \(getaddrinfo ENOTFOUND hgs\.invalid\)/, said);
+    assert.match(said, /name the app: revert 20261007-000000-0000abd1 hgs/, said);
+    // every app read and none has it: the old sentence stands
+    const plain = go(['revert', '20261007-000000-0000abcf'], deps(dv));
+    assert.match(plain.run.output.join('\n'), /no applied entry for plan 20261007-000000-0000abcf in any environment's log/);
+  } finally { fs.writeFileSync(file, was); }
+});
+
+test('an app change that landed with a note prints the note (a duplicate rule still publishing)', () => {
+  assert.equal(cli.appRowLine({ name: 'A rule', outcome: 'written', note: 'still publishing (the platform finishes it)' }), '  OK  A rule  (still publishing (the platform finishes it))');
+  assert.equal(cli.appRowLine({ name: 'A rule', outcome: 'written' }), '  OK  A rule');
+  assert.equal(cli.appRowLine({ name: 'A rule', outcome: 'failed: x' }), '  !!  A rule  failed: x');
+});

@@ -165,3 +165,25 @@ test('a plan file removed normally leaves no marker problem: a fresh plan still 
   assert.equal(applyPlan(id, { access: ACCESS, connect: () => dv, confirm: () => ({ approved: true }) }).outcome, 'applied');
   assert.throws(() => applyPlan(id, { access: ACCESS, connect: () => dv, confirm: () => ({ approved: true }) }), /already applied|no plan/);
 });
+
+// ---- 1.11.55 (the 12/15/26 pool) ----
+
+// Pool #LJFGChxhxWxWgg98: a marker that could not be looked up counted as no marker, so the plan could run twice.
+test('a plan whose spent marker cannot be looked up is refused, saying why; a marker confirmed missing lets it run', () => {
+  const { loadPlan } = require('../lib/store');
+  const { id } = savePlan({ kind: 'rows', rows: [] });
+  const real = { statSync: fs.statSync, existsSync: fs.existsSync };
+  const marker = path.join('spent', id);
+  const stub = (code) => {
+    fs.statSync = (p, ...a) => { if (String(p).endsWith(marker)) throw Object.assign(new Error(`${code}: stat '${p}'`), { code }); return real.statSync(p, ...a); };
+    fs.existsSync = (p) => (String(p).endsWith(marker) ? false : real.existsSync(p)); // what it answers for an unreadable path
+  };
+  try {
+    for (const code of ['EACCES', 'EPERM', 'EIO']) {
+      stub(code);
+      assert.throws(() => loadPlan(id), (e) => new RegExp(`could not check whether plan ${id} was already applied \\(${code}`).test(e.message) && e.code !== 'no_plan', code);
+    }
+    stub('ENOENT');
+    assert.equal(loadPlan(id).intact, true);
+  } finally { Object.assign(fs, real); }
+});

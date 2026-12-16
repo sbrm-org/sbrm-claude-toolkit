@@ -533,3 +533,82 @@ test('a removal whose first read-back failed but whose second read came back can
   const rp = await R.planRoleRevert(dv, entry, ctx());
   assert.equal(rp.rows[0].action, 'add');
 });
+
+// ---- 1.11.55 (the 12/15/26 pool) ----
+
+// Pool #Ljg7PvQG57wp5cCF (3): an undo refused as a whole named only the rows it had tried.
+test('an undo refused as a whole still names the rows it had left out', async () => {
+  const dv = dvAs('admin');
+  const entry = await appliedEntry(dv, await R.planRole(dv, valid(job()), ctx()));
+  const good = entry.rows[0];
+  const lost = { ...good, name: "daian@example.org: '#_ SBRM Normal'", user: { ...good.user, email: 'daian@example.org', fullname: 'Daian Martinez' }, after: null, outcome: 'read-back failed: the write went through but could not be read back: x' };
+  dv.data.userroles.push({ user: IDS.tim, role: IDS.normal }); // given back by hand since
+  await assert.rejects(R.planRoleRevert(dv, { ...entry, rows: [good, lost] }, ctx()), (e) => {
+    assert.equal(e.code, 'every_row_refused');
+    assert.match(e.message, /tim@example\.org .*changed since plan/);
+    assert.match(e.message, /daian@example\.org .*went through but could not be read back/);
+    assert.deepEqual(e.message, e.reasons.join('\n'));
+    return true;
+  });
+});
+
+// Pool #L2hGxHxQr4g3MxW2: this file read only the first page of every list. The fake answers each list in two pages (the first
+// row, then the rest), and each case puts the row that decides on page 2.
+function paged(dv) {
+  const orig = dv.get.bind(dv);
+  dv.get = (p, o) => {
+    const m = /^\/api\/data\/v9\.2\/__page2__\?of=(.*)$/.exec(p);
+    if (m) return { value: (orig(decodeURIComponent(m[1]), o).value || []).slice(1) };
+    const r = orig(p, o);
+    if (r && Array.isArray(r.value)) return { ...r, value: r.value.slice(0, 1), '@odata.nextLink': `https://example.invalid/api/data/v9.2/__page2__?of=${encodeURIComponent(p)}` };
+    return r;
+  };
+  return dv;
+}
+
+test('paging: a second user with the same email or the same Entra app, on page 2, still refuses the row', async () => {
+  await refused(R.planRole(paged(dvAs('admin')), valid(job([row('twin@example.org', '#_ SBRM Normal', 'add')])), ctx()), /2 users have the work email/, 'every_row_refused');
+  const dv = dvAs('admin');
+  dv.data.systemusers.push({ ...dv.data.systemusers.find((u) => u.systemuserid === IDS.jobApp), systemuserid: 'a1000000-0000-0000-0000-000000000011' });
+  await refused(R.planRole(paged(dv), valid(job([{ app_user: IDS.jobClient, role: '#_ SBRM Normal', action: 'add' }])), ctx()), /2 users carry the Entra app/, 'every_row_refused');
+});
+
+test('paging: the copy of a role in the person\'s own business unit is found on page 2', async () => {
+  const plan = await R.planRole(paged(dvAs('admin')), valid(job([row('lb@example.org', '#_ SBRM Clerical', 'add')])), ctx());
+  assert.equal(plan.rows[0].role.id, IDS.clericalMens);
+});
+
+test('paging: a role held directly is found on page 2, at plan, at apply and in the read-back', async () => {
+  const dv = dvAs('admin');
+  dv.data.userroles.push({ user: IDS.tim, role: IDS.clerical });
+  paged(dv);
+  const plan = await R.planRole(dv, valid(job([row('tim@example.org', '#_ SBRM Clerical', 'remove')])), ctx());
+  assert.deepEqual(plan.rows[0].roles_before, ['#_ SBRM Clerical', '#_ SBRM Normal']);
+  const { res } = await applied(plan, dv);
+  assert.equal(res.outcome, 'applied');
+});
+
+test('paging: a team that keeps someone\'s access is found on page 2 of their teams, and of the team\'s roles', async () => {
+  const onTeams = dvAs('admin');
+  onTeams.data.members.push({ user: IDS.tim, team: IDS.programTeam }); // behind the two teams that give nothing
+  let plan = await R.planRole(paged(onTeams), valid(job()), ctx());
+  assert.deepEqual([plan.rows[0].via, plan.rows[0].ends_access], [['Homeless Program'], false]);
+  const onRoles = dvAs('admin');
+  onRoles.data.teamroles.unshift({ team: IDS.programTeam, role: IDS.clerical }); // Normal is now the team's second role
+  plan = await R.planRole(paged(onRoles), valid(job([row('daian@example.org', '#_ SBRM Normal', 'remove')])), ctx());
+  assert.deepEqual([plan.rows[0].via, plan.rows[0].ends_access], [['Homeless Program'], false]);
+});
+
+test('paging: the last-administrator check reads every holder, and every copy of the role', async () => {
+  const takeAdmin = () => valid(job([row('admin2@example.org', 'System Administrator', 'remove')]));
+  const others = (dv) => dv.data.userroles.filter((g) => g.role !== IDS.sa);
+  const onHolders = dvAs('admin');
+  onHolders.data.userroles = [...others(onHolders), { user: IDS.admin2, role: IDS.sa }, { user: IDS.me, role: IDS.sa }];
+  assert.equal((await R.planRole(paged(onHolders), takeAdmin(), ctx())).rows.length, 1, 'the other holder is on page 2');
+  const onCopies = dvAs('admin');
+  onCopies.data.userroles = [...others(onCopies), { user: IDS.admin2, role: IDS.sa }, { user: IDS.lb, role: IDS.saMens }];
+  assert.equal((await R.planRole(paged(onCopies), takeAdmin(), ctx())).rows.length, 1, 'the other holder has the copy on page 2');
+  const last = dvAs('admin');
+  last.data.userroles = [...others(last), { user: IDS.admin2, role: IDS.sa }];
+  await refused(R.planRole(paged(last), takeAdmin(), ctx()), /last enabled person/, 'every_row_refused');
+});

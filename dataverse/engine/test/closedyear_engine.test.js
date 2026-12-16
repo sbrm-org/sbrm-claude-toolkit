@@ -284,9 +284,144 @@ test('pledge link at APPLY: a plan with no link list (made before 1.11.12) gets 
   assert.equal(dv.data.contacts[IDS.jane]._parentcustomerid_value, null, 'nothing written');
 });
 
+// The donor exception (Dylan 12/16/26): who a closed-year gift is credited to moves no money. The fake's contact
+// lookup to an account stands in for the gift's donor lookup.
+const ENVS_DONOR = { donorapp: { ...ENVS.donorapp, closed_year_donor: { contacts: ['parentcustomerid_account'] } } };
+function planDonor(dv, body) {
+  const res = validateJob({
+    contract: 'sbrm-dv-job/1', kind: 'rows', env: 'donorapp', table: 'contacts', source: 'test', reason: 'Test.', mode: 'update',
+    intent: { verb: 'update', count: 1, table: 'contacts', fields: Object.keys(body).sort() },
+    rows: [{ name: 'Jane Example', id: IDS.jane, body }],
+  }, { envs: ENVS_DONOR });
+  assert.deepEqual(res.errors, []);
+  return planJob(dv, res.job, { envs: ENVS_DONOR, access: ACCESS });
+}
+
+test('donor: a closed-year record may have only its donor changed, at plan AND apply', () => {
+  const dv = fakeDv();
+  dv.touch('contacts', IDS.jane, { sbrm_bookdate: CLOSED });
+  const p = planDonor(dv, { [LINK]: `/accounts(${IDS.acme})` });
+  assert.match(p.rows[0].warnings.join('\n'), /^closed FY\d\d gift: only its donor changes/m);
+  assert.deepEqual(p.closed_year_donor, ['parentcustomerid_account']);
+  assert.deepEqual(p.closed_year_links, [], 'the pledge list is its own');
+  const { id } = savePlan(p);
+  const res = applyPlan(id, { access: ACCESS, connect: () => dv, confirm: () => ({ approved: true }) });
+  assert.equal(res.outcome, 'applied');
+  assert.equal(dv.data.contacts[IDS.jane]._parentcustomerid_value, IDS.acme);
+  assert.equal(dv.data.contacts[IDS.jane].sbrm_bookdate, CLOSED, 'the book date stays');
+});
+
+test('donor is NARROW: blanking it, another column or a moved book date is still refused', () => {
+  const dv = fakeDv();
+  dv.touch('contacts', IDS.jane, { sbrm_bookdate: CLOSED });
+  const to = `/accounts(${IDS.acme})`;
+  assert.throws(() => planDonor(dv, { [LINK]: null }), /closed fiscal year/);
+  assert.throws(() => planDonor(dv, { [LINK]: to, address1_city: 'X' }), /closed fiscal year/);
+  assert.throws(() => planDonor(dv, { [LINK]: to, sbrm_bookdate: OPEN }), /closed fiscal year/);
+});
+
+test('donor at APPLY: a plan with no donor list (made before 1.11.55) gets no exception', () => {
+  const dv = fakeDv();
+  dv.touch('contacts', IDS.jane, { sbrm_bookdate: CLOSED });
+  const p = planDonor(dv, { [LINK]: `/accounts(${IDS.acme})` });
+  delete p.closed_year_donor;
+  const { id } = savePlan(p);
+  assert.throws(() => applyPlan(id, { access: ACCESS, connect: () => dv, confirm: () => { throw new Error('no prompt'); } }), /closed fiscal year/);
+  assert.equal(dv.data.contacts[IDS.jane]._parentcustomerid_value, null, 'nothing written');
+});
+
+test('donor at APPLY: a year declared closed after the plan needs a new plan, which carries the 990 reminder (review round 4 F1)', () => {
+  const dv = fakeDv();
+  dv.touch('contacts', IDS.jane, { sbrm_bookdate: OPEN });
+  const p = planDonor(dv, { [LINK]: `/accounts(${IDS.acme})` });
+  assert.deepEqual(p.rows[0].warnings, [], 'open when planned: no reminder was shown');
+  const { id } = savePlan(p);
+  dv.fyLock = DECLARE_FY26;
+  assert.throws(() => applyPlan(id, { access: ACCESS, connect: () => dv, confirm: () => { throw new Error('no prompt'); } }), /closed fiscal year/);
+  assert.equal(dv.data.contacts[IDS.jane]._parentcustomerid_value, null, 'nothing written');
+  assert.match(planDonor(dv, { [LINK]: `/accounts(${IDS.acme})` }).rows[0].warnings.join(' '), /990/);
+});
+
+test('a record with no book date is refused, never a crash, for the donor and the pledge link (review round 4 F4)', () => {
+  for (const bad of [null, 'not a date']) {
+    const dv = fakeDv();
+    dv.touch('contacts', IDS.jane, { sbrm_bookdate: bad });
+    const body = { [LINK]: `/accounts(${IDS.acme})` };
+    assert.throws(() => planDonor(dv, body), (e) => e instanceof PlanRefused && /has no book date/.test(e.message));
+    assert.throws(() => planLinks(dv, { mode: 'update', rows: [{ name: 'Jane Example', id: IDS.jane, body }] }), (e) => e instanceof PlanRefused && /has no book date/.test(e.message));
+  }
+});
+
+test('at APPLY, a record read back without its book date is refused, for the donor and the pledge link (review round 5 F1)', () => {
+  const body = { [LINK]: `/accounts(${IDS.acme})` };
+  for (const make of [(dv) => planDonor(dv, body), (dv) => planLinks(dv, { mode: 'update', rows: [{ name: 'Jane Example', id: IDS.jane, body }] })]) {
+    const dv = fakeDv();
+    dv.touch('contacts', IDS.jane, { sbrm_bookdate: CLOSED });
+    const { id } = savePlan(make(dv));
+    const get = dv.get;
+    dv.get = (q, o) => { const r = get(q, o); if (String(q).startsWith('contacts(')) delete r.sbrm_bookdate; return r; };
+    assert.throws(() => applyPlan(id, { access: ACCESS, connect: () => dv, confirm: () => { throw new Error('no prompt'); } }), /has no book date/);
+    assert.equal(dv.data.contacts[IDS.jane]._parentcustomerid_value, null, 'nothing written');
+  }
+});
+
 test('a revert cannot touch a closed-year record either (it is planned through the same guard)', () => {
   const dv = fakeDv();
   dv.touch('contacts', IDS.jane, { sbrm_bookdate: CLOSED });
   // The revert module builds an ordinary update job; the guard sees it like any other.
   assert.throws(() => plan(dv, { mode: 'update', rows: [{ name: 'Jane Example', id: IDS.jane, body: { address1_line1: 'back' } }] }), /closed fiscal year/);
+});
+
+// ---- 1.11.55 (the 12/15/26 pool) ----
+
+// Pool #LX64QCfjVW4RpMXp: the retry after a moved version stamp read the year lock on its own, so a changed or unreadable
+// lock seen THERE neither held the gift to the approved lock nor stopped the gifts after it. The lock is wrong only for
+// the retry's own read (it reads as approved again before the next row), so the loop's own check cannot be what stops it.
+test('a changed or unreadable lock seen on a retry is not written past, and stops the rows after it', () => {
+  const REOPENED = '{"closed_through": "2025-09-30", "locked_on": {}}'; // FY26 reopened: the gift (FY27) is open under both
+  const FY27 = '2026-10-02T07:00:00Z';
+  for (const [label, at, why] of [['changed', { fyLock: REOPENED }, /changed during the apply/], ['unreadable', { fyLockMissing: true }, /could not be read again/]]) {
+    const { DataverseError } = require('../lib/cli');
+    const dv = fakeDv();
+    dv.fyLock = DECLARE_FY26;
+    for (const x of [IDS.jane, IDS.bob]) dv.touch('contacts', x, { sbrm_bookdate: FY27, address1_city: 'Before' });
+    const p = plan(dv, { mode: 'update', rows: [
+      { name: 'Jane Example', id: IDS.jane, body: { address1_city: 'X' } },
+      { name: 'Bob Sample', id: IDS.bob, body: { address1_city: 'X' } },
+    ] });
+    const { id } = savePlan(p);
+    const update = dv.update.bind(dv);
+    const get = dv.get.bind(dv);
+    let calls = 0;
+    let oneRead = false;
+    dv.update = (...a) => {
+      calls += 1;
+      if (calls > 1) return update(...a);
+      Object.assign(dv, at);
+      oneRead = true;
+      throw new DataverseError('The version of the existing record does not match', { code: '0x80060882' });
+    };
+    dv.get = (q, o) => {
+      try { return get(q, o); } finally { if (oneRead && q.startsWith('environmentvariabledefinitions')) { oneRead = false; dv.fyLock = DECLARE_FY26; dv.fyLockMissing = false; } }
+    };
+    const res = applyPlan(id, { access: ACCESS, connect: () => dv, confirm: () => ({ approved: true }) });
+    assert.equal(calls, 1, `${label}: nothing was sent after the lock was seen`);
+    assert.match(res.rows[0].outcome, /^failed: the record changed between the check and the write \(the fiscal-year lock .*nothing was written to it/, label);
+    assert.match(res.rows[0].outcome, why, label);
+    assert.match(res.rows[1].outcome, /^not attempted: the fiscal-year lock/, label);
+    for (const x of [IDS.jane, IDS.bob]) assert.equal(dv.data.contacts[x].address1_city, 'Before', label);
+  }
+});
+
+test('a retry under the same lock still writes, and the rows after it go on', () => {
+  const dv = fakeDv({ beforeWrite: (d, set, x) => { if (set === 'contacts' && !d.hit) { d.hit = true; d.touch(set, x, { firstname: 'Moved' }); } } });
+  for (const x of [IDS.jane, IDS.bob]) dv.touch('contacts', x, { sbrm_bookdate: OPEN, address1_city: 'Before' });
+  const p = plan(dv, { mode: 'update', rows: [
+    { name: 'Jane Example', id: IDS.jane, body: { address1_city: 'X' } },
+    { name: 'Bob Sample', id: IDS.bob, body: { address1_city: 'X' } },
+  ] });
+  const { id } = savePlan(p);
+  const res = applyPlan(id, { access: ACCESS, connect: () => dv, confirm: () => ({ approved: true }) });
+  assert.equal(res.outcome, 'applied');
+  assert.match(res.rows[0].note, /second try/);
 });

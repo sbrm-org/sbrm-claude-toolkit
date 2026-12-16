@@ -526,3 +526,43 @@ test('a hide (new row or flip) or a show that went through but could not be read
   assert.match(res.entry.rows[0].outcome, READ_BACK_FAILED, 'show');
   assert.match(res.entry.rows[0].changes[0].new_text, /^read-back failed/);
 });
+
+// 1.11.55 C1 review (the F3-F5 hole, found here too): the create was answered, so the hidden button is never logged as failed.
+test('a hidden button answered without its id and not found is logged as gone through, and its undo says so', async () => {
+  const dv = dvAs();
+  const plan = await C.planCommand(dv, valid(job({ where: ['list'] })), ctx());
+  const create = dv.createCommandHide;
+  const get = dv.get.bind(dv);
+  let made = false;
+  dv.createCommandHide = (...a) => { create(...a); made = true; return {}; };
+  dv.get = (...a) => { if (made) throw new Error('getaddrinfo ENOTFOUND'); return get(...a); };
+  const { res } = await applied(plan, dv);
+  dv.get = get;
+  assert.equal(res.outcome, 'applied with problems');
+  assert.match(res.entry.rows[0].outcome, /^read-back failed: the write went through but could not be read back: /);
+  await assert.rejects(C.planCommandRevert(dv, { ...res.entry, plan_id: '20261116-150050-abcdef01' }, ctx()), (e) => /went through but could not be read back/.test(e.message) && !/hid nothing/.test(e.message));
+});
+
+// Round 2 F1: the row is found only on the second look. The write still went through, and the undo can show the button again.
+test('a hidden button answered without its id and found on the second look is never logged as failed', async () => {
+  const dv = dvAs();
+  const plan = await C.planCommand(dv, valid(job({ where: ['list'] })), ctx());
+  const create = dv.createCommandHide;
+  const get = dv.get.bind(dv);
+  let blind = false;
+  dv.createCommandHide = (...a) => { create(...a); blind = true; return {}; };
+  dv.get = (p, ...a) => { if (blind && /^appactions\?/.test(p)) { blind = false; return { value: [] }; } return get(p, ...a); };
+  const { res } = await applied(plan, dv);
+  assert.equal(blind, false);
+  const row = res.entry.rows[0];
+  assert.match(row.outcome, /^read-back failed: the write went through but could not be read back: .*the new row [0-9a-f-]{36} was made/);
+  assert.equal((await C.planCommandRevert(dv, entryFrom(res), ctx())).steps.length, 1);
+  // a row found on the FIRST look, and then refused a rule link, did have a write refused: still "failed"
+  const dv2 = dvAs();
+  const plan2 = await C.planCommand(dv2, valid(job({ where: ['list'] })), ctx());
+  assert.ok(plan2.steps[0].template.rules.length);
+  const create2 = dv2.createCommandHide;
+  dv2.createCommandHide = (...a) => { create2(...a); return {}; };
+  dv2.linkCommandRule = () => { throw new Error('refused'); };
+  assert.match((await applied(plan2, dv2)).res.entry.rows[0].outcome, /^failed: refused .*was made/);
+});

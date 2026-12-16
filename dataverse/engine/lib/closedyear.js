@@ -271,6 +271,31 @@ function linksFor(envInfo, table) {
   return Object.prototype.hasOwnProperty.call(g, table) ? [...g[table]] : [];
 }
 
+// THE FOURTH EXCEPTION, donor (Dylan 12/16/26: "changing just the donor on a gift, I think is fine"). Who a gift or soft
+// credit is credited to moves no money, so a closed-year one may have its donor ALONE changed to fix a mistake
+// (envs.json `closed_year_donor`: the account and contact arms of the donor lookup). Exactly one key, never blank;
+// amount, date, GL, designation and status stay locked. A main donor (hard credit) can move the 990's donor lists,
+// which the engine cannot judge, so the note says to check. Case: TRN-00293188.
+function donorFix(body, navs) {
+  const keys = Object.keys(body || {});
+  if (keys.length !== 1 || !Array.isArray(navs)) return false;
+  const m = BIND.exec(keys[0]);
+  const to = body[keys[0]];
+  return !!m && navs.includes(m[1]) && typeof to === 'string' && to.trim() !== '';
+}
+
+function donorFixNote(bookdate) {
+  const d = bookDay(bookdate);
+  return `closed FY${String(fyOf(d)).slice(2)} gift: only its donor changes, no money moves (donor exception, Dylan 12/16/26). `
+    + 'Only to fix a mistake; if this is the main donor, not a soft credit, check the 990 donor lists first';
+}
+
+// The donor lookups a closed-year record may have changed, for this env + table ([] when none).
+function donorFor(envInfo, table) {
+  const g = (envInfo && envInfo.closed_year_donor) || {};
+  return Object.prototype.hasOwnProperty.call(g, table) ? [...g[table]] : [];
+}
+
 // The guarded book-date column for this env + table, or null.
 function guardFor(envInfo, table) {
   const g = (envInfo && envInfo.closed_year) || {};
@@ -280,4 +305,5 @@ function guardFor(envInfo, table) {
 module.exports = {
   SCHEMA, ClosedYearUnavailable, load, parse, changeProblem, closedThrough, bookDay, isOpen, why, lockedAt,
   guardFor, lateEntry, lateEntryNote, linksFor, linkFix, linkFixNote,
+  donorFor, donorFix, donorFixNote,
 };
