@@ -193,7 +193,8 @@ test('apply: a publish still running after the wait is reported as written-and-p
   const plan = await D.planDupeRule(dv, valid(job()), ctx());
   const { res } = await applied(plan, dv);
   assert.equal(res.outcome, 'applied');
-  assert.match(res.rows[0].outcome, /still publishing/);
+  assert.equal(res.rows[0].outcome, 'written'); // 1.11.55: the note says it, so every count agrees
+  assert.match(res.rows[0].note, /still publishing/);
   // While it still publishes, a new plan is refused; once the platform finishes, the undo still works (advisor 11/16).
   await refused(D.planDupeRuleRevert(dv, { ...res.entry, plan_id: '20261116-150050-abcdef01' }, ctx()), /still publishing/);
   Object.assign(ruleOf(dv, IDS.nameRule), { statecode: 1, statuscode: 2 });
@@ -480,4 +481,48 @@ test('a publish that was sent but did not take still says the rule is UNPUBLISHE
   assert.equal(res.outcome, 'applied with problems');
   assert.match(res.rows[0].outcome, /^read-back mismatch/);
   assert.match(res.rows[0].outcome, /The rule is UNPUBLISHED now/);
+});
+
+// ---- 1.11.55 (the 12/15/26 pool) ----
+
+// Pool #Ljg7PvQG57wp5cCF (3) and (4).
+test('the undo of a rule change that went through but could not be read back says so', async () => {
+  const { readsFailAfter } = require('./reads_fail_after');
+  const dv = dvAs();
+  const plan = await D.planDupeRule(dv, valid(job()), ctx());
+  readsFailAfter(dv, 'publishDuplicateRule');
+  const { res } = await applied(plan, dv);
+  const entry = { ...res.entry, plan_id: '20261116-150050-abcdef01' };
+  await assert.rejects(D.planDupeRuleRevert(dvAs(), entry, ctx()), (e) => e.code === 'nothing_to_undo' && /went through but could not be read back/.test(e.message) && !/did not leave a rule/.test(e.message));
+  const failed = { ...entry, rows: [{ ...entry.rows[0], outcome: 'failed: x' }] };
+  await assert.rejects(D.planDupeRuleRevert(dvAs(), failed, ctx()), /did not leave a rule to undo \(failed: x\)/);
+});
+
+test('a rule still publishing counts as written everywhere: the result, the log text and the log row', async () => {
+  const { entryText, rowFor } = require('../lib/log');
+  const dv = dvAs();
+  dv.neverPublishes = true;
+  const { res } = await applied(await D.planDupeRule(dv, valid(job()), ctx()), dv);
+  assert.equal(res.written, 1);
+  const entry = { ...res.entry, plan_id: '20261116-150050-abcdef01' };
+  const text = entryText(entry);
+  assert.match(text, /- Rows: 1 written, 0 not written,/);
+  assert.match(text, /note: still publishing/);
+  assert.equal(rowFor(entry, text).sbrm_written, 1);
+});
+
+// 1.11.55 C1 review F4: the rule exists (without its conditions), so it is never "failed" and the undo never says none was left.
+test('a new rule answered without its id is logged as made but unread, never as failed', async () => {
+  const dv = dvAs();
+  dv.data.duplicaterules = dv.data.duplicaterules.filter((r) => r.duplicateruleid !== IDS.phoneRule);
+  const name = 'A rule with no id back';
+  const plan = await D.planDupeRule(dv, valid({ ...job(), mode: 'create', rule: { name, table: 'contact' },
+    definition: { conditions: [{ attribute: 'mobilephone', operatorcode: 0, ignoreblankvalues: true }] }, intent: { verb: 'create', rule: name } }), ctx());
+  const create = dv.create.bind(dv);
+  dv.create = (...a) => { create(...a); return {}; };
+  const { res } = await applied(plan, dv);
+  assert.equal(res.outcome, 'applied with problems');
+  assert.match(res.rows[0].outcome, /^read-back failed: the rule was made but its new id did not come back, so its conditions were not added/);
+  const entry = { ...res.entry, plan_id: '20261116-150050-abcdef01' };
+  await assert.rejects(D.planDupeRuleRevert(dvAs(), entry, ctx()), (e) => /went through but could not be read back/.test(e.message) && !/did not leave a rule/.test(e.message));
 });

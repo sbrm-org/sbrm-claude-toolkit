@@ -47,6 +47,7 @@ const SIGNAL = {
   // between plan and apply; nothing left to change (a re-plan of an applied schema job)
   snapshot_moved: false, severity_grew: false, nothing_to_change: false,
   approval_expired: false, // the person answered Claude Code's prompt after the ticket's time (three minutes in 1.11.0, ten from 1.11.7)
+  undo_app_unread: false, // an undo with no app named met an app it could not read (1.11.55): ordinary for someone with no access to it
   blocked: false, // a guard block (1.11.6): counted by rule in the review; a report about one is false_block
   mcp_retried: false, // a read connection read the sign-in list only on a retry (1.11.54, pool #6j9Rj68Jxw27X5cr): evidence, counted
   approval_unused: false, // Claude Code asked and the change never ran (declined or left): counted (1.11.6)

@@ -30,6 +30,7 @@ const { GUID } = require('./contract');
 const { ApplyRefused } = require('./apply');
 const { planTooOld, STALE_TEXT, spendPlanFile } = require('./store');
 const closedYear = require('./closedyear');
+const { tooLargeToUndo, fullEntryAt } = require('./log');
 
 const CONTRACT = 'sbrm-dv-job/1';
 const CHILD_CEILING = 500;
@@ -143,6 +144,16 @@ function sameName(a, b, table) {
 function raw(rec) {
   return Object.fromEntries(Object.entries(rec || {}).filter(([k]) => !k.includes('@')));
 }
+
+const isObj = (v) => v !== null && typeof v === 'object' && !Array.isArray(v);
+// What an undo reads from one logged merge. A merge always logs all of it, so a part missing = a trimmed or damaged entry
+// (1.11.55, pool #Ljg7PvQG57wp5cCF and C1 review F1, F2): the filled fields, the OLD value of each of them (a missing one is
+// never taken as blank: the undo would clear the field), and each group of moved records with its table, column and ids.
+const undoDetails = (r) => typeof r.keep_id === 'string' && typeof r.id === 'string' && [r.content, r.keep_before, r.inventory].every(isObj)
+  && typeof r.content.description === 'string' && r.content.description.trim() !== '' // every merge stamps it
+  && Object.keys(r.content).every((c) => r.keep_before[c] !== undefined)
+  && Object.values(r.inventory).every((c) => isObj(c) && typeof c.set === 'string' && typeof c.attr === 'string' && Array.isArray(c.ids) && c.ids.length > 0 && c.ids.every((id) => typeof id === 'string'))
+  && (typeof r.children !== 'number' || r.children === childCount(r.inventory)); // as many as it moved (review round 4 F2)
 
 function blank(v) {
   return v === null || v === undefined || (typeof v === 'string' && !v.trim());
@@ -564,6 +575,9 @@ function statusFor(dv, logical, state) {
 async function planUnmerge(dv, entry, { envs, access }) {
   if (!entry || entry.mode !== 'merge') throw new PlanRefused(['that plan is not a merge'], 'nothing_to_undo');
   if (!['applied', 'applied with problems'].includes(entry.outcome)) throw new PlanRefused([`that merge's outcome is "${entry.outcome}"; there is nothing to undo`], 'nothing_to_undo');
+  // An entry that kept less than the undo reads is refused in plain words (1.11.55, pool #Ljg7PvQG57wp5cCF); it crashed.
+  const tooLarge = tooLargeToUndo(entry) || (Array.isArray(entry.rows) ? null : `the log entry for plan ${entry.plan_id} lists no merges. ${fullEntryAt(entry)}`);
+  if (tooLarge) throw new PlanRefused([tooLarge], 'nothing_to_undo');
   const envInfo = envs[entry.env];
   const T = MERGE_TABLES[entry.table];
   if (!T || !envInfo) throw new PlanRefused([`"${entry.table}" is not a table merges run on (${Object.keys(MERGE_TABLES).join(', ')}); this undo is refused.`], 'not_permitted');
@@ -580,9 +594,17 @@ async function planUnmerge(dv, entry, { envs, access }) {
   // 1.11.54 C1 review F3: a merge not logged "written" was skipped without a word. One that went through but was not read
   // back as planned is undone when the duplicate reads merged into that kept record now; any other is named with why.
   for (const r of entry.rows) {
+    if (!isObj(r)) {
+      refused.push({ name: '(a merge with no details)', id: null, why: `its log entry is damaged, so it cannot be undone from here. ${fullEntryAt(entry)}` });
+      continue;
+    }
     const outcome = String(r.outcome);
     if (!/^(written$|read-back failed|read-back mismatch)/.test(outcome)) {
       refused.push({ name: r.name, id: r.id, why: `that merge was logged "${outcome}", so it is not undone from the log; if it may have landed, read both records` });
+      continue;
+    }
+    if (!undoDetails(r)) {
+      refused.push({ name: r.name, id: r.id, why: `its log entry does not keep the filled fields, their old values and the moved records, so it cannot be undone from here. ${fullEntryAt(entry)}` });
       continue;
     }
     const dup = raw(dv.get(`${entry.table}(${r.id})?$select=statecode,merged,_masterid_value,${T.name}`));
@@ -610,7 +632,7 @@ async function planUnmerge(dv, entry, { envs, access }) {
     const restore = {};
     const kept = [];
     for (const [c, v] of Object.entries(r.content)) {
-      if (same(keep[c], v)) restore[c] = r.keep_before[c] === undefined ? null : r.keep_before[c];
+      if (same(keep[c], v)) restore[c] = r.keep_before[c];
       else kept.push(c);
     }
     if (!back.length && !Object.keys(restore).length && dup.statecode === 0) {
@@ -699,6 +721,16 @@ function mergedElsewhere(dup, keepId) {
   return dup.merged === true && String(dup._masterid_value || '').toLowerCase() !== String(keepId).toLowerCase();
 }
 
+// What the approval shows: the plan's pairs cut down to the steps that still stand (1.11.55, pool #LRF2H7gr6CF7pPqF). New
+// objects: the steps themselves keep pointing at the plan's own pairs.
+function standingPairs(pairs, steps) {
+  return pairs.map((p) => {
+    const mine = steps.filter((s) => s.p === p);
+    const has = (kind) => mine.some((s) => s.kind === kind);
+    return mine.length ? { ...p, reactivate: has('reactivate') ? p.reactivate : null, children: mine.filter((s) => s.kind === 'child').map((s) => s.k), restore: has('restore') ? p.restore : {} } : null;
+  }).filter(Boolean);
+}
+
 async function applyUnmerge(plan, deps, { id, file, fs }) {
   const { access, connect, confirm, now = new Date() } = deps;
   if (planTooOld(plan, now, MAX_AGE_MS)) throw new ApplyRefused(STALE_TEXT, 'stale_plan');
@@ -740,7 +772,7 @@ async function applyUnmerge(plan, deps, { id, file, fs }) {
     spendPlanFile(file, fs); // nothing was written: a left file only refuses again
     throw new ApplyRefused(['everything changed since the plan, nothing to undo:', ...leftOut.map((m) => `  ${m.name}: ${m.why}`)].join('\n'), 'every_row_moved');
   }
-  const view = { ...plan, refused: [...plan.refused, ...leftOut] };
+  const view = { ...plan, pairs: standingPairs(plan.pairs, steps), refused: [...plan.refused, ...leftOut] };
   const answer = confirm({ summaryText: unmergeSummary(view), detailText: unmergeSummary(view), title: `SBRM: undo these merges in the ${plan.app}?` });
   const base = {
     time: now.toISOString(), plan_id: id, person: me, env: plan.env, app: plan.app, table: plan.table, mode: 'unmerge',
@@ -753,13 +785,27 @@ async function applyUnmerge(plan, deps, { id, file, fs }) {
   const order = { reactivate: 0, child: 1, restore: 2 };
   // 1.11.54 C1 review r3 F1 (ruled in by Dylan 12/15/26): nothing else of a pair is written unless its duplicate read back
   // active; its gifts would land on a record still inactive and merged. Undoing the merge again picks up what is left.
-  const notBack = new Set();
+  const notBack = new Map(); // pair -> why nothing else of it is written
+  // 1.11.55 (pool #Lq8M29X4vvvgM79c): the duplicate is read again just before the first gift of its pair is moved (or, with
+  // none to move, before the kept record's fields go back), for every pair: one made inactive or merged into another record
+  // in between, or that cannot be read, gets nothing. What remains is the seconds between that read and the writes.
+  const lookedAgain = new Set();
+  const lookAgain = (p) => {
+    lookedAgain.add(p);
+    try {
+      const d = dv.get(`${plan.table}(${p.duplicate_id})?$select=statecode,merged,_masterid_value`, { strong: true });
+      if (d.statecode !== 0 || mergedElsewhere(d, p.keep_id)) notBack.set(p, 'is not active now (it was made inactive or merged into another record after the check)');
+    } catch (e) {
+      notBack.set(p, `could not be read again just before this step (${(e && e.message) || e})`);
+    }
+  };
   const rows = [];
   for (const s of steps.sort((a, b) => order[a.kind] - order[b.kind])) {
     const name = s.kind === 'child' ? `${s.k.singular} back to ${s.p.duplicate_name}` : s.kind === 'reactivate' ? `reactivate ${s.p.duplicate_name}` : `restore fields on ${s.p.keep_name}`;
     const out = { name, id: s.id, step: s.kind, set: s.set, body: s.body };
+    if (s.kind !== 'reactivate' && !notBack.has(s.p) && !lookedAgain.has(s.p)) lookAgain(s.p);
     if (notBack.has(s.p)) {
-      rows.push({ ...out, outcome: `not attempted: ${s.p.duplicate_name} was not read back active (see its own line), so nothing else of this pair was changed` });
+      rows.push({ ...out, outcome: `not attempted: ${s.p.duplicate_name} ${notBack.get(s.p)}, so nothing else of this pair was changed` });
       continue;
     }
     let sent = false;
@@ -776,7 +822,7 @@ async function applyUnmerge(plan, deps, { id, file, fs }) {
       // As for the merge itself (pool #6j9Rj4C4HjCPM3GJ): once the update was answered, a failure is the read-back's.
       out.outcome = sent ? `read-back failed: the write went through but could not be read back: ${e.message}` : `failed: ${e.message}`;
     }
-    if (s.kind === 'reactivate' && out.outcome !== 'written') notBack.add(s.p);
+    if (s.kind === 'reactivate' && out.outcome !== 'written') notBack.set(s.p, 'was not read back active (see its own line)');
     rows.push(out);
   }
   const planLeft = spendPlanFile(file, fs);

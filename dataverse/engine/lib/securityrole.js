@@ -53,7 +53,7 @@ const { whoAmI, accessFor, PlanRefused } = require('./resolve');
 const { resolveAccess } = require('./access');
 const { ApplyRefused } = require('./apply');
 const { planTooOld, STALE_TEXT, spendPlanFile } = require('./store');
-const { DataverseError } = require('./cli');
+const { DataverseError, isTimeout } = require('./cli');
 const { nextPath } = require('./query');
 const { GUID } = require('./contract');
 const { atLeast } = require('./levels');
@@ -323,7 +323,7 @@ function validateAddJob(raw, errors) {
 // ---------- live reads ----------
 
 function rolesNamed(dv, name) {
-  return dv.get(`roles?$select=roleid,name,_parentrootroleid_value,_businessunitid_value,ismanaged&$filter=${enc(`name eq '${q(name)}'`)}`).value || [];
+  return allRows(dv, `roles?$select=roleid,name,_parentrootroleid_value,_businessunitid_value,ismanaged&$filter=${enc(`name eq '${q(name)}'`)}`);
 }
 
 function readRole(dv, id) {
@@ -511,7 +511,7 @@ function alsoGiven(dv, privilegeId, exceptRootId, memo = alsoGivenMemo()) {
   const roots = new Map();
   const pk = low(privilegeId);
   const rpRows = memo.rpc && memo.rpc.has(pk) ? memo.rpc.get(pk)
-    : (dv.get(`roleprivilegescollection?$select=roleid,privilegedepthmask&$filter=${enc(`privilegeid eq ${privilegeId}`)}`).value || []);
+    : allRows(dv, `roleprivilegescollection?$select=roleid,privilegedepthmask&$filter=${enc(`privilegeid eq ${privilegeId}`)}`);
   for (const rp of rpRows) {
     const r = memoRole(dv, memo, rp.roleid);
     if (!r) continue;
@@ -1417,8 +1417,10 @@ function applyCreate(plan, dv, me, acc, { id, file, fs, confirm, now }) {
   const row = { name: `'${plan.name}'`, action: 'create', id: null, role: { name: plan.name, unit: plan.unit }, asked, writes: plan.writes, before: { exists: false }, after: null, baseline: null };
   let roleId = null;
   let sent = false; // the role was made and its privileges given: a throw after that is the read-back's
+  let answered = false; // the create was answered, so a role exists even when its id is not known (1.11.55 C1 review F5)
   try {
     const made = dv.createRole(plan.name, plan.unit.id, plan.description || undefined) || {};
+    answered = true;
     roleId = GUID.test(String(made.roleid)) ? low(made.roleid) : null;
     if (!roleId) {
       const found = rolesNamed(dv, plan.name).filter((r) => same(r._businessunitid_value, plan.unit.id));
@@ -1441,7 +1443,10 @@ function applyCreate(plan, dv, me, acc, { id, file, fs, confirm, now }) {
     row.outcome = sent ? READ_BACK_FAILED(e) : `failed: ${e.message}`;
     // A create can commit and still lose its answer (a timeout): look for the role by its name in its unit, so the
     // log carries its id and revert can delete it (review F12 11/9).
-    if (!roleId) {
+    // An error Dataverse itself answered (it has an 0x code) made nothing: a role of that name now is someone else's, and
+    // taking it for ours would let the undo delete it (1.11.55 C1 review round 4 F3).
+    const refusedByDataverse = !answered && e instanceof DataverseError && /^0x/i.test(String(e.code || '')) && !isTimeout(e);
+    if (!roleId && !refusedByDataverse) {
       try {
         const found = rolesNamed(dv, plan.name).filter((r) => same(r._businessunitid_value, plan.unit.id));
         if (found.length === 1) { roleId = low(found[0].roleid); row.id = roleId; }
@@ -1449,9 +1454,13 @@ function applyCreate(plan, dv, me, acc, { id, file, fs, confirm, now }) {
     }
     if (roleId) {
       try { row.after = { role_id: roleId, privileges: rolePrivileges(dv, roleId).map(({ name, depth }) => ({ name, depth })) }; } catch { row.after = { role_id: roleId, privileges: null }; }
+      // The role exists, so the log never calls the create plain "failed" (1.11.55, pool #Ljg7PvQG57wp5cCF).
+      if (!sent) row.outcome = `part-way: the role was made, but giving it its privileges did not finish: ${e.message}. Read the role before doing anything else${row.after.privileges ? '; undo this plan to delete it' : ''}`;
+    } else if (answered) {
+      row.outcome = `read-back failed: the role was made, but its new id did not come back and it was not found by its name, so it was not given its privileges: ${e.message}. Find the role before running it again`;
     }
   }
-  row.changes = [{ label: 'Security role', old_text: 'none', new_text: roleId ? `${plan.name} (${asked.length} asked, ${row.after && row.after.privileges ? row.after.privileges.length : '?'} held)` : 'not made' }];
+  row.changes = [{ label: 'Security role', old_text: 'none', new_text: roleId ? `${plan.name} (${asked.length} asked, ${row.after && row.after.privileges ? row.after.privileges.length : '?'} held)` : answered ? 'not known: it could not be read back' : 'not made' }];
   const planLeft = spendPlanFile(file, fs);
   const ok = row.outcome === 'written' ? 1 : 0;
   const outcome = ok ? 'applied' : 'applied with problems';
@@ -1498,7 +1507,7 @@ function applyDelete(plan, dv, me, acc, { id, file, fs, confirm, now }) {
     row.outcome = sent ? READ_BACK_FAILED(e) : `failed: ${e.message}`;
     try { row.after = { exists: Boolean(readRole(dv, plan.role_id)) }; } catch { row.after = null; }
   }
-  row.changes = [{ label: 'Security role', old_text: plan.name, new_text: row.after && row.after.exists === false ? 'deleted' : 'still there' }];
+  row.changes = [{ label: 'Security role', old_text: plan.name, new_text: !row.after ? 'not known: it could not be read back' : row.after.exists === false ? 'deleted' : 'still there' }];
   const planLeft = spendPlanFile(file, fs);
   const ok = row.outcome === 'written' ? 1 : 0;
   const outcome = ok ? 'applied' : 'applied with problems';
@@ -1524,6 +1533,7 @@ async function planSecurityRoleRevert(dv, entry, ctx) {
   if (obj(r) && r.action === 'restore') throw new PlanRefused(['giving privileges back is not undone here: take them off again with a new job'], 'nothing_to_undo');
   if (!obj(r) || r.action === 'delete') throw new PlanRefused(['a deleted role is not brought back here: re-create it with a new job'], 'nothing_to_undo');
   if (r.action !== 'create' || !obj(r.role) || !oneLine(r.role.name, 100) || !String(r.role.name).startsWith('#_ ')) throw new PlanRefused(['that log entry has no valid role or action'], 'invalid_job');
+  if (!obj(r.after) && /^read-back failed/.test(String(r.outcome))) throw new PlanRefused([`that change went through but could not be read back, so the log does not say which role it made and nothing is undone from it (${r.outcome}).`], 'nothing_to_undo');
   if (!obj(r.after) || !GUID.test(String(r.after.role_id))) throw new PlanRefused([`that change did not make a role (${r.outcome}); there is nothing to undo`], 'nothing_to_undo');
   if (!Array.isArray(r.after.privileges) || r.after.privileges.some((p) => !obj(p) || typeof p.name !== 'string' || typeof p.depth !== 'string')) {
     throw new PlanRefused(["that log entry has no read-back of the role's privileges, so it cannot show nothing changed since; an admin deletes it by hand"], 'invalid_job');
@@ -1674,5 +1684,5 @@ function disclosure(dv, plan) {
 
 module.exports = {
   validateSecurityRoleJob, planSecurityRole, securityRoleSummary, securityRoleDetail, applySecurityRole, planSecurityRoleRevert,
-  planShapeProblems, PROTECTED, WRITE_CLASS, alsoGiven, alsoGivenMemo, prefetchAlsoGiven, othersText,
+  planShapeProblems, allRows, PROTECTED, WRITE_CLASS, alsoGiven, alsoGivenMemo, prefetchAlsoGiven, othersText,
 };

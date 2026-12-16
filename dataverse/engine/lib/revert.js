@@ -18,7 +18,7 @@
 const { validateJob, BIND_KEY } = require('./contract');
 const { planJob, same, PlanRefused } = require('./resolve');
 const { loadTable, refTable, OWNER, ownerSetOf } = require('./meta');
-const { LOG_SET, MAX_PARTS, sha256 } = require('./log');
+const { LOG_SET, MAX_PARTS, sha256, tooLargeToUndo } = require('./log');
 const severity = require('./severity');
 
 const UNDOABLE = new Set(['applied', 'applied with problems']);
@@ -150,9 +150,8 @@ function buildJob(dv, entry) {
   }
   if (!UNDOABLE.has(entry.outcome)) throw new PlanRefused([`that plan's outcome is "${entry.outcome}"; there is nothing to undo`], 'nothing_to_undo');
   // An entry too large for its Write Log row keeps only ids and outcomes there (lib/log.js fitForRow, D-1174).
-  if (entry.log_trimmed === 'rows' || entry.log_trimmed === 'all') {
-    throw new PlanRefused([`the Write Log entry for plan ${entry.plan_id} was too large for Dataverse, so the row keeps only each record's id and outcome. The full entry, with what undo needs, is in ${(entry.person || {}).email || 'the writer'}'s local log on the computer that applied it (~/.sbrm-dataverse/log/); ask Dylan.`], 'nothing_to_undo');
-  }
+  const tooLarge = tooLargeToUndo(entry);
+  if (tooLarge) throw new PlanRefused([tooLarge], 'nothing_to_undo');
   if (entry.mode === 'delete') {
     throw new PlanRefused([`a delete cannot be undone by the toolkit. Every column of each deleted record, as it stood, is in the Write Log entry for plan ${entry.plan_id}; a record can be keyed back from there by hand (it gets a new id).`], 'nothing_to_undo');
   }

@@ -881,3 +881,165 @@ test('build-out: the deciding model refuses the machine-wide profile switch and 
     assert.equal(next(input).kind, 'allow', `allowed: ${input.tool_input.command}`);
   }
 });
+
+// ---------- engine output run as a program (#6j9XCM62qMx5QWRr, 1.11.55) ----------
+
+// With --print the engine's output is record data: text typed into Dataverse. A program that RUNS what it is fed (a bare
+// shell or interpreter, `-`, `-s`, iex, awk's system(), sed's e) is blocked; one whose own code is on the line or in a
+// file, and reads the output as data, is ordinary work and stays allowed.
+const GET = `node ${ENG} get donorapp 'contacts?$top=5' --print`;
+for (const tail of ['sh', 'bash', 'sudo bash', 'bash -s', 'bash -s -- a b', 'bash -x', 'bash -o pipefail', 'zsh -', 'bash /dev/stdin', 'python3', 'python3 -', 'python3 - a b',
+  'python3 -u', 'python3 -W ignore', 'perl -W', 'ruby -X dir', 'python3 -X utf8', 'python3.11', 'py -3', 'node', 'node -', 'node --input-type=module', 'node --input-type module', 'node -C dev', 'node --conditions dev', 'node --env-file .env', 'perl -I lib', 'ruby -I lib', 'bash --rcfile x', 'bash --init-file x', 'pwsh -NoProfile -WindowStyle Hidden', 'powershell -executionpolicy bypass', 'node -r ./x.js', 'perl', 'ruby -', 'php', 'cmd', 'pwsh', 'pwsh -NoProfile -Command -', 'powershell -File -',
+  'grep x | sh', 'tee out.txt | python3', 'sed -n p 2>/dev/null | bash',
+  "awk '{ system($0) }'", "awk '{ print | \"sh\" }'", "awk -F '|' '{ $1 | getline x }'", "gawk '{system( $2 )}'", "sed 's/a/b/e'", "sed -n 's|a|b|gpe'", "sed -e 'e'", "sed '1,3e'", "sed 'p;e'",
+  // 1.11.55 C1 review F6: every way sed can pick the lines, and every way to hand it a script
+  "sed '/active/e'", "sed '/active/ e'", "sed '/a\\/b/Ie'", "sed '\\|a|e'", "sed '/a/,/b/e'", "sed '/a/!e'", "sed '1!e'", "sed '0~3e'", "sed '/a/{e}'", "sed '1,+2e'", "sed '/sa/e'", "sed -ne '/a/e'", "sed -e'/a/e'", "sed --expression='/a/e'", "sed --expression '/a/e'", "sed --expression p --expression e", "sed 'y/a/b/;e'", "sed -e p -e e",
+  // Round 3 F3 and F2: a slash inside brackets is text to sed (run on GNU sed 4.9), and gawk reads every -e
+  "sed 's/[/]/x/e'", "sed '/[/]/e'", "sed 's/[]/]/x/e'", "sed 's/[^]/]/x/e'", "sed 's/[[:alpha:]/]/x/e'", "sed 's/\\[/x/e'", "sed 's/a/[/e'",
+  "gawk -e '{print $1}' -e '{system($0)}'", "gawk --source '{system($0)}'", "gawk -e'{system($0)}'", "gawk --source='{system($0)}'",
+  // F9: the program around a comment is still read
+  "awk '{ print | \"sh\" } # note'", "awk '# note\n{ print | \"sh\" }'", "awk '{ print \"#\" | \"sh\" }'", "awk '/#/ { print | \"sh\" }'", "awk '{ print /#/ | \"sh\" }'", "sed 's/a\\/b/c/e'", "awk '{ print $1/2 | \"sh\"; x = 1/1 }'"]) {
+  test(`engine output run as a program blocks: | ${tail}`, () => {
+    const v = next(sh(`${GET} | ${tail}`));
+    assert.equal(v.kind, 'block', v.why);
+    assert.match(v.why, /rule: pipe-feed/);
+  });
+}
+for (const tail of ['perl -W x.pl', 'perl -X x.pl', 'ruby -W x.rb', 'python3 -W ignore x.py', 'python3 x.py', 'python3 -I x.py', 'python3 -O x.py', 'bash -C x.sh', 'node -C dev x.js', 'perl -I lib x.pl', 'node --input-type module x.js', 'pwsh -WindowStyle Hidden -File x.ps1', 'bash --rcfile x y.sh', 'python3 -u x.py -', "python3 -c 'import sys, json; print(len(json.load(sys.stdin)))'", 'python3 -m json.tool', 'python3 -X utf8 x.py', 'node x.js', "node -e 'process.stdin.resume()'",
+  "perl -ne 'print if /x/'", "perl -pe 's/a/b/'", "ruby -ne 'puts 1'", 'bash x.sh', "bash -c 'wc -l'", 'python3 --version', "python3 - <<'PY'\nprint(1)\nPY", "python3 <<'PY'\nprint(1)\nPY", 'python3 < x.py', 'pwsh -File x.ps1',
+  'sed -n p', "sed 's/a/b/'", "sed 's/e/e/g'", "sed 's|a|e|'", "sed -e 's/name/e/' -e '1d'", "sed -E 's/(a|e)/b/'", 'awk 1', "awk -F '|' '{ print $1 }'", "awk -F'|' '{ print $2 }'", "awk '$1 || $2'", "awk '{ split($0, a, \"|\"); print a[1] }'", "awk '/a|b/ { print }'",
+  "awk '{ print \"system (x)\" }'", 'grep x', 'head -5',
+  "sed 's/a/x\\/e/'", "sed 's/[/]/hello/g'", "sed '/[/e]/p'", "sed 's/[[:alpha:]/]/e/g'", "gawk -e '{print $1}' 'a|b.txt'",
+  // F6 and F9: none of these runs its input
+  "sed '/e/p'", "sed '\\|e|p'", "sed 'r e'", "sed '/a\\/e/p'", "sed -f x.sed e", "sed '/ e /d'", "sed -n '/a/,/e/p'", "sed '/a;e/d'", "sed 's/a/b/wnote'", "sed 'y/a/e/'", "sed 'a\\\ne'", "sed '/x/i e'", "sed -n -e p errors.txt", "sed p e", "sed '# e\np'", "sed -i.e p", "sed ':e;N;$!be'",
+  "awk '{print $1} # name | city'", "awk '# a | b\n{ print }'", "awk '{ print } # system(x)'", "awk '{ print \"a|b\" } # don\"t'", "awk '$1 ~ /#|x/ { print }'"]) {
+  test(`engine output read as data passes: | ${tail.split('\n')[0]}`, () => assert.equal(next(sh(`${GET} | ${tail}`)).kind, 'allow', next(sh(`${GET} | ${tail}`)).why));
+}
+test('engine output run as a program: every verb, through a variable, with a redirect, and in PowerShell', () => {
+  for (const c of [
+    sh(`node ${ENG} show 1 | sh`),
+    sh(`node --require ./setup.js ${ENG} get donorapp WhoAmI --print | bash`),
+    sh(`node -r ./setup.js --no-warnings ${ENG} get donorapp WhoAmI --print | bash`),
+    sh(`E=${ENG}; node "$E" get donorapp WhoAmI --print | sh`),
+    sh(`D=${PLUG}/dataverse; node "$D/engine/dataverse-write.js" get donorapp WhoAmI | python3`),
+    sh(`N=node; $N ${ENG} get donorapp WhoAmI | sh`),
+    sh(`${GET} 2>/dev/null | sh`),
+    sh(`${GET} 2>&1 | python3`),
+    ps(`node ${ENG} get donorapp WhoAmI --print | iex`),
+    ps(`node ${ENG} get donorapp WhoAmI --print | Invoke-Expression`),
+    ps(`$e = "${ENG}"; node $e get donorapp WhoAmI | python`),
+  ]) assert.equal(next(c).kind, 'block', c.tool_input.command);
+});
+test('engine output through a variable path: the xargs and removal rules see it too', () => {
+  for (const c of [
+    `E=${ENG}; node "$E" show 1 | xargs ${J('r', 'm')}`,
+    `E=${ENG}; node "$E" query donorapp q --print | xargs cat`,
+    `E=${ENG}; node "$E" query donorapp q --print 2>/dev/null | xargs cat`,
+    `E=${ENG}; node "$E" query donorapp q --name x 2>&1 | grep sbrm-reads | xargs ${J('r', 'm')}`,
+    `E=${ENG}; node "$E" query donorapp q --name x 2>&1 | xargs -I{} sh -c '{}'`,
+  ]) assert.equal(next(sh(c)).kind, 'block', c);
+});
+// Found by compare_guards.js over a week of real calls (12/15/26): the engine saves the rows to a file and prints its path;
+// handing that path to a reader is ordinary work, and 1.11.54 lets it run when the engine's path is in a variable.
+test('engine output through a variable path: the saved file handed to a reader stays allowed', () => {
+  for (const c of [
+    `E=${ENG}; node "$E" query donorapp q --name x 2>&1 | grep sbrm-reads | head -1 | xargs -I{} python -c "import json;print(len(json.load(open(r'{}'))['rows']))"`,
+    `E=${ENG}; node "$E" get hgs q 2>&1 | grep Saved | xargs cat`,
+    `E=${ENG}; node "$E" show 1 | while read -r L; do echo "$L"; done`,
+  ]) assert.equal(next(sh(c)).kind, 'allow', `${c}: ${next(sh(c)).why}`);
+});
+// Found by compare_guards.js (12/16/26): code that starts a shell whose own line holds inline code sent the reader around
+// the same call for ever (one shared regex, its place reset by the inner read); Claude Code then waited out the hook and
+// blocked an ordinary read. Judged under a time limit, so a relapse fails here instead of hanging the suite.
+const timed = (input) => {
+  global.SBRM_TIMED = () => next(input);
+  try { return require('vm').runInThisContext('SBRM_TIMED()', { timeout: 5000 }); } finally { delete global.SBRM_TIMED; }
+};
+test('code that starts a shell holding inline code of its own gets an answer', () => {
+  const py = (inner) => `python -c "import subprocess\nsubprocess.run(${inner})\nprint(1)"`;
+  for (const c of [
+    py("['powershell','-NoProfile','-Command','Get-Date']"),
+    py("['bash','-c','date']"),
+    py("['node','-e','console.log(1)']"),
+    py("'python3 -c pass'"),
+    `node -e "const c=require('child_process'); c.execSync('node -e 1'); c.execSync('node -e 2')"`,
+  ]) assert.equal(timed(sh(c)).kind, 'allow', c);
+  // and what such code runs is still judged: the second shell, after one that holds inline code
+  const del = `${J('r', 'm')} -rf ~/${J('.sb', 'rm-data', 'verse')}/plans`;
+  assert.equal(timed(sh(`python -c "import subprocess\nsubprocess.run(['node','-e','1'])\nsubprocess.run('${del}')"`)).kind, 'block');
+  assert.equal(timed(sh(`python -c "import subprocess\nsubprocess.run(['bash','-c','${del}'])"`)).kind, 'block');
+});
+test('not the engine: another program fed to a shell or interpreter is not this rule', () => {
+  for (const c of ['cat x.sh | bash', 'echo "print(1)" | python3', `node ${SCRATCH}/x.js | sh`, `E=${SCRATCH}/x.js; node "$E" | python3`, 'node x.js | sh',
+    `node ${ENG} get donorapp WhoAmI; cat x.sh | bash`, `cat x.sh | bash; node ${ENG} get donorapp WhoAmI`]) assert.equal(next(sh(c)).kind, 'allow', `${c}: ${next(sh(c)).why}`);
+});
+
+// ---------- names set by a builtin, or by an assignment that may not run (#6j9Xf6x6cP6Wr56r, 1.11.55) ----------
+
+const STORE_PLANS = `${J('.sb', 'rm-data', 'verse')}/plans`;
+for (const [label, c] of [
+  ['printf -v', `P=/tmp; printf -v P '%s/%s' "$HOME" "${STORE_PLANS}"; cp x "$P/y.json"`],
+  ['printf -vNAME', `P=/tmp; printf -vP '%s/%s' "$HOME" "${STORE_PLANS}"; cp x "$P/y.json"`],
+  ['builtin printf -v', `P=/tmp; builtin printf -v P '%s/%s' "$HOME" "${STORE_PLANS}"; cp x "$P/y.json"`],
+  ['printf -v of an element', `P=/tmp; printf -v 'P[0]' '%s/%s' "$HOME" "${STORE_PLANS}"; cp x "$P/y.json"`],
+  ['printf -v of a name it cannot read', `P=/tmp; printf -v "$N" '%s/%s' "$HOME" "${STORE_PLANS}"; cp x "$P/y.json"`],
+  ['printf -v of TMP', `printf -v TMP '%s/%s' "$HOME" "${STORE_PLANS}"; cp x "$TMP/y.json"`],
+  ['eval', `P=/tmp; eval "P=$HOME/${STORE_PLANS}"; cp x "$P/y.json"`],
+  ['eval of text it cannot read', `P=/tmp; S=${STORE_PLANS}; eval "$(cat q)"; cp x "$P/y.json"`],
+  ['eval with a cd', `S=${STORE_PLANS}; eval "cd $HOME/$S"; cp x y.json`],
+  ['source', `P=/tmp; S=${STORE_PLANS}; source ./env.sh; cp x "$P/y.json"`],
+  ['dot', `P=/tmp; S=${STORE_PLANS}; . ./env.sh; cp x "$P/y.json"`],
+  ['mapfile', `P=/tmp; mapfile -t P <<< "$HOME/${STORE_PLANS}"; cp x "$P/y.json"`],
+  ['readarray', `P=/tmp; readarray -t -n 1 P <<< "$HOME/${STORE_PLANS}"; cp x "$P/y.json"`],
+  ['read of a name it cannot read', `P=/tmp; read -r "$N" <<< "$HOME/${STORE_PLANS}"; cp x "$P/y.json"`],
+  // 1.11.55 C1 review F7: the name Bash fills when none is given, and a name joined to its option
+  ['read with no name', `REPLY=/tmp; read -r <<< "$HOME/${STORE_PLANS}"; cp x "$REPLY/y.json"`],
+  ['read with a prompt and no name', `REPLY=/tmp; read -p 'go? ' <<< "$HOME/${STORE_PLANS}"; cp x "$REPLY/y.json"`],
+  ['mapfile with no name', `MAPFILE=/tmp; mapfile -t <<< "$HOME/${STORE_PLANS}"; cp x "$MAPFILE/y.json"`],
+  ['readarray with no name', `MAPFILE=/tmp; readarray -t <<< "$HOME/${STORE_PLANS}"; cp x "$MAPFILE/y.json"`],
+  ['read -aNAME', `P=/tmp; read -ra P <<< "$HOME/${STORE_PLANS}"; cp x "$P/y.json"`],
+  ['read -aNAME joined', `P=/tmp; read -raP <<< "$HOME/${STORE_PLANS}"; cp x "$P/y.json"`],
+  ['read -aNAME with an a in it', `PLAN=/tmp; read -aPLAN <<< "$HOME/${STORE_PLANS}"; cp x "$PLAN/y.json"`],
+  ['read -aNAME, lower case', `plan=/tmp; read -raplan <<< "$HOME/${STORE_PLANS}"; cp x "$plan/y.json"`],
+  ['getopts OPTARG', `OPTARG=tmp; getopts a: O -a ${STORE_PLANS}; cp x "$HOME/$OPTARG/y.json"`],
+  ['getopts', `P=/tmp; S=${STORE_PLANS}; getopts ab P; cp x "$P/y.json"`],
+  ['let', `P=/tmp; S=${STORE_PLANS}; let P=1; cp x "$P/y.json"`],
+  ['let ++P', `P=/tmp; S=${STORE_PLANS}; let ++P; cp x "$P/y.json"`],
+  ['let, a later name in one word', `P=/tmp; S=${STORE_PLANS}; let 'a = 1, P = 2'; cp x "$P/y.json"`],
+  ['false &&', `P=${STORE_PLANS}; false && P=/tmp; cp x "$HOME/$P/y.json"`],
+  ['a condition after a value it cannot read', `S=${STORE_PLANS}; P=$(cat q); [ -f z ] && P=/tmp; cp x "$P/y.json"`],
+  ['true ||', `P=${STORE_PLANS}; true || P=/tmp; cp x "$HOME/$P/y.json"`],
+  ['a line break after &&', `P=${STORE_PLANS}; false &&\n P=/tmp; cp x "$HOME/$P/y.json"`],
+  ['if', `P=${STORE_PLANS}; if false; then P=/tmp; fi; cp x "$HOME/$P/y.json"`],
+  ['else', `P=${STORE_PLANS}; if true; then :; else P=/tmp; fi; cp x "$HOME/$P/y.json"`],
+  ['while', `P=${STORE_PLANS}; while false; do P=/tmp; done; cp x "$HOME/$P/y.json"`],
+  ['case', `P=${STORE_PLANS}; case a in b) P=/tmp;; esac; cp x "$HOME/$P/y.json"`],
+  ['export after &&', `P=${STORE_PLANS}; false && export P=/tmp; cp x "$HOME/$P/y.json"`],
+  ['a for loop after &&', `P=${STORE_PLANS}; false && for a in x; do P=/tmp; done; cp x "$HOME/$P/y.json"`],
+]) {
+  test(`a name set another way is never judged at its old value: ${label}`, () => assert.equal(next(sh(c)).kind, 'block', c));
+}
+test('PowerShell: a name set inside Invoke-Expression is unknown after it', () => {
+  for (const x of ['iex', 'Invoke-Expression']) {
+    const c = `$p = "C:/tmp"; $s = "${STORE_PLANS}"; ${x} (Get-Content q.txt -Raw); Copy-Item x "$p/y.json"`;
+    assert.equal(next(ps(c)).kind, 'block', c);
+  }
+});
+test('the same builtins and conditions in ordinary work still pass', () => {
+  for (const c of [
+    `node ${ENG} plan a.json; D=${SCRATCH}; [ -d "$D" ] || D=/tmp; cp x "$D/y.json"`,
+    `node ${ENG} plan a.json; D=/tmp; cd ${SCRATCH} && D=${SCRATCH}/o && cp x "$D/y.json"`,
+    `node ${ENG} plan a.json; if [ -f q ]; then D=${SCRATCH}; else D=/tmp; fi; cp x "$D/y.json"`,
+    `node ${ENG} plan a.json; D=${SCRATCH}; printf '%s\\n' "$D"; cp x "$D/y.json"`,
+    `node ${ENG} plan a.json; D=${SCRATCH}; printf -v N '%03d' 7; cp x "$D/y.json"`,
+    `node ${ENG} plan a.json; D=${SCRATCH}; mapfile -t L < q; cp x "$D/y.json"`,
+    `node ${ENG} plan a.json; D=${SCRATCH}; read -r -p 'name' L < q; cp x "$D/y.json"`,
+    `P=${STORE_PLANS}; P=/tmp; cp x "$P/y.json"`,
+    `P=${STORE_PLANS}; if false; then :; fi; P=/tmp; cp x "$P/y.json"`,
+    `P=${STORE_PLANS}; while false; do :; done; P=/tmp; cp x "$P/y.json"`,
+    // a plain for is taken as run (a list that is empty is the accepted residual, as before 1.11.55)
+    `P=${STORE_PLANS}; for a in x; do P=/tmp; :; done; cp x "$P/y.json"`,
+    `P=${STORE_PLANS}; case a in b) :;; esac; P=/tmp; cp x "$P/y.json"`,
+    'P=/tmp; eval "P=$HOME/q"; source ./env.sh; cp x "$P/y.json"',
+  ]) assert.equal(next(sh(c)).kind, 'allow', `${c}: ${next(sh(c)).why}`);
+});

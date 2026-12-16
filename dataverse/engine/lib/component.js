@@ -3081,7 +3081,8 @@ async function applyComponent(plan, deps, { id, file, fs }) {
         }
         const res = dv.create(set, body, { solution: plan.solution.uniquename });
         rid = String(res[SETS[set].id] || '').toLowerCase();
-        if (!rid) throw new Error('the new component id did not come back');
+        // Answered, so the part exists: what is left is the read-back's, never "failed" (1.11.55 C1 review F3).
+        if (!rid) { wrote = true; throw new Error('its new id did not come back, so find it by its name'); }
         row.id = rid;
       } else if (plan.mode === 'delete') {
         dv.remove(set, rid, etag);
@@ -3244,7 +3245,9 @@ async function planComponentRevert(dv, entry, ctx) {
   if (!entry || entry.mode !== 'component') throw new PlanRefused(['that plan is not an app component change'], 'nothing_to_undo');
   if (!['applied', 'applied with problems'].includes(entry.outcome)) throw new PlanRefused([`that change's outcome is "${entry.outcome}"; there is nothing to undo`], 'nothing_to_undo');
   const row = (entry.rows || [])[0];
-  if (!row || !row.after && entry.action !== 'delete' || !/^(written|read-back mismatch)/.test(String(row.outcome))) {
+  // Sent and answered, but never read back: refused, and never called "did not land" (1.11.55, as kind appuser).
+  if (row && /^read-back failed/.test(String(row.outcome))) throw new PlanRefused([`that change went through but could not be read back when it was made, so nothing is undone from it (${row.outcome}). Read the app part, then change it back with a new job.`], 'nothing_to_undo');
+  if (!row || !row.after && entry.action !== 'delete' ||!/^(written|read-back mismatch)/.test(String(row.outcome))) {
     throw new PlanRefused([`that change did not land (${row ? row.outcome : 'no row'}); there is nothing to undo`], 'nothing_to_undo');
   }
   // A log entry is data, and a forged or damaged one must be refused cleanly, never crash (round 4): the set,

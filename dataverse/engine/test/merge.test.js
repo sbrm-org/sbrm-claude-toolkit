@@ -478,7 +478,7 @@ test('undo from a forged log entry: another table, a non-merge child or a system
     ['another table', (e) => { e.table = 'sbrm_dataversewriteaccesses'; }, /not a table merges run on/],
     // A real child still on the kept record, but re-bound through a different lookup than the merge moved.
     ['a child through a made-up relationship', (e) => { const inv = Object.values(e.rows[0].inventory)[0]; inv.nav = 'ownerid_account'; }, /is not a merge child/],
-    ['a system field to restore', (e) => { e.rows[0].content.ownerid = e.rows[0].keep_before.ownerid || null; }, /ownerid is not a field an undo restores/],
+    ['a system field to restore', (e) => { e.rows[0].content.ownerid = e.rows[0].keep_before.ownerid = e.rows[0].keep_before.ownerid || null; }, /ownerid is not a field an undo restores/],
   ]) {
     const dv = fakeDv();
     const mergeId = await merged(dv);
@@ -496,4 +496,134 @@ test('an undo whose log entry names another environment than it was read from is
   const r = await go(['revert', mergeId, 'donorapp'], deps(dv));
   assert.equal(r.code, 1);
   assert.match(r.out, /says it ran in "hgs" but was found in "donorapp"/);
+});
+
+// ---- 1.11.55 (the 12/15/26 pool) ----
+
+const entryIn = (dv, planId) => JSON.parse(/```json\n([\s\S]*?)\n```/.exec(Object.values(dv.data[LOG]).find((x) => x.sbrm_planid === planId).sbrm_entry)[1]);
+
+// Pool #Ljg7PvQG57wp5cCF (1): a merge entry over the 1 MB row lost the filled fields and their old values, and planning its
+// undo crashed on them.
+test('undo: a merge whose log entry was trimmed to fit its row keeps what the undo needs, and is undone in full', async () => {
+  const dv = fakeDv();
+  // under the plan's own 900,000 limit, over the row's once each backtick is escaped: the duplicate's full copy is what is too big
+  dv.touch('accounts', IDS.acme2, { address1_composite: 'x'.repeat(700000) + '`'.repeat(60000) });
+  const mergeId = await merged(dv);
+  assert.equal(entryIn(dv, mergeId).log_trimmed, 'bodies');
+  const u = await go(['revert', mergeId, 'donorapp'], deps(dv));
+  assert.equal(u.code, 0, u.out);
+  const r = await go(['apply', u.run.planId], deps(dv));
+  assert.equal(r.code, 0, r.out);
+  assert.equal(dv.data.accounts[IDS.acme].telephone1, null);
+  assert.equal(dv.data.accounts[IDS.acme].description, 'Long-time foundation donor.');
+  assert.equal(dv.data.msnfp_transactions[IDS.t1]._msnfp_customerid_value, IDS.acme2);
+});
+
+test('undo: a merge entry that kept less than the undo needs is refused in plain words, never a crash', async () => {
+  const cases = {
+    'no filled fields (trimmed before 1.11.55)': (e) => { delete e.rows[0].content; delete e.rows[0].keep_before; e.log_trimmed = 'bodies'; },
+    'no old values': (e) => { delete e.rows[0].keep_before; },
+    'no moved records': (e) => { delete e.rows[0].inventory; },
+    'no list of moved ids': (e) => { for (const c of Object.values(e.rows[0].inventory)) delete c.ids; },
+    'a moved-records group whose ids are gone': (e) => { delete e.rows[0].children; Object.values(e.rows[0].inventory)[0].ids = []; },
+    'a whole group of moved records gone': (e) => { e.rows[0].inventory = {}; },
+    'one moved id gone': (e) => { e.rows[0].children += 1; },
+    'moved records as a list': (e) => { delete e.rows[0].children; e.rows[0].inventory = []; },
+    'a moved-records group that is empty': (e) => { e.rows[0].inventory = { gifts: {} }; },
+    'a moved-records group that is null': (e) => { e.rows[0].inventory = { gifts: null }; },
+    'a moved id that is not text': (e) => { delete e.rows[0].children; Object.values(e.rows[0].inventory)[0].ids = [null]; },
+    'a moved-records group without its table': (e) => { delete Object.values(e.rows[0].inventory)[0].set; },
+    'a moved-records group without its column': (e) => { delete Object.values(e.rows[0].inventory)[0].attr; },
+    'old values as a list': (e) => { e.rows[0].content = {}; e.rows[0].keep_before = []; },
+    'no id of the kept record': (e) => { delete e.rows[0].keep_id; },
+    'filled fields as a list': (e) => { e.rows[0].content = ['x']; },
+    'no filled fields, though every merge stamps the description': (e) => { e.rows[0].content = {}; },
+    'a stamp that is blank': (e) => { e.rows[0].content.description = ' '; },
+    'one old value missing': (e) => { delete e.rows[0].keep_before.description; },
+    'every old value missing': (e) => { e.rows[0].keep_before = {}; },
+    'no id of the duplicate': (e) => { delete e.rows[0].id; },
+    'an empty row': (e) => { e.rows = [null]; },
+    'ids and outcomes only': (e) => { e.log_trimmed = 'rows'; e.rows = e.rows.map(({ name, id, outcome }) => ({ name, id, outcome })); },
+    'counts only': (e) => { e.log_trimmed = 'all'; e.rows = []; },
+    'no rows at all': (e) => { delete e.rows; },
+  };
+  for (const [label, edit] of Object.entries(cases)) {
+    const dv = fakeDv();
+    const mergeId = await merged(dv);
+    forgeEntry(dv, mergeId, edit);
+    const u = await go(['revert', mergeId, 'donorapp'], deps(dv));
+    assert.equal(u.code, 1, label);
+    assert.match(u.out, /REFUSED: the plan/, `${label}: ${u.out}`);
+    assert.match(u.out, /local log on the computer that applied it/, `${label}: ${u.out}`);
+  }
+});
+
+// Pool #LRF2H7gr6CF7pPqF (2): the prompt was built from the PLAN's pairs, so what had changed since showed as undone AND left out.
+test('undo: the prompt lists only the steps that will run', async () => {
+  const dv = fakeDv();
+  const Z2 = '0a0a0a0a-0000-0000-0000-00000000c0d1';
+  dv.data.accounts[Z2] = { ...dv.data.accounts[IDS.zeta], accountid: Z2, name: 'Zeta Corp.', telephone1: '805-555-0199' };
+  const { run } = await planned(dv, [ACME, { keep: { id: IDS.zeta, name: 'Zeta Corp' }, duplicate: { id: Z2, name: 'Zeta Corp.' }, fill_blank: ['telephone1'] }]);
+  assert.equal((await go(['apply', run.planId], deps(dv))).code, 0);
+  const u = await go(['revert', run.planId], deps(dv));
+  assert.match(u.out, /Undo 2 merges/);
+  dv.touch('msnfp_transactions', IDS.t2, { _msnfp_customerid_value: IDS.zeta }); // one gift moved on purpose
+  dv.touch('accounts', IDS.acme, { telephone1: '805-555-7777' });               // the kept record edited
+  dv.touch('accounts', Z2, { _masterid_value: IDS.jane });                      // the whole second pair is left alone
+  let text = null;
+  await go(['apply', u.run.planId], deps(dv, { confirm: (x) => { text = x.summaryText; return { approved: false }; } }));
+  assert.match(text, /^Undo 1 merge in the Donor App/);
+  assert.match(text, /moves back 1 transaction\n/);
+  assert.doesNotMatch(text, /on Acme Foundation: |back out of Zeta/, text);
+  assert.match(text, /Left out:[\s\S]*Transaction: moved since the plan[\s\S]*Acme Foundation: edited since the plan[\s\S]*Zeta Corp\.: it was merged into another record/, text);
+});
+
+test('undo: a duplicate put back by hand since the plan is not said to be reactivated', async () => {
+  const dv = fakeDv();
+  const mergeId = await merged(dv);
+  const u = await go(['revert', mergeId], deps(dv));
+  dv.touch('accounts', IDS.acme2, { statecode: 0, merged: false, _masterid_value: null });
+  let text = null;
+  const r = await go(['apply', u.run.planId], deps(dv, { confirm: (x) => { text = x.summaryText; return { approved: true }; } }));
+  assert.equal(r.code, 0, r.out);
+  assert.doesNotMatch(text, /\n {4}reactivates it/);
+  assert.match(text, /moves back 2 transactions/);
+  assert.equal(dv.data.msnfp_transactions[IDS.t1]._msnfp_customerid_value, IDS.acme2);
+});
+
+// Pool #Lq8M29X4vvvgM79c: the duplicate is read again just before the first gift of its pair is moved.
+test('undo: a duplicate made inactive (or merged, or unreadable) after the check gets nothing moved onto it', async () => {
+  const INACTIVE = { statecode: 1 };
+  const cases = [
+    ['made inactive after it was put back', 'put back', INACTIVE, /is not active now/],
+    ['merged into another record after it was put back', 'put back', { merged: true, _masterid_value: IDS.zeta }, /is not active now/],
+    ['unreadable after it was put back', 'put back', null, /could not be read again/],
+    ['already active at plan, made inactive while the prompt was open', 'prompt', INACTIVE, /is not active now/],
+  ];
+  for (const [label, when, change, why] of cases) {
+    const dv = fakeDv();
+    const mergeId = await merged(dv);
+    if (when === 'prompt') dv.touch('accounts', IDS.acme2, { statecode: 0, merged: false, _masterid_value: null });
+    const u = await go(['revert', mergeId], deps(dv));
+    assert.equal(u.code, 0, u.out);
+    const update = dv.update.bind(dv);
+    const get = dv.get.bind(dv);
+    let put = false; // the duplicate was put back
+    let down = false;
+    dv.update = (...a) => { const x = update(...a); if (a[1] === IDS.acme2) put = true; return x; };
+    dv.get = (p, o) => {
+      const mine = p.startsWith(`accounts(${IDS.acme2})`);
+      if (down && mine) throw new Error('getaddrinfo ENOTFOUND');
+      const x = get(p, o);
+      if (put && mine) { put = false; if (change) dv.touch('accounts', IDS.acme2, change); else down = true; } // right after its read-back
+      return x;
+    };
+    const r = await go(['apply', u.run.planId], deps(dv, { confirm: () => { if (when === 'prompt') dv.touch('accounts', IDS.acme2, change); return { approved: true }; } }));
+    assert.equal(r.code, 1, label);
+    assert.equal(dv.data.msnfp_transactions[IDS.t1]._msnfp_customerid_value, IDS.acme, `${label}: the gift stays`);
+    assert.equal(dv.data.accounts[IDS.acme].telephone1, '805-555-0100', `${label}: the kept record is not changed`);
+    const rows = entryIn(dv, u.run.planId).rows.filter((x) => x.step !== 'reactivate');
+    assert.deepEqual(rows.map((x) => x.step), ['child', 'child', 'restore'], label);
+    for (const x of rows) { assert.match(x.outcome, /^not attempted: Acme Foundation, Inc\. /, label); assert.match(x.outcome, why, label); }
+  }
 });

@@ -257,7 +257,7 @@ test('apply: a failed privilege add leaves the role logged with what it holds, s
   const { res } = await applied(plan, dv);
   assert.equal(res.outcome, 'applied with problems');
   const row = res.entry.rows[0];
-  assert.match(row.outcome, /^failed: Privilege add failed/);
+  assert.match(row.outcome, /^part-way: the role was made, but .*Privilege add failed/); // 1.11.55
   assert.equal(row.after.role_id, roleNamed(dv, NAME).roleid);
   assert.deepEqual(row.after.privileges.map((p) => p.name).sort(), [...BASELINE].sort());
   const undo = await S.planSecurityRoleRevert(dv, JSON.parse(JSON.stringify(res.entry)), ctx());
@@ -456,7 +456,7 @@ test('review F12: a create whose response is lost after it committed is found by
   dv.createRole = (...a) => { realCreate(...a); throw new DataverseError('The operation timed out', { code: 'timeout' }); };
   const { res } = await applied(plan, dv);
   const row = res.entry.rows[0];
-  assert.match(row.outcome, /^failed: The operation timed out/);
+  assert.match(row.outcome, /^part-way: the role was made, but .*The operation timed out/); // 1.11.55
   assert.equal(row.id, roleNamed(dv, NAME).roleid);
   assert.equal(row.after.role_id, row.id);
   const undo = await S.planSecurityRoleRevert(dv, entryFrom(res), ctx());
@@ -502,4 +502,83 @@ test('a new role or a delete that went through but could not be read back is nev
   readsFailAfter(dv, 'deleteRole');
   ({ res } = await applied(undo, dv));
   assert.match(res.entry.rows[0].outcome, READ_BACK_FAILED, 'delete');
+});
+
+// ---- 1.11.55 (the 12/15/26 pool) ----
+
+// Pool #Ljg7PvQG57wp5cCF (3).
+test('a new role whose first privilege read fails is logged as made without its privileges, never as failed, and can be undone', async () => {
+  const dv = dvAs();
+  const plan = await S.planSecurityRole(dv, valid(job()), ctx());
+  const create = dv.createRole;
+  const get = dv.get.bind(dv);
+  let fail = false;
+  dv.createRole = (...a) => { const r = create(...a); fail = true; return r; };
+  dv.get = (...a) => { if (fail) { fail = false; throw new Error('getaddrinfo ENOTFOUND'); } return get(...a); };
+  const { res } = await applied(plan, dv);
+  assert.equal(res.outcome, 'applied with problems');
+  const row = res.entry.rows[0];
+  assert.match(row.outcome, /^part-way: the role was made, but .*getaddrinfo ENOTFOUND/);
+  assert.equal(row.id, roleNamed(dv, NAME).roleid);
+  const undo = await S.planSecurityRoleRevert(dv, entryFrom(res), ctx());
+  assert.equal(undo.action, 'delete');
+});
+
+test('a role deletion that could not be read back is not logged as still there', async () => {
+  const { readsFailAfter } = require('./reads_fail_after');
+  const dv = dvAs();
+  const made = await applied(await S.planSecurityRole(dv, valid(job()), ctx()), dv);
+  const undo = await S.planSecurityRoleRevert(dv, entryFrom(made.res), ctx());
+  readsFailAfter(dv, 'deleteRole');
+  const { res } = await applied(undo, dv);
+  assert.equal(res.entry.rows[0].changes[0].new_text, 'not known: it could not be read back');
+  // a delete that did not take still reads "still there"
+  const dv2 = dvAs();
+  const made2 = await applied(await S.planSecurityRole(dv2, valid(job()), ctx()), dv2);
+  const undo2 = await S.planSecurityRoleRevert(dv2, entryFrom(made2.res), ctx());
+  dv2.deleteRole = () => ({});
+  const r2 = await applied(undo2, dv2);
+  assert.equal(r2.res.entry.rows[0].changes[0].new_text, 'still there');
+});
+
+// 1.11.55 C1 review F5: the create was answered, so "failed" and "not made" are never said when the role cannot be found by name.
+test('a new role answered without its id and not found by name is logged as made but unread, and its undo says so', async () => {
+  for (const mode of ['the name read fails', 'the name finds nothing']) {
+    const dv = dvAs();
+    const plan = await S.planSecurityRole(dv, valid(job()), ctx());
+    const create = dv.createRole;
+    const get = dv.get.bind(dv);
+    let made = false;
+    dv.createRole = (...a) => { create(...a); made = true; return {}; };
+    dv.get = (...a) => { if (!made) return get(...a); if (mode === 'the name finds nothing') return { value: [] }; throw new Error('getaddrinfo ENOTFOUND'); };
+    const { res } = await applied(plan, dv);
+    dv.get = get;
+    assert.equal(res.outcome, 'applied with problems', mode);
+    const row = res.entry.rows[0];
+    assert.match(row.outcome, /^read-back failed: the role was made, but its new id did not come back/, mode);
+    assert.equal(row.changes[0].new_text, 'not known: it could not be read back', mode);
+    await assert.rejects(S.planSecurityRoleRevert(dv, entryFrom(res), ctx()), (e) => /went through but could not be read back/.test(e.message) && !/did not make a role/.test(e.message), mode);
+  }
+  // refused by Dataverse because someone else made that role in between: theirs is never taken for ours (review round 4 F3)
+  {
+    const { DataverseError } = require('../lib/cli');
+    const dv = dvAs();
+    const plan = await S.planSecurityRole(dv, valid(job()), ctx());
+    const create = dv.createRole;
+    dv.createRole = (...a) => { create(...a); throw new DataverseError('POST roles: a role with that name already exists', { code: '0x80042f09' }); };
+    const { res } = await applied(plan, dv);
+    const row = res.entry.rows[0];
+    assert.match(row.outcome, /^failed: .*already exists/);
+    assert.equal(row.id, null);
+    assert.equal(row.changes[0].new_text, 'not made');
+    await assert.rejects(S.planSecurityRoleRevert(dv, entryFrom(res), ctx()), /did not make a role/);
+  }
+  // a create Dataverse refused is still "failed" and "not made"
+  const dv = dvAs();
+  const plan = await S.planSecurityRole(dv, valid(job()), ctx());
+  dv.createRole = () => { throw new Error('refused'); };
+  const { res } = await applied(plan, dv);
+  assert.match(res.entry.rows[0].outcome, /^failed: refused/);
+  assert.equal(res.entry.rows[0].changes[0].new_text, 'not made');
+  await assert.rejects(S.planSecurityRoleRevert(dv, entryFrom(res), ctx()), /did not make a role/);
 });

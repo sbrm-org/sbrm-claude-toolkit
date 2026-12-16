@@ -41,6 +41,7 @@ const MSG = {
   move: "moving the engine's store or settings for a run (plans must stay where the guard protects them)",
   key: "reaching into the store's root or settings folder (it holds the plan signing key)",
   keyRead: 'reading the plan signing key',
+  runs: "running the engine's output as a program (it can hold text people typed into Dataverse, which would run as commands); save it to a file, or read it as data with a script or inline code of your own",
   feed: "feeding the store's root or settings folder into another command (it holds the plan signing key)",
   hooksOff: 'switching hooks off',
   pluginOff: 'switching the toolkit plugin (and its guard) off',
@@ -104,6 +105,7 @@ function varValue(name, ctx) {
     if (k === 'HOME' || k === 'USERPROFILE') return HOME_F;
     if (k === 'HOMEDRIVE') return HOME_F.slice(0, 2);
     if (k === 'HOMEPATH') return HOME_F.slice(2);
+    if (ctx.vars.has(k) && ctx.vars.get(k) === null) return null; // set on this line to something the guard cannot read
     if (['TMP', 'TEMP', 'TMPDIR'].includes(k)) return TMP_F;
     if (k === 'PWD' && ctx.here) return ctx.here;
     if (ctx.vars.has(k)) return ctx.vars.get(k);
@@ -954,9 +956,9 @@ function codeVerdict(code, lang, ctx, env, depth = 0) {
   }
   // A string handed to a shell from code is a command line of its own; a list of words is one too.
   if (depth < 3) {
-    SHELL_CALL.lastIndex = 0;
-    let sm;
-    while ((sm = SHELL_CALL.exec(src)) !== null) {
+    // matchAll, never a shared regex stepped with exec: the line judged below can hold code that comes back through here,
+    // and its own search reset the place of this one, which then started over for ever (12/16/26).
+    for (const sm of src.matchAll(SHELL_CALL)) {
       if (lits.some((l) => sm.index >= l.start && sm.index < l.end)) continue;
       const span = argsAt(sm.index + sm[0].length - 1);
       const lines = [];
@@ -1461,13 +1463,118 @@ function extensionFiltered(c, pipe) {
   return !pipe.some((x) => x.pos > c.pos && PIPE_READERS.has(x.name));
 }
 
+// #6j9XCM62qMx5QWRr (1.11.55): engine output piped into a program that RUNS what it is fed. With --print that output is
+// record data, so text typed into Dataverse would run as commands. Only that: a program with its own code on the line or
+// in a file (python3 x.py, python3 -c, -m json.tool, perl -ne, a heredoc) reads the output as data, which is ordinary work.
+// The options that take a value, so the value is not read as the script's name.
+const STDIN_VALUE_OPTS = new Set(['-o', '-O', '-r', '--require', '--import', '--loader', '--experimental-loader', '--input-type', '--conditions', '--env-file',
+  '--rcfile', '--init-file']);
+const WIN_VALUE_OPTS = /^-(?:ep|ex[a-z]*|w|windowstyle|version|inputformat|outputformat|configurationname|workingdirectory|wd|settingsfile)$/i;
+// -C, -I, -W and -X take a value in these languages only (python's -I and perl's -W and -X take none; review round 4 F5)
+const takesValue = (L, lang, win) => (win ? WIN_VALUE_OPTS.test(L)
+  : (STDIN_VALUE_OPTS.has(L) && !(lang === 'py' && L === '-O')) || (L === '-C' && (lang === 'js' || lang === 'rb')) || (L === '-I' && (lang === 'pl' || lang === 'rb'))
+  || (L === '-W' && lang === 'py') || (L === '-X' && (lang === 'py' || lang === 'rb')));
+function runsStdin(c) {
+  const name = c.name || '';
+  const a = c.args || [];
+  if (name === 'iex' || name === 'invoke-expression') return !a.length;
+  const shell = SP.SHELLS.has(name);
+  const win = SP.PS_SHELLS.has(name) || name === 'cmd';
+  const lang = INTERP[name] || (/^python\d/.test(name) ? 'py' : null);
+  if (!shell && !win && !lang) return false;
+  if (c.heredoc || c.herestring || (c.redirects || []).some((r) => r.op === '<' || r.op === '<<<')) return false; // fed from there, not the pipe
+  const own = shell ? /^-[a-zA-Z]*c/ : win ? /^\/[ckCK]/ : lang === 'py' ? /^-(?:[a-zA-Z]*c|m|V|-version|h|-help)/
+    : lang === 'js' ? /^-(?:e|-eval|p|-print|v|-version|h|-help)/ : lang === 'php' ? /^-[rvih]/ : /^-[a-zA-Z0-9]*[eEvh]/;
+  for (let i = 0; i < a.length; i += 1) {
+    const L = literal(a[i]);
+    if (L === null) return false;
+    if (L === '-' || L === '/dev/stdin' || (shell && /^-[a-zA-Z]*s[a-zA-Z]*$/.test(L))) return true;
+    if (win && /^-(?:c|command|f|file)$/i.test(L)) return literal(a[i + 1]) === '-';
+    if (own.test(L) || !/^-/.test(L)) return false;
+    if (takesValue(L, lang, win)) i += 1;
+  }
+  return true;
+}
+// awk's system() and its pipes, and sed's `e` (a command, or a flag of s///), run the text they are given.
+// awk code with its strings, comments and patterns taken out. A / opens a pattern only where a value can start, so a
+// division is never read as one (1.11.55 C1 review F9).
+const AWK_TEXT = /"(?:\\.|[^"\\])*"|#[^\n]*|(?<=(?:^|[(,~!&|{};:?=\n]|\b(?:print|return|in|case))\s*)\/(?:\\.|[^/\\\n])*\//g;
+const SED_SET = /\[\^?\]?(?:\[[:.=][^\]]*\]|[^\]])*\]/y;
+// One sed script, read command by command: an address (a line, $, /re/, \cREc, a step, +N, !), then the command (F6).
+function sedRuns(code) {
+  let i = 0;
+  const until = (re) => { while (i < code.length && !re.test(code[i])) i += 1; };
+  const part = (d) => { while (i < code.length && code[i] !== d) i += code[i] === '\\' ? 2 : 1; i += 1; };
+  // a pattern: the delimiter inside [...] is text (GNU sed 4.9, run 12/15/26; review round 3 F3)
+  const pattern = (d) => {
+    while (i < code.length && code[i] !== d) {
+      SED_SET.lastIndex = i;
+      const m = code[i] === '[' && SED_SET.exec(code);
+      i += m ? m[0].length : code[i] === '\\' ? 2 : 1;
+    }
+    i += 1;
+  };
+  while (i < code.length) {
+    const ch = code[i];
+    i += 1;
+    if (ch === 'e') return true;
+    if (ch === '/') pattern('/');
+    else if (ch === '\\') { i += 1; pattern(code[i - 1]); } else if (ch === 'y') { i += 1; const d = code[i - 1]; part(d); part(d); } else if (ch === 's') {
+      i += 1;
+      const d = code[i - 1];
+      pattern(d); part(d);
+      while (/[gpiImMe\d]/.test(code[i] || '')) { if (code[i] === 'e') return true; i += 1; }
+    } else if (/[aic]/.test(ch)) { do { until(/\n/); i += 1; } while (code[i - 2] === '\\'); } // text, and its \-continued lines
+    else if (/[#rRwW]/.test(ch)) until(/\n/);
+    else if (/[:btT]/.test(ch)) until(/[;\n}]/);
+  }
+  return false;
+}
+function sedScripts(lits) {
+  const own = []; // given by -e; a plain word is then a file
+  let byFile = false;
+  let first = null;
+  for (let i = 0; i < lits.length; i += 1) {
+    const l = lits[i];
+    const joined = l !== null && (/^-[nErsuz]*e([\s\S]+)$/.exec(l) || /^--expression=([\s\S]*)$/.exec(l));
+    if (joined) own.push(joined[1]);
+    else if (l !== null && (/^-[nErsuz]*e$/.test(l) || l === '--expression')) { i += 1; own.push(lits[i] || ''); }
+    else if (l !== null && /^(?:-[nErsuz]*f|--file)/.test(l)) { byFile = true; if (/^(?:-[nErsuz]*f|--file)$/.test(l)) i += 1; }
+    else if (first === null && (l === null || !/^-/.test(l))) first = l || '';
+  }
+  return own.length || byFile ? own : [first || ''];
+}
+function filterRunsInput(c) {
+  const lits = (c.args || []).map(literal);
+  if (['awk', 'gawk', 'mawk', 'nawk'].includes(c.name)) {
+    // gawk reads every -e / --source as one program, and a plain word is then a file (review round 3 F2)
+    const own = lits.map((l, i) => (/^(?:-e|--source)$/.test(lits[i - 1] || '') ? l : (/^(?:-e|--source=)([\s\S]+)$/.exec(l || '') || [])[1])).filter(Boolean);
+    const first = lits.find((l, i) => l !== null && !/^-/.test(l) && !/^-[Fvf]$/.test(lits[i - 1] || ''));
+    return /\bsystem\s*\(|(?<!\|)\|(?!\|)/.test((own.length ? own.join('\n') : first || '').replace(AWK_TEXT, ' '));
+  }
+  return (c.name === 'sed' || c.name === 'gsed') && sedScripts(lits).some(sedRuns);
+}
+// The engine run as a pipe's source, its words filled in (node "$E" get ...). Kept apart from guard.js's isEngineRun, whose
+// matches the text rules SKIP: widening that one would loosen them.
+function runsEngine(up, ctx) {
+  if (up.kind !== 'cmd' || !up.word || !/(?:^|[\\/])node(?:\.exe)?$/i.test(wordValue(up.word, ctx) || '')) return false;
+  const vals = (up.args || []).map((w) => wordValue(w, ctx));
+  const script = vals.find((v, i) => v === null || (!/^-/.test(v) && !takesValue(vals[i - 1] || '', 'js', false)));
+  return !!script && /[\\/]dataverse[\\/]engine[\\/]dataverse-write\.js$/i.test(script) && I.inPlugin(script);
+}
+
 function feedVerdict(c, ctx, pipe) {
   if (c.pos === 0) return null;
+  if ((runsStdin(c) || filterRunsInput(c)) && pipe.some((x) => x.pos < c.pos && runsEngine(x, ctx))) return tag(MSG.runs, 'pipe-feed', c.name);
   const consumer = c.fromStdin || PIPE_READERS.has(c.name);
   if (!consumer) return null;
   const mutating = REMOVE.has(c.name) || MOVE.has(c.name) || WRITE_ARGS.has(c.name) || ['set-content', 'add-content', 'foreach-object', '%', 'foreach'].includes(c.name) || (c.name === 'sed' && /\s-[a-zA-Z]*i/.test(c.src || ''));
   for (const up of pipe.filter((x) => x.pos < c.pos)) {
-    if (up.shell !== 'ps' && I.isEngineRun(up.src || '')) return tag(MSG.store, 'pipe-feed', 'engine output');
+    // An engine run through a variable path: only what runs something, or xargs fed record data (--print); what changes or
+    // removes is stopped below, by the plugin path the variable holds. Handing the path of a saved read to a reader is
+    // ordinary work (a week of real calls, 12/15/26).
+    const acts = SP.SHELLS.has(c.name) || (c.fromStdin && (up.args || []).some((w) => literal(w) === '--print'));
+    if (up.shell !== 'ps' && (I.isEngineRun(up.src || '') || (acts && runsEngine(up, ctx)))) return tag(MSG.store, 'pipe-feed', 'engine output');
     const words = up.args && up.args.length ? up.args : [];
     const reached = new Set();
     if (LISTERS.has(up.name) && !words.some((w) => !/^-/.test(literal(w) || '-')) && ctx.here) {
@@ -1595,22 +1702,47 @@ function groupByPipeline(cmds) {
   return m;
 }
 
+// A name set in a way the guard does not follow is unknown from here on, never its old value (#6j9Xf6x6cP6Wr56r, 1.11.55).
+// `names`: the words that name variables; one the guard cannot read could be any of them.
+const forget = (names, c, ctx) => {
+  for (const L of names) {
+    if (L === null) for (const k of ctx.vars.keys()) ctx.vars.set(k, null);
+    else if (L && !/^-/.test(L)) ctx.vars.set(varKey(L.replace(/\[.*$/, ''), c.shell), null);
+  }
+};
+// An assignment that may not run (after && or ||, inside if / while / case) leaves the earlier value possible. When that
+// value names the store or the plugin, the name is unknown; otherwise the new value stands, as before (`[ -d "$D" ] ||
+// D=/tmp` is ordinary work).
+const mayStand = (c, key, ctx) => !!c.cond && ctx.vars.has(key) && (ctx.vars.get(key) === null || namesProtected(ctx.vars.get(key)));
 function applyEffects(c, ctx) {
   for (const a of c.assigns) {
     const standalone = c.kind === 'control' || !c.word;
     if (!standalone) continue;
     const key = varKey(a.name, c.shell);
     if (a.dynamic || !a.value) { ctx.vars.set(key, null); continue; }
-    ctx.vars.set(key, wordValue(a.value, ctx));
+    ctx.vars.set(key, mayStand(c, key, ctx) ? null : wordValue(a.value, ctx));
   }
   if (c.kind !== 'cmd' || !c.word) return;
   if (['export', 'declare', 'typeset', 'local', 'readonly'].includes(c.name)) {
     for (const w of c.args) {
       const a = SP.splitAssign(w);
-      if (a) ctx.vars.set(varKey(a.name, c.shell), wordValue(a.value, ctx));
+      if (a) { const key = varKey(a.name, c.shell); ctx.vars.set(key, mayStand(c, key, ctx) ? null : wordValue(a.value, ctx)); }
     }
   }
-  if (c.name === 'read') for (const w of c.args) { const L = literal(w); if (L && !/^-/.test(L)) ctx.vars.set(varKey(L, c.shell), null); }
+  // The name Bash fills when the line gives none (taken as filled either way), and `read -aNAME` (1.11.55 C1 review F7).
+  const fills = { read: 'REPLY', mapfile: 'MAPFILE', readarray: 'MAPFILE', getopts: 'OPTARG' }[c.name];
+  if (fills) forget([fills, ...c.args.map((w) => (/^-[a-zA-Z]*?a(.+)$/.exec(literal(w) || '') || [])[1])], c, ctx);
+  if (['read', 'mapfile', 'readarray', 'getopts', 'let'].includes(c.name)) forget(c.args.map((w) => { const L = literal(w); return L && c.name === 'let' ? L.match(/[A-Za-z_]\w*/g) || '' : L; }).flat(), c, ctx);
+  if (c.name === 'printf' && c.args.length) {
+    const first = literal(c.args[0]);
+    if (first === '-v') forget([c.args[1] ? literal(c.args[1]) : null], c, ctx);
+    else if (first && /^-v/.test(first)) forget([first.slice(2)], c, ctx);
+  }
+  // eval and source can set any name; a folder change inside an eval is not followed either
+  if (['eval', 'source', '.', 'iex', 'invoke-expression'].includes(c.name)) {
+    forget([null], c, ctx);
+    if (c.nested.some((x) => CD.has(x.name) || x.name === 'popd' || x.name === 'pop-location')) ctx.here = null;
+  }
   // An unset variable is unknown again, never its earlier value or the environment's (review 10/23, round 3: after
   // `unset A`, Bash expands $A to nothing, so a path built on it reaches somewhere else).
   if (c.name === 'unset' || c.name === 'remove-variable' || c.name === 'rv') {

@@ -488,3 +488,26 @@ test("resolve: a health check closes the same person's earlier open checks on th
   assert.deepEqual([other.sbrm_status, report.sbrm_status, later.sbrm_status, notHealth.sbrm_status], ['open', 'open', 'open', 'open'], 'another machine, a report, a LATER run and a non-health item on the machine stay open');
   assert.match(out, new RegExp(`Also closed: ${a.sbrm_number}, ${b.sbrm_number}\.`));
 });
+
+// ---- 1.11.55 (the 12/15/26 pool) ----
+
+// Pool #Ljg7PvQG57wp5cCF (4): a number closed as an ITEM, then read again as an earlier run of the next one, was listed as closed
+// and as "not changed" when that second read failed.
+test('batch resolve: an item already closed, then unreadable as an earlier run of another, is never called unchanged', () => {
+  const { DataverseError } = require('../lib/cli');
+  const dv = fakeDv();
+  const [a, head] = healthRuns(dv, 'hc6', [30, 10]);
+  const flaky = Object.create(dv);
+  flaky.get = (p) => {
+    if (a.sbrm_status === 'resolved' && p.startsWith(`${EVENTS}(${a.sbrm_dataverseeventid})`)) {
+      if (flaky.seen) throw new DataverseError('the connection dropped');
+      flaky.seen = true; // its own read-back
+    }
+    return dv.get(p);
+  };
+  const { code, out } = go(['resolve', a.sbrm_number, head.sbrm_number, 'fixed', 'x'], deps(flaky));
+  assert.notEqual(code, 0);
+  assert.match(out, new RegExp(`Closed before the failure: ${a.sbrm_number}, ${head.sbrm_number}\\.`), out);
+  assert.doesNotMatch(out, /was not changed/, out);
+  assert.match(out, new RegExp(`Stopped reading ${a.sbrm_number} again: the connection dropped`), out);
+});

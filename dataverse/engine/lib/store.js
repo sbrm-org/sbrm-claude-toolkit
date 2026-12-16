@@ -151,8 +151,13 @@ function markSpentId(id, fsMod = fs) {
   } catch { /* a marker that cannot be written leaves the old behaviour: the warning below still names the file */ }
   return marked;
 }
+// Only a marker confirmed missing means "not applied" (1.11.55, pool #LJFGChxhxWxWgg98): existsSync answers false for a
+// marker it could not look up too, so a plan whose file was never removed could run a second time.
 function isSpent(id, env) {
-  try { return fs.existsSync(path.join(spentDir(env), id)); } catch { return false; }
+  try { fs.statSync(path.join(spentDir(env), id)); return true; } catch (e) {
+    if (e && e.code === 'ENOENT') return false;
+    throw Object.assign(new Error(`could not check whether plan ${id} was already applied (${(e && (e.code || e.message)) || 'unknown error'}), so it is not used. Try again in a minute; if it says this again, ask Dylan. Nothing was written.`), { code: 'engine_bug' });
+  }
 }
 
 function spendPlanFile(file, fsMod = fs) {
