@@ -332,7 +332,8 @@ function splitAssign(tok) {
   if (!m) return null;
   const rest = p0.v.slice(m[0].length);
   const parts = [...(rest ? [{ t: 'lit', v: rest, q: false }] : []), ...tok.parts.slice(1)];
-  return { name: m[1], value: word(parts, tok.raw.slice(tok.raw.indexOf('=') + 1), tok.start, tok.end) };
+  // `append` (#6j9RmqMqXvjcM6fr, 12/14/26): NAME+=value adds to the old value; loop expansion must see it.
+  return { name: m[1], value: word(parts, tok.raw.slice(tok.raw.indexOf('=') + 1), tok.start, tok.end), append: m[2] === '+=' };
 }
 
 function buildPosix(tokens, src, depth) {
@@ -352,6 +353,7 @@ function buildPosix(tokens, src, depth) {
   };
   const subsOf = (t) => { for (const p of t.parts || []) if (p.t === 'sub' || p.t === 'arr') cur.subs.push(p.src); };
   const finish = () => {
+    if (frames.some((f) => f !== 'for')) cur.cond = true;
     if (cur.words.length || cur.assigns.length || cur.redirects.length || cur.subs.length || cur.control) {
       cur.src = cur.first === null ? '' : src.slice(cur.first, cur.last);
       out.push(cur);
@@ -469,7 +471,11 @@ function buildPosix(tokens, src, depth) {
       continue;
     }
     if (mode === 'forHeader') {
-      if (L === 'do') { finish(); mode = null; }
+      if (L === 'do') { finish(); mode = null; continue; }
+      // The loop's word list (#6j9RmqMqXvjcM6fr, 12/14/26): kept as tokens after `in`, so the guard can check the body
+      // once per word. No `in` (`for x; do`, the arguments) or an arithmetic loop leaves `forList` unset.
+      if (!cur.forList && L === 'in') { cur.forList = []; continue; }
+      if (cur.forList) cur.forList.push(t);
       continue;
     }
     if (!cur.words.length) {
@@ -478,7 +484,7 @@ function buildPosix(tokens, src, depth) {
         else if (L === 'fi' || L === 'done' || L === '}') frames.pop();
         continue;
       }
-      if (!cur.assigns.length && (L === 'for' || L === 'select')) { mode = 'forVar'; frames.push(cur.cond ? `${L} (may not run)` : L); continue; }
+      if (!cur.assigns.length && (L === 'for' || L === 'select')) { mode = 'forVar'; cur.loopKeyword = L; frames.push(cur.cond ? `${L} (may not run)` : L); continue; }
       if (!cur.assigns.length && L === 'case') { caseDepth += 1; mode = 'caseHead'; frames.push('case'); continue; }
       if (!cur.assigns.length && L === '[[') { mode = 'dbl'; touch(t); continue; }
       if (!cur.assigns.length && L === 'function') { k += 1; continue; }
