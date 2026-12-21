@@ -575,7 +575,7 @@ test('undo: the prompt lists only the steps that will run', async () => {
   assert.match(text, /^Undo 1 merge in the Donor App/);
   assert.match(text, /moves back 1 transaction\n/);
   assert.doesNotMatch(text, /on Acme Foundation: |back out of Zeta/, text);
-  assert.match(text, /Left out:[\s\S]*Transaction: moved since the plan[\s\S]*Acme Foundation: edited since the plan[\s\S]*Zeta Corp\.: it was merged into another record/, text);
+  for (const re of [/Transaction: moved since the plan/, /Acme Foundation: edited since the plan/, /Zeta Corp\.: it was merged into another record/]) assert.match(text.split('Left out:')[1], re, text);
 });
 
 test('undo: a duplicate put back by hand since the plan is not said to be reactivated', async () => {
@@ -625,5 +625,252 @@ test('undo: a duplicate made inactive (or merged, or unreadable) after the check
     const rows = entryIn(dv, u.run.planId).rows.filter((x) => x.step !== 'reactivate');
     assert.deepEqual(rows.map((x) => x.step), ['child', 'child', 'restore'], label);
     for (const x of rows) { assert.match(x.outcome, /^not attempted: Acme Foundation, Inc\. /, label); assert.match(x.outcome, why, label); }
+  }
+});
+
+// ---- 1.11.56 (the 12/16/26 pool) ----
+
+// Pool #L7vQmRwq7j8qppx8: two duplicates merged into ONE record; each merge was planned against the live record alone and both
+// restores used one version stamp, so both stamps stayed in the description.
+const ZETA = { keep: { id: IDS.acme, name: 'Acme Foundation' }, duplicate: { id: IDS.zeta, name: 'Zeta Corp' }, name_override: 'old trade name' };
+async function mergedTwo(dv, pairs = [ACME, ZETA]) {
+  const { run } = await planned(dv, pairs);
+  const r = await go(['apply', run.planId], deps(dv));
+  assert.equal(r.code, 0, r.out);
+  return run.planId;
+}
+
+test('undo of two duplicates merged into one record: newest first, both stamps go, the filled field goes back', async () => {
+  const dv = fakeDv();
+  const id = await mergedTwo(dv);
+  const u = await go(['revert', id], deps(dv));
+  assert.equal(u.code, 0, u.out);
+  assert.doesNotMatch(u.out, /edited since the merge/);
+  const plan = JSON.parse(fs.readFileSync(path.join(process.env.SBRM_DV_HOME, 'plans', `${u.run.planId}.json`), 'utf8'));
+  assert.deepEqual(plan.pairs.map((p) => p.duplicate_id), [IDS.zeta, IDS.acme2], 'the last merge is undone first');
+  const r = await go(['apply', u.run.planId], deps(dv));
+  assert.equal(r.code, 0, r.out);
+  const keep = dv.data.accounts[IDS.acme];
+  assert.equal(keep.description, 'Long-time foundation donor.');
+  assert.equal(keep.telephone1, null);
+  for (const d of [IDS.acme2, IDS.zeta]) assert.equal(dv.data.accounts[d].statecode, 0);
+});
+
+test('undo of two merges into one record: a later edit of the description leaves both stamps, and says so for each', async () => {
+  const dv = fakeDv();
+  const id = await mergedTwo(dv);
+  const edited = `${dv.data.accounts[IDS.acme].description}\nCalled 12/1.`;
+  dv.touch('accounts', IDS.acme, { description: edited });
+  const u = await go(['revert', id], deps(dv));
+  assert.equal((u.out.match(/leaves Description as is \(edited since the merge\)/g) || []).length, 2, u.out);
+  const r = await go(['apply', u.run.planId], deps(dv));
+  assert.equal(r.code, 0, r.out);
+  assert.equal(dv.data.accounts[IDS.acme].description, edited);
+  assert.equal(dv.data.accounts[IDS.acme].telephone1, null, 'the field nobody edited still goes back');
+});
+
+test('undo of two merges into one record: an edit after the undo was planned leaves both restores out', async () => {
+  const dv = fakeDv();
+  const id = await mergedTwo(dv);
+  const u = await go(['revert', id], deps(dv));
+  dv.touch('accounts', IDS.acme, { description: 'rewritten' });
+  let text = null;
+  const r = await go(['apply', u.run.planId], deps(dv, { confirm: (x) => { text = x.summaryText; return { approved: true }; } }));
+  assert.equal(r.code, 0, r.out);
+  assert.equal((text.match(/edited since the plan/g) || []).length, 2, text);
+  assert.equal(dv.data.accounts[IDS.acme].description, 'rewritten');
+});
+
+test('undo of two merges into one record: an edit between the two restores stops the second, never overwritten', async () => {
+  let restores = 0;
+  const dv = fakeDv({ afterWrite: (d, set, id) => {
+    if (id !== IDS.acme) return;
+    restores += 1;
+    if (restores === 1) d.late = true;
+  } });
+  const id = await mergedTwo(dv);
+  const u = await go(['revert', id], deps(dv));
+  const get = dv.get.bind(dv);
+  // the first restore's own read-back, then someone edits, then the second restore looks again
+  let reads = 0;
+  dv.get = (p, o) => {
+    if (dv.late && p.startsWith(`accounts(${IDS.acme})`)) { reads += 1; if (reads === 2) dv.touch('accounts', IDS.acme, { description: 'edited in between' }); }
+    return get(p, o);
+  };
+  const r = await go(['apply', u.run.planId], deps(dv));
+  assert.equal(r.code, 1);
+  assert.equal(restores, 1, 'the second restore was never sent');
+  assert.equal(dv.data.accounts[IDS.acme].description, 'edited in between');
+  const row = Object.values(dv.data[LOG]).find((x) => x.sbrm_planid === u.run.planId);
+  assert.match(row.sbrm_entry, /not attempted: .*edited/);
+});
+
+test('undo of two merges into one record: when the kept record cannot be read between the restores, the second is not sent', async () => {
+  const dv = fakeDv();
+  const id = await mergedTwo(dv);
+  const u = await go(['revert', id], deps(dv));
+  const get = dv.get.bind(dv);
+  const update = dv.update.bind(dv);
+  let sent = 0;
+  let reads = 0;
+  dv.update = (set, rid, ...a) => { const x = update(set, rid, ...a); if (rid === IDS.acme) sent += 1; return x; };
+  dv.get = (p, o) => { if (sent === 1 && p.startsWith(`accounts(${IDS.acme})`)) { reads += 1; if (reads === 2) throw new Error('getaddrinfo ENOTFOUND'); } return get(p, o); };
+  const r = await go(['apply', u.run.planId], deps(dv));
+  assert.equal(r.code, 1);
+  assert.equal(sent, 1);
+  const row = Object.values(dv.data[LOG]).find((x) => x.sbrm_planid === u.run.planId);
+  assert.match(row.sbrm_entry, /not attempted: .*could not be read again.*ENOTFOUND/);
+});
+
+// Review round 1 F1: the earlier merge's own text, put back by a person, is an edit like any other.
+const stampOf = (dv, id, dup) => JSON.parse(/```json\n([\s\S]*?)\n```/.exec(Object.values(dv.data[LOG]).find((x) => x.sbrm_planid === id).sbrm_entry)[1]).rows.find((r) => r.id === dup).content.description;
+test('undo of two merges into one record: the text the first merge left, put back by hand, is never overwritten', async () => {
+  for (const when of ['before the plan', 'after the plan', 'on the prompt']) {
+    const dv = fakeDv();
+    const id = await mergedTwo(dv);
+    const byHand = stampOf(dv, id, IDS.acme2);
+    const edit = () => dv.touch('accounts', IDS.acme, { description: byHand });
+    if (when === 'before the plan') edit();
+    const u = await go(['revert', id], deps(dv));
+    if (when === 'before the plan') assert.equal((u.out.match(/leaves Description as is \(edited since the merge\)/g) || []).length, 2, u.out);
+    if (when === 'after the plan') edit();
+    await go(['apply', u.run.planId], deps(dv, { confirm: () => { if (when === 'on the prompt') edit(); return { approved: true }; } }));
+    assert.equal(dv.data.accounts[IDS.acme].description, byHand, when);
+  }
+});
+
+test('undo of two merges into one record: the newest already undone by us leaves the earlier one undoable', async () => {
+  const dv = fakeDv();
+  const id = await mergedTwo(dv);
+  const left = stampOf(dv, id, IDS.acme2);
+  // the newest undo put the fields back and the duplicate is active, but one of its moved records is still to go back
+  const row = Object.values(dv.data[LOG]).find((x) => x.sbrm_planid === id);
+  assert.ok(row);
+  dv.touch('accounts', IDS.zeta, { statecode: 0, merged: false, _masterid_value: null });
+  dv.touch('accounts', IDS.acme, { description: left });
+  const u = await go(['revert', id], deps(dv));
+  assert.equal(u.code, 0, u.out);
+  const r = await go(['apply', u.run.planId], deps(dv));
+  assert.equal(r.code, 0, r.out);
+  assert.equal(dv.data.accounts[IDS.acme].description, 'Long-time foundation donor.');
+});
+
+test('undo of two merges into one record: when the newest duplicate is left out at apply, the earlier restore is too', async () => {
+  const dv = fakeDv();
+  const id = await mergedTwo(dv);
+  const byHand = stampOf(dv, id, IDS.acme2);
+  const u = await go(['revert', id], deps(dv));
+  dv.touch('accounts', IDS.zeta, { _masterid_value: IDS.jane });
+  dv.touch('accounts', IDS.acme, { description: byHand });
+  await go(['apply', u.run.planId], deps(dv));
+  assert.equal(dv.data.accounts[IDS.acme].description, byHand);
+});
+
+test('undo of two merges into one record: the newest duplicate merged elsewhere at plan leaves the text alone', async () => {
+  for (const logged of ['written', 'read-back failed: the merge went through but could not be read back']) {
+  const dv = fakeDv();
+  const id = await mergedTwo(dv);
+  const byHand = stampOf(dv, id, IDS.acme2);
+  damageEntry(dv, id, (r) => { r.outcome = logged; }, IDS.zeta);
+  dv.touch('accounts', IDS.zeta, { _masterid_value: IDS.jane });
+  dv.touch('accounts', IDS.acme, { description: byHand });
+  const u = await go(['revert', id], deps(dv));
+  assert.equal(u.code, 0, u.out);
+  await go(['apply', u.run.planId], deps(dv));
+  assert.equal(dv.data.accounts[IDS.acme].description, byHand, logged);
+  }
+});
+
+// Review round 3 F2 (12/21/26): a later merge refused as damaged may still have written; what it wrote stays protected.
+test('undo of two merges into one record: the newest refused as damaged still leaves the text put back by hand alone', async () => {
+  const damage = {
+    'one record named twice': (r) => { delete r.children; r.inventory = { gifts: { set: 'msnfp_transactions', attr: 'msnfp_customerid', label: 'Transactions', ids: [IDS.t1, IDS.t1] } }; },
+    'its old values lost': (r) => { delete r.keep_before; },
+    'its filled fields lost': (r) => { delete r.content; },
+  };
+  for (const [label, change] of Object.entries(damage)) {
+    const dv = fakeDv();
+    const id = await mergedTwo(dv);
+    const byHand = stampOf(dv, id, IDS.acme2);
+    damageEntry(dv, id, change, IDS.zeta);
+    dv.touch('accounts', IDS.acme, { description: byHand });
+    const u = await go(['revert', id], deps(dv));
+    assert.equal(u.code, 0, `${label}: ${u.out}`);
+    assert.match(u.out, /its log entry does not keep the filled fields/, label);
+    assert.match(u.out, /leaves (Main Phone, )?Description as is \(edited since the merge\)/, label);
+    // With its filled fields lost it may have written any of them, so every field is left; else only the ones it names.
+    assert.equal(/leaves Main Phone, Description as is/.test(u.out), label === 'its filled fields lost', label);
+    await go(['apply', u.run.planId], deps(dv));
+    assert.equal(dv.data.accounts[IDS.acme].description, byHand, label);
+  }
+});
+
+test('undo of two merges into one record: the first restore refused in flight stops the second, whatever the record holds', async () => {
+  const dv = fakeDv();
+  const id = await mergedTwo(dv);
+  const byHand = stampOf(dv, id, IDS.acme2);
+  const u = await go(['revert', id], deps(dv));
+  const update = dv.update.bind(dv);
+  let tries = 0;
+  dv.update = (set, rid, ...a) => { if (rid === IDS.acme) { tries += 1; if (tries === 1) dv.touch('accounts', IDS.acme, { description: byHand }); } return update(set, rid, ...a); };
+  const r = await go(['apply', u.run.planId], deps(dv));
+  assert.equal(r.code, 1);
+  assert.equal(tries, 1);
+  assert.equal(dv.data.accounts[IDS.acme].description, byHand);
+});
+
+// Review round 1 F2.
+test('undo of two merges into one record: no version stamp on the second look = the second restore is not sent', async () => {
+  const dv = fakeDv();
+  const id = await mergedTwo(dv);
+  const u = await go(['revert', id], deps(dv));
+  const get = dv.get.bind(dv);
+  const update = dv.update.bind(dv);
+  let sent = 0;
+  let reads = 0;
+  dv.update = (set, rid, ...a) => { if (rid === IDS.acme) sent += 1; return update(set, rid, ...a); };
+  dv.get = (p, o) => { const x = get(p, o); if (sent === 1 && p.startsWith(`accounts(${IDS.acme})`)) { reads += 1; if (reads === 2) delete x['@odata.etag']; } return x; };
+  const r = await go(['apply', u.run.planId], deps(dv));
+  assert.equal(r.code, 1);
+  assert.equal(sent, 1);
+  assert.match(Object.values(dv.data[LOG]).find((x) => x.sbrm_planid === u.run.planId).sbrm_entry, /not attempted: .*no version tag/);
+});
+
+// Pool #LXP7ffX3mfc69gvv (1) and (2): a damaged log entry.
+function damageEntry(dv, id, change, dup) {
+  const row = Object.values(dv.data[LOG]).find((x) => x.sbrm_planid === id);
+  row.sbrm_entry = row.sbrm_entry.replace(/```json\n([\s\S]*?)\n```/, (_, j) => { const e = JSON.parse(j); change(dup ? e.rows.find((r) => r.id === dup) : e.rows[0]); return `\`\`\`json\n${JSON.stringify(e)}\n\`\`\``; });
+}
+
+test('undo: an entry that names one moved record twice is refused as damaged', async () => {
+  const dv = fakeDv();
+  const id = await merged(dv);
+  damageEntry(dv, id, (r) => { const g = Object.values(r.inventory)[0]; g.ids = [g.ids[0], g.ids[0].toUpperCase()]; });
+  const u = await go(['revert', id], deps(dv));
+  assert.equal(u.code, 1);
+  assert.match(u.out, /its log entry does not keep the filled fields/);
+});
+
+test('undo: an entry that names one moved record twice in two groups is refused; one record moved through two columns is not', async () => {
+  for (const [attr, code] of [[null, 1], ['another_column', 0]]) {
+    const dv = fakeDv();
+    const id = await merged(dv);
+    damageEntry(dv, id, (r) => {
+      const [k, g] = Object.entries(r.inventory)[0];
+      r.inventory = { [k]: { ...g, ids: [g.ids[0]] }, again: { ...g, ids: [g.ids[0]], ...(attr ? { attr } : {}) } };
+    });
+    const u = await go(['revert', id], deps(dv));
+    assert.equal(/its log entry does not keep the filled fields/.test(u.out), code === 1, u.out);
+  }
+});
+
+test('undo: a group labelled with a JavaScript built-in name is shown, not a crash', async () => {
+  for (const label of ['constructor', '__proto__', 'toString']) {
+    const dv = fakeDv();
+    const id = await merged(dv);
+    damageEntry(dv, id, (r) => { Object.values(r.inventory)[0].label = label; });
+    const u = await go(['revert', id], deps(dv));
+    assert.equal(u.code, 0, u.out);
+    assert.match(u.out, new RegExp(`moves back 2 ${label.toLowerCase()}`, 'i'), label);
   }
 });

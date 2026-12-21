@@ -38,8 +38,11 @@ function fileFor(dir, email) {
 // "written" counts only rows read back as planned (the Write Log's sbrm_written too). A row whose write went through
 // but could not be read back (1.11.18) counts as not written, and the text says how many of those there are.
 function unverified(entry) {
-  const n = (entry.rows || []).filter((r) => /^read-back failed:/.test(r.outcome || '')).length;
-  return n ? ` (${n} of them went through but could not be verified)` : '';
+  const count = (re) => (entry.rows || []).filter((r) => re.test(r.outcome || '')).length;
+  const unread = count(/^read-back failed:/);
+  const partWay = count(/^part-way:/); // a security role made without all its privileges (1.11.56, pool #LXP7ffX3mfc69gvv)
+  const said = [unread && `${unread} of them went through but could not be verified`, partWay && `${partWay} of them landed only part-way`].filter(Boolean);
+  return said.length ? ` (${said.join('; ')})` : '';
 }
 
 // entry = { time, headline, outcome, plan_id, person, env, app, table, mode, source, reason,

@@ -540,3 +540,46 @@ test('every part of a split entry must be created by the person the entry names'
   part2._createdby_value = '77777777-7777-7777-7777-777777777777';
   assert.throws(() => findEntry(dv, orig), /not created by the person its entry names/);
 });
+
+// Pool #L3xCvHWGjfRJfFh3: the old record of a moved Customer lookup is in the OTHER table, so the undo points at that side.
+test('a lookup moved between an account and a person is undone to the other side, both ways', () => {
+  const dv = fakeDv();
+  dv.touch('contacts', IDS.jane, { _parentcustomerid_value: IDS.acme });
+  dv.touch('contacts', IDS.bob, { _parentcustomerid_value: IDS.jane });
+  const { id: orig } = applied({ mode: 'update', rows: [
+    { name: 'Jane Example', id: IDS.jane, body: { 'parentcustomerid_contact@odata.bind': `/contacts(${IDS.bob})` } },
+    { name: 'Bob Sample', id: IDS.bob, body: { 'parentcustomerid_account@odata.bind': `/accounts(${IDS.acme})` } },
+  ] }, dv);
+  const { id, plan } = revertOf(orig, dv);
+  assert.deepEqual(plan.rows.find((r) => r.id === IDS.jane).body, { 'parentcustomerid_account@odata.bind': `/accounts(${IDS.acme})` });
+  assert.deepEqual(plan.rows.find((r) => r.id === IDS.bob).body, { 'parentcustomerid_contact@odata.bind': `/contacts(${IDS.jane})` });
+  assert.equal(run(id, dv).outcome, 'applied');
+  assert.equal(dv.data.contacts[IDS.jane]._parentcustomerid_value, IDS.acme);
+  assert.equal(dv.data.contacts[IDS.bob]._parentcustomerid_value, IDS.jane);
+});
+
+test('a moved lookup changed again since is left out, and a record gone from both sides is refused', () => {
+  const dv = fakeDv();
+  dv.touch('contacts', IDS.jane, { _parentcustomerid_value: IDS.acme });
+  const { id: orig } = applied({ mode: 'update', rows: [{ name: 'Jane Example', id: IDS.jane, body: { 'parentcustomerid_contact@odata.bind': `/contacts(${IDS.bob})` } }] }, dv);
+  dv.touch('contacts', IDS.jane, { _parentcustomerid_value: IDS.zeta });
+  assert.throws(() => revertOf(orig, dv), (e) => e instanceof PlanRefused && /changed since plan .*Bob Sample/.test(e.message));
+  dv.touch('contacts', IDS.jane, { _parentcustomerid_value: IDS.bob });
+  delete dv.data.accounts[IDS.acme];
+  // an id found through ANOTHER lookup of the table (the Owner column) is not a side of this one
+  dv.data.owners = { [IDS.acme]: { ownerid: IDS.acme, name: 'Not a donor' } };
+  assert.throws(() => revertOf(orig, dv), (e) => e instanceof PlanRefused && /does not exist/.test(e.message) && !/owner/i.test(e.message));
+});
+
+test('an unreadable own side is never taken as "the other side"', () => {
+  const dv = fakeDv();
+  dv.touch('contacts', IDS.jane, { _parentcustomerid_value: IDS.acme });
+  const { id: orig } = applied({ mode: 'update', rows: [{ name: 'Jane Example', id: IDS.jane, body: { 'parentcustomerid_contact@odata.bind': `/contacts(${IDS.bob})` } }] }, dv);
+  const get = dv.get.bind(dv);
+  for (const why of ['Principal user is missing prvReadContact privilege', 'The requested attribute does not exist']) { // review round 1 F4
+    const asked = [];
+    dv.get = (p, o) => { asked.push(p); if (p.startsWith(`contacts(${IDS.acme})`)) throw new DataverseError(why, { code: '0x80040220' }); return get(p, o); };
+    assert.throws(() => revertOf(orig, dv), PlanRefused);
+    assert.ok(!asked.some((p) => p.startsWith(`accounts(${IDS.acme})`)), `${why}: the other side is never asked`);
+  }
+});

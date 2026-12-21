@@ -1380,6 +1380,45 @@ function diffComponent(set, before, after) {
 
 // ---------- the job file (file level, pure) ----------
 
+// Expressions over Power Automate's limit (documented: 8,192 characters per expression; a save refused 12/14/26 read "maximum
+// '8192' and actual '9070'"; pool #LQ95fJj8vxJm37Wv). Counted per expression: a whole "@..." value, or each "@{...}" in a text.
+// A long text of several short expressions is NOT refused: whether the platform adds them up is not known (the refused
+// definition was never logged, and no live flow of the five apps has a text over 2,573 characters, measured 12/16/26).
+const EXPRESSION_MAX = 8192;
+function expressionLengths(v) {
+  if (v[0] === '@' && v[1] !== '@' && v[1] !== '{') return [v.length];
+  const out = [];
+  for (let i = 0; i < v.length; i += 1) {
+    if (v[i] !== '@') continue;
+    if (v[i + 1] === '@') { i += 1; continue; } // "@@" is a typed @
+    if (v[i + 1] !== '{') continue;
+    let k = i + 2;
+    let quoted = false;
+    for (let depth = 1; k < v.length; k += 1) {
+      if (v[k] === "'") quoted = !quoted; // a doubled quote flips twice
+      else if (!quoted && v[k] === '{') depth += 1;
+      else if (!quoted && v[k] === '}') { depth -= 1; if (!depth) break; }
+    }
+    out.push(Math.min(k + 1, v.length) - i);
+    i = k;
+  }
+  return out;
+}
+function longExpressions(d) {
+  const out = [];
+  const walk = (v, where, at) => {
+    if (typeof v === 'string') {
+      for (const n of expressionLengths(v)) if (n > EXPRESSION_MAX) out.push(`${where}: the expression in ${at} is ${n} characters; the platform limit is ${EXPRESSION_MAX}. Split it over more than one step`);
+    } else if (Array.isArray(v)) v.forEach((x, i) => walk(x, where, `${at}[${i}]`));
+    else if (obj(v)) for (const [k, x] of Object.entries(v)) walk(x, where, at ? `${at}.${k}` : k);
+  };
+  for (const [n, t] of Object.entries(d.triggers || {})) walk(t, `trigger ${n}`, '');
+  for (const [n, o] of Object.entries(d.outputs || {})) walk(o, `output ${n}`, '');
+  // Each step once, under its own name: actionCore leaves the steps inside it out.
+  for (const [n, { a }] of walkActions(d.actions)) walk(actionCore(a), `step ${n}`, '');
+  return out;
+}
+
 function checkFlowDefinition(cd, err) {
   if (!obj(cd) || !obj(cd.properties) || !obj(cd.properties.definition)) return err('"definition.clientdata" must be a flow definition: {properties: {definition, connectionReferences}}');
   const d = cd.properties.definition;
@@ -1390,6 +1429,7 @@ function checkFlowDefinition(cd, err) {
   for (const [n, t] of Object.entries(d.triggers || {})) if (obj(t) && String(t.description || '').length > 256) err(`trigger ${n}: its note is ${t.description.length} characters; the platform limit is 256`);
   const long = [...walkActions(d.actions).entries()].filter(([, x]) => String(x.a.description || '').length > 256).map(([k]) => k);
   if (long.length) err(`step note(s) over 256 characters (the platform limit): ${names(long, 6)}`);
+  for (const x of longExpressions(d)) err(x);
   const secrets = flowSecrets(cd);
   if (secrets.length) err(secretRefusal(secrets));
   return null;
@@ -3347,7 +3387,7 @@ async function planComponentRevert(dv, entry, ctx) {
 
 module.exports = {
   validateComponentJob, planComponent, componentSummary, componentDetail, componentHeadline, applyComponent, planComponentRevert, snapshot,
-  readSnapshot, parseXml, formFields, diffFlow, diffView, diffForm, diffSitemap, diffComponent, carryConcurrency, flowConnections,
+  readSnapshot, parseXml, formFields, longExpressions, diffFlow, diffView, diffForm, diffSitemap, diffComponent, carryConcurrency, flowConnections,
   needFor, severityFor, SETS, MAX_ENTRY, sameChange, sectionContent, createBody, TOOLKIT_TABLES,
   flowSecrets, actionFacts, stepPower, triggerPower, viewHooks, formHooks, markupPower, planShapeProblems, bodyFor, connectionRefusalText,
   actAsTarget, flowWriterTarget, flowWriterRoute, landedAs, ACT_AS,

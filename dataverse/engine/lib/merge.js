@@ -149,10 +149,16 @@ const isObj = (v) => v !== null && typeof v === 'object' && !Array.isArray(v);
 // What an undo reads from one logged merge. A merge always logs all of it, so a part missing = a trimmed or damaged entry
 // (1.11.55, pool #Ljg7PvQG57wp5cCF and C1 review F1, F2): the filled fields, the OLD value of each of them (a missing one is
 // never taken as blank: the undo would clear the field), and each group of moved records with its table, column and ids.
+// One record named twice for one column = another one lost (1.11.56); the same record moved through two columns is ordinary.
+const movesOnce = (inventory) => {
+  const keys = Object.values(inventory).flatMap((c) => c.ids.map((id) => `${c.set}|${c.attr}|${id}`.toLowerCase()));
+  return new Set(keys).size === keys.length;
+};
 const undoDetails = (r) => typeof r.keep_id === 'string' && typeof r.id === 'string' && [r.content, r.keep_before, r.inventory].every(isObj)
   && typeof r.content.description === 'string' && r.content.description.trim() !== '' // every merge stamps it
   && Object.keys(r.content).every((c) => r.keep_before[c] !== undefined)
   && Object.values(r.inventory).every((c) => isObj(c) && typeof c.set === 'string' && typeof c.attr === 'string' && Array.isArray(c.ids) && c.ids.length > 0 && c.ids.every((id) => typeof id === 'string'))
+  && movesOnce(r.inventory)
   && (typeof r.children !== 'number' || r.children === childCount(r.inventory)); // as many as it moved (review round 4 F2)
 
 function blank(v) {
@@ -593,7 +599,17 @@ async function planUnmerge(dv, entry, { envs, access }) {
   const refused = [];
   // 1.11.54 C1 review F3: a merge not logged "written" was skipped without a word. One that went through but was not read
   // back as planned is undone when the duplicate reads merged into that kept record now; any other is named with why.
-  for (const r of entry.rows) {
+  // Newest merge first (1.11.56, pool #L7vQmRwq7j8qppx8): two duplicates merged into ONE record each wrote on what the one before
+  // left, so each undo is worked out against what the undo before it will leave (`after`), not against the live record.
+  const after = new Map(); // kept record id -> the fields the undos planned so far put back
+  // Kept record id -> fields a later merge's undo leaves as edited: the earlier ones leave them too, even when what a person
+  // typed is exactly what the earlier merge wrote (review round 1 F1).
+  const edited = new Map();
+  // A merge not undone here: what it wrote stays. One whose entry lost its filled fields may have written any of them (ALL).
+  const ALL = Symbol('every field');
+  const leaveAlone = (r) => edited.set(r.keep_id, new Set([...(edited.get(r.keep_id) || []), ...(isObj(r.content) ? Object.keys(r.content) : [ALL])]));
+  const leftAlone = (keepId, c) => edited.has(keepId) && (edited.get(keepId).has(c) || edited.get(keepId).has(ALL));
+  for (const r of [...entry.rows].reverse()) {
     if (!isObj(r)) {
       refused.push({ name: '(a merge with no details)', id: null, why: `its log entry is damaged, so it cannot be undone from here. ${fullEntryAt(entry)}` });
       continue;
@@ -605,18 +621,23 @@ async function planUnmerge(dv, entry, { envs, access }) {
     }
     if (!undoDetails(r)) {
       refused.push({ name: r.name, id: r.id, why: `its log entry does not keep the filled fields, their old values and the moved records, so it cannot be undone from here. ${fullEntryAt(entry)}` });
+      // It may have written (review round 3 F2, 12/21/26): an earlier merge into the same record leaves those fields alone.
+      if (typeof r.keep_id === 'string') leaveAlone(r);
       continue;
     }
     const dup = raw(dv.get(`${entry.table}(${r.id})?$select=statecode,merged,_masterid_value,${T.name}`));
     if (outcome !== 'written' && !(dup.merged === true && String(dup._masterid_value || '').toLowerCase() === String(r.keep_id).toLowerCase())) {
       refused.push({ name: r.name, id: r.id, why: `it was logged "${outcome.split(':')[0]}" and does not read as merged into the kept record now (undone since, or it never landed); read both records` });
+      if (mergedElsewhere(dup, r.keep_id)) leaveAlone(r);
       continue;
     }
     if (mergedElsewhere(dup, r.keep_id)) {
       refused.push({ name: r.name, id: r.id, why: ELSEWHERE });
+      leaveAlone(r);
       continue;
     }
     const keep = raw(dv.get(`${entry.table}(${r.keep_id})?$select=${[...Object.keys(r.content), T.name, 'statecode'].join(',')}`));
+    Object.assign(keep, after.get(r.keep_id));
     // Children: still on the kept record -> moved back; anywhere else -> left out.
     const kids = Object.values(r.inventory || {}).flatMap((c) => c.ids.map((id) => ({ ...c, id })));
     const now = await dv.getMany(kids.map((k) => `${k.set}(${k.id})?$select=_${k.attr}_value`));
@@ -632,13 +653,17 @@ async function planUnmerge(dv, entry, { envs, access }) {
     const restore = {};
     const kept = [];
     for (const [c, v] of Object.entries(r.content)) {
-      if (same(keep[c], v)) restore[c] = r.keep_before[c];
+      if (same(keep[c], v) && !leftAlone(r.keep_id, c)) restore[c] = r.keep_before[c];
       else kept.push(c);
     }
+    // Our own undo puts the duplicate back first, so a duplicate already active whose field holds the old value was undone
+    // already, not edited.
+    edited.set(r.keep_id, new Set([...(edited.get(r.keep_id) || []), ...kept.filter((c) => !(dup.statecode === 0 && same(keep[c], r.keep_before[c])))]));
     if (!back.length && !Object.keys(restore).length && dup.statecode === 0) {
       refused.push({ name: r.name, id: r.id, why: 'nothing left to put back (already undone, or changed since)' });
       continue;
     }
+    after.set(r.keep_id, { ...after.get(r.keep_id), ...restore });
     pairs.push({
       keep_id: r.keep_id, duplicate_id: r.id, keep_name: keep[T.name], duplicate_name: dup[T.name],
       reactivate: dup.statecode === 0 ? null : { statecode: 0, statuscode: active },
@@ -706,7 +731,7 @@ function unmergeSummary(plan) {
 }
 
 function groupKids(kids) {
-  const g = {};
+  const g = Object.create(null); // a label from a damaged entry may be a built-in name ("constructor")
   for (const k of kids) {
     g[k.label] = g[k.label] || { label: k.label, singular: k.singular, ids: [] };
     g[k.label].ids.push(k.id);
@@ -746,11 +771,14 @@ async function applyUnmerge(plan, deps, { id, file, fs }) {
   // Re-check every step against live data and take each version tag for If-Match.
   const steps = [];
   const leftOut = [];
+  const after = new Map(); // kept record id -> what the restores before this one leave (two merges into one record)
+  const held = new Map(); // kept record id -> fields of a restore left out here: an earlier merge's restore of them is left out too
+  const hold = (p) => held.set(p.keep_id, [...(held.get(p.keep_id) || []), ...Object.keys(p.restore)]);
   for (const p of plan.pairs) {
     const d = dv.get(`${plan.table}(${p.duplicate_id})?$select=statecode,merged,_masterid_value`);
-    if (mergedElsewhere(d, p.keep_id)) { leftOut.push({ name: p.duplicate_name, id: p.duplicate_id, why: ELSEWHERE }); continue; }
+    if (mergedElsewhere(d, p.keep_id)) { leftOut.push({ name: p.duplicate_name, id: p.duplicate_id, why: ELSEWHERE }); hold(p); continue; }
     // Already active at plan, so the plan has no step to put it back: inactive now means nothing is moved onto it (r4 F2).
-    if (!p.reactivate && d.statecode !== 0) { leftOut.push({ name: p.duplicate_name, id: p.duplicate_id, why: 'it was made inactive since the plan, so nothing is moved back onto it; plan the undo again' }); continue; }
+    if (!p.reactivate && d.statecode !== 0) { leftOut.push({ name: p.duplicate_name, id: p.duplicate_id, why: 'it was made inactive since the plan, so nothing is moved back onto it; plan the undo again' }); hold(p); continue; }
     if (p.reactivate) {
       if (d.statecode === 0) leftOut.push({ name: p.duplicate_name, id: p.duplicate_id, why: 'already active' });
       else steps.push({ kind: 'reactivate', p, set: plan.table, id: p.duplicate_id, body: p.reactivate, etag: d['@odata.etag'] });
@@ -763,9 +791,17 @@ async function applyUnmerge(plan, deps, { id, file, fs }) {
     }
     if (Object.keys(p.restore).length) {
       const keep = dv.get(`${plan.table}(${p.keep_id})?$select=${Object.keys(p.restore).join(',')}`);
-      const moved = Object.keys(p.restore).filter((c) => !same(keep[c], p.restore_now[c]));
-      if (moved.length) leftOut.push({ name: p.keep_name, id: p.keep_id, why: `edited since the plan (${moved.join(', ')})` });
-      else steps.push({ kind: 'restore', p, set: plan.table, id: p.keep_id, body: p.restore, etag: keep['@odata.etag'] });
+      const etag = keep['@odata.etag'];
+      Object.assign(keep, after.get(p.keep_id));
+      const moved = Object.keys(p.restore).filter((c) => (held.get(p.keep_id) || []).includes(c) || !same(keep[c], p.restore_now[c]));
+      if (moved.length) {
+        leftOut.push({ name: p.keep_name, id: p.keep_id, why: `edited since the plan (${moved.join(', ')})` });
+        hold(p);
+      } else {
+        // The second restore of one record looks at it again just before it writes: the first moved its version.
+        steps.push({ kind: 'restore', p, set: plan.table, id: p.keep_id, body: p.restore, etag, again: after.has(p.keep_id) });
+        after.set(p.keep_id, { ...after.get(p.keep_id), ...p.restore });
+      }
     }
   }
   if (!steps.length) {
@@ -800,17 +836,33 @@ async function applyUnmerge(plan, deps, { id, file, fs }) {
     }
   };
   const rows = [];
+  const landed = new Map(); // kept record id -> whether its last restore was written and read back
   for (const s of steps.sort((a, b) => order[a.kind] - order[b.kind])) {
     const name = s.kind === 'child' ? `${s.k.singular} back to ${s.p.duplicate_name}` : s.kind === 'reactivate' ? `reactivate ${s.p.duplicate_name}` : `restore fields on ${s.p.keep_name}`;
     const out = { name, id: s.id, step: s.kind, set: s.set, body: s.body };
     if (s.kind !== 'reactivate' && !notBack.has(s.p) && !lookedAgain.has(s.p)) lookAgain(s.p);
     if (notBack.has(s.p)) {
+      if (s.kind === 'restore') landed.set(s.id, false);
       rows.push({ ...out, outcome: `not attempted: ${s.p.duplicate_name} ${notBack.get(s.p)}, so nothing else of this pair was changed` });
       continue;
     }
+    let { etag } = s;
+    if (s.again) {
+      let stop = landed.get(s.id) ? null : `the restore before this one on ${s.p.keep_name} did not land`;
+      if (!stop) try {
+        const k = dv.get(`${s.set}(${s.id})?$select=${Object.keys(s.body).join(',')}`, { strong: true });
+        const moved = Object.keys(s.body).filter((c) => !same(k[c], s.p.restore_now[c]));
+        if (moved.length) stop = `${s.p.keep_name} does not hold what the restore before this one leaves (${moved.join(', ')}; that one did not land, or it was edited since)`;
+        etag = k['@odata.etag'];
+        if (!stop && !etag) stop = `no version tag came back for ${s.p.keep_name}, so the write could not be protected`;
+      } catch (e) {
+        stop = `${s.p.keep_name} could not be read again after the restore before this one (${(e && e.message) || e})`;
+      }
+      if (stop) { landed.set(s.id, false); rows.push({ ...out, outcome: `not attempted: ${stop}` }); continue; }
+    }
     let sent = false;
     try {
-      dv.update(s.set, s.id, s.body, s.etag);
+      dv.update(s.set, s.id, s.body, etag);
       sent = true;
       const cols = s.kind === 'child' ? [`_${s.k.attr}_value`] : Object.keys(s.body);
       const backRow = dv.get(`${s.set}(${s.id})?$select=${cols.join(',')}`);
@@ -822,6 +874,7 @@ async function applyUnmerge(plan, deps, { id, file, fs }) {
       // As for the merge itself (pool #6j9Rj4C4HjCPM3GJ): once the update was answered, a failure is the read-back's.
       out.outcome = sent ? `read-back failed: the write went through but could not be read back: ${e.message}` : `failed: ${e.message}`;
     }
+    if (s.kind === 'restore') landed.set(s.id, out.outcome === 'written');
     if (s.kind === 'reactivate' && out.outcome !== 'written') notBack.set(s.p, 'was not read back active (see its own line)');
     rows.push(out);
   }

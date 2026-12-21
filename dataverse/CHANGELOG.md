@@ -3,6 +3,26 @@
 One line per release from 1.11.5. Earlier releases are described in their pull requests and squash commits
 (`git log -- dataverse hooks`).
 
+- **1.11.56** (2026-12-21: the pooled fixes, staged 2026-12-16; no guard change)
+  - **Two duplicates merged into one record can be undone together** (pool #L7vQmRwq7j8qppx8). Each merge's filled fields were
+    compared with the live record, so the later merge made the earlier one look edited and its old values were left out. The
+    newest merge is now undone first, and the earlier one is compared with what that undo leaves. Before the second restore of
+    one record it is read again: a field edited in between, or a record that cannot be read, stops that restore and says so. A field
+    a person changed is left alone by both, even when they put back exactly what the first merge had written. A later merge
+    that cannot be undone because its log entry is damaged still protects the fields it may have written (all of them, when
+    the entry lost the list).
+  - **A flow expression over 8,192 characters is refused at plan** (pool #LQ95fJj8vxJm37Wv, F-1854). Power Automate refused it
+    only after the approval. The refusal names the step, the place and the length. Known limit: a long text holding several
+    shorter expressions is not refused, since Microsoft documents the limit per expression.
+  - **A lookup moved between an account and a person can be undone** (pool #L3xCvHWGjfRJfFh3). The undo looked for the old record
+    only on the side the change wrote; it now looks on the other side, only when the first says it does not exist. On a
+    closed-year gift that side must be on the donor list too. This ends 1.11.55's known limit.
+  - **Four small gaps** (pool #LXP7ffX3mfc69gvv): a damaged merge entry naming one moved record twice is refused; a group labelled
+    like a JavaScript built-in no longer crashes the undo summary; an empty answer after deleting a role reads "not known",
+    not "still there"; the count line says how many rows landed only part-way.
+  - **Skill wording on job files** (pool #6j9XjgqGjgRvw3XJ, Dylan 12/21): the skill said the guard blocks any shell line that
+    writes into the jobs folder; it does not (only the plans folder is protected). It now says the file-writing tool is preferred.
+
 - **1.11.55** (2026-12-16: the pooled fixes, two guard tightenings and the closed-year donor exception)
   - **A closed-year gift or soft credit may have its donor changed** (Dylan 12/16/26; asked by Daian on TRN-00293188). Who a
     gift is credited to moves no money. The donor must be the ONLY thing in the row, one lookup listed in envs.json's new

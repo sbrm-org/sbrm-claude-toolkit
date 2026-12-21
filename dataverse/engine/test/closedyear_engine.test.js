@@ -372,6 +372,23 @@ test('a revert cannot touch a closed-year record either (it is planned through t
   assert.throws(() => plan(dv, { mode: 'update', rows: [{ name: 'Jane Example', id: IDS.jane, body: { address1_line1: 'back' } }] }), /closed fiscal year/);
 });
 
+// 1.11.56, pool #L3xCvHWGjfRJfFh3: the donor exception covers the undo too, when the donor moved between an account and a person.
+test('donor: undoing a closed-year donor move to the other side is allowed, when that side is on the donor list', () => {
+  const { planRevert, findEntry } = require('../lib/revert');
+  const both = { donorapp: { ...ENVS.donorapp, closed_year_donor: { contacts: ['parentcustomerid_account', 'parentcustomerid_contact'] } } };
+  const yes = () => ({ approved: true });
+  const dv = fakeDv();
+  dv.touch('contacts', IDS.jane, { sbrm_bookdate: CLOSED, _parentcustomerid_value: IDS.bob });
+  const { id } = savePlan(planDonor(dv, { [LINK]: `/accounts(${IDS.acme})` }));
+  assert.equal(applyPlan(id, { access: ACCESS, connect: () => dv, confirm: yes }).outcome, 'applied');
+  assert.throws(() => planRevert(dv, findEntry(dv, id), { envs: ENVS_DONOR, access: ACCESS }), /closed fiscal year/);
+  const { plan: undo } = planRevert(dv, findEntry(dv, id), { envs: both, access: ACCESS });
+  assert.deepEqual(undo.rows[0].body, { 'parentcustomerid_contact@odata.bind': `/contacts(${IDS.bob})` });
+  assert.match(undo.rows[0].warnings.join('\n'), /only its donor changes/);
+  assert.equal(applyPlan(savePlan(undo).id, { access: ACCESS, connect: () => dv, confirm: yes }).outcome, 'applied');
+  assert.equal(dv.data.contacts[IDS.jane]._parentcustomerid_value, IDS.bob);
+});
+
 // ---- 1.11.55 (the 12/15/26 pool) ----
 
 // Pool #LX64QCfjVW4RpMXp: the retry after a moved version stamp read the year lock on its own, so a changed or unreadable
