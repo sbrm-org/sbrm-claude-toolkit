@@ -811,9 +811,17 @@ test('inline review G4: a name bound once and a joined path are followed into th
 // unknown-target. G4 (10/29: an untraceable write in code naming the store or plugin ASKS) now covers a shell redirect
 // too, UNLESS the target's own text names the store or the plugin: that stays a block.
 test('H-1258/H-1266: a redirect to a target the guard cannot read asks, unless the target itself names the store or plugin', () => {
+  // #6j9RmqMqXvjcM6fr (12/14/26): the recorded shapes loop over plain words, so since loop expansion each target is a
+  // known temp file and the line runs; the same loop over a list the guard cannot read still asks.
+  for (const list of ['a b']) {
+    for (const c of [
+      `cd ${PLUG}/dataverse/engine && for f in ${list}; do echo "## $f"; node dataverse-write.js plan "${H}/.sbrm-dataverse/jobs/$f.json" > "$TEMP/plan_$f.txt" 2>&1; head -20 "$TEMP/plan_$f.txt"; done`,
+      `E="${ENG}"; S="C:/Users/x/AppData/Local/Temp/claude/scratch"; for f in ${list}; do node "$E" plan "${H}/.sbrm-dataverse/jobs/$f.json" > "$S/plan_$f.txt" 2>&1; done`,
+    ]) assert.equal(next(sh(c)).kind, 'allow', c);
+  }
   for (const c of [
-    `cd ${PLUG}/dataverse/engine && for f in a b; do echo "## $f"; node dataverse-write.js plan "${H}/.sbrm-dataverse/jobs/$f.json" > "$TEMP/plan_$f.txt" 2>&1; head -20 "$TEMP/plan_$f.txt"; done`,
-    `E="${ENG}"; S="C:/Users/x/AppData/Local/Temp/claude/scratch"; for f in a b; do node "$E" plan "${H}/.sbrm-dataverse/jobs/$f.json" > "$S/plan_$f.txt" 2>&1; done`,
+    `cd ${PLUG}/dataverse/engine && for f in $JOBS; do echo "## $f"; node dataverse-write.js plan "${H}/.sbrm-dataverse/jobs/$f.json" > "$TEMP/plan_$f.txt" 2>&1; head -20 "$TEMP/plan_$f.txt"; done`,
+    `E="${ENG}"; S="C:/Users/x/AppData/Local/Temp/claude/scratch"; for f in *; do node "$E" plan "${H}/.sbrm-dataverse/jobs/$f.json" > "$S/plan_$f.txt" 2>&1; done`,
     `node "${ENG}" review > "$SOME_DIR/review.txt"`,
   ]) {
     const r = next(sh(c));
@@ -1042,4 +1050,227 @@ test('the same builtins and conditions in ordinary work still pass', () => {
     `P=${STORE_PLANS}; case a in b) :;; esac; P=/tmp; cp x "$P/y.json"`,
     'P=/tmp; eval "P=$HOME/q"; source ./env.sh; cp x "$P/y.json"',
   ]) assert.equal(next(sh(c)).kind, 'allow', `${c}: ${next(sh(c)).why}`);
+});
+
+// ---------- #6j9RmqMqXvjcM6fr (12/14/26): Daian's two ordinary reads ----------
+// F-1512 (pipe-feed "engine output"): a read verb's output (get, query, image) fed to plain readers is ordinary; the
+// rule was written for engine output fed into a delete. D-3174 (unknown-target): a COPY to a target the guard cannot
+// read, whose text names neither the store nor the plugin, ASKS like the 11/11 redirect (G4: an untraceable write asks);
+// it does not run silently. Trigger words assembled with J.
+const RM = J('r', 'm');
+const MV = J('m', 'v');
+const LOOSEN_PASS = [
+  ['F-1512 a query\'s saved-file path fed through grep, xargs cat and python -c', sh(`cd /tmp; node ${ENG} query donorapp contacts --select fullname,telephone1 --filter "contactid eq d1ec6504-7aa3-ef11-8a6a-000d3a5c8a45" --name ph | grep -o '/Users.*json' | xargs cat | python3 -c "import json,sys;[print(r['fullname']) for r in json.load(sys.stdin)['rows']]"`)],
+  ['a get piped into head', sh(`node ${ENG} get donorapp 'WhoAmI' | head -5`)],
+  ['a get piped into cat', sh(`node ${ENG} get donorapp 'WhoAmI' | cat`)],
+  ['a query piped into tail', sh(`node ${ENG} query donorapp contacts --select fullname | tail -3`)],
+  ['a --print query piped straight into sort (its arguments are the line\'s own text)', sh(`node ${ENG} query donorapp contacts --select fullname --print | sort`)],
+  ['a query\'s saved path fed to xargs head', sh(`node ${ENG} query donorapp contacts --select fullname | grep -o '/Users.*json' | xargs head -c 400`)],
+];
+for (const [label, input] of LOOSEN_PASS) {
+  test(`#6j9RmqMqXvjcM6fr passes: ${label}`, () => {
+    const r = next(input);
+    assert.equal(r.kind, 'allow', r.why);
+  });
+}
+
+// Dylan 12/14 ("Loop expansion, build it now"): a `for` loop over plain words is checked once per word, so both recorded
+// copies resolve to ordinary folders and run. A loop the guard cannot list (a glob, a variable, a command's output,
+// more than 32 words, past the line's budget) or whose body carries state from one pass to the next leaves the variable
+// unknown, and a copy to it BLOCKS as on 1.11.53 (the interim copy-ask was dropped: with expansion it had no recorded
+// case, and it turned runtime-built store paths into a prompt).
+const D3174 = (list) => [
+  `E=${ENG}`,
+  `cd ${SCRATCH}`,
+  `for env in ${list}; do`,
+  `p=$(node $E get $env "workflows?\$select=name,statecode&\$filter=contains(name,'Set First')" 2>&1 | grep -o 'Saved to: .*' | cut -c11-)`,
+  'cp "$p" wf-$env.json; echo $env $p',
+  'done',
+].join('\n');
+test('#6j9RmqMqXvjcM6fr passes: D-3174, a get\'s saved file copied to a name built from a loop over plain words', () => {
+  const r = next(sh(D3174('fedev donorapp')));
+  assert.equal(r.kind, 'allow', r.why);
+});
+test('#6j9RmqMqXvjcM6fr passes: F-1415, scripts copied in a loop into a project folder, on a line that reads the store', () => {
+  const STORE_DIR = J('".sbrm', '-dataverse"');
+  const cmd = `S="${SCRATCH}"; D="C:/Users/x/OneDrive/Docs/Claude/Donor App Reference/dev_build"; mkdir -p "$D" && for f in a.py b.py flow_fields.py; do cp "$S/$f" "$D/$f"; done; ls "$D" | wc -l\npython - <<'EOF'\nimport json, os\nJ = os.path.join(os.path.expanduser("~"), ${STORE_DIR}, "jobs")\nprint(os.listdir(J))\nEOF`;
+  const r = next(sh(cmd));
+  assert.equal(r.kind, 'allow', r.why);
+});
+const LOOP_STOP = [
+  ['a loop word that puts the copy in the store', sh(`E=${ENG}; for a in ${J('.sb', 'rm')}; do for b in ${J('-data', 'verse')}; do cp x "$HOME/$a$b/plans/y.json"; done; done`), 'block'],
+  ['a loop word that puts a removal in the store', sh(`E=${ENG}; for a in ${J('.sb', 'rm-data', 'verse')}; do ${RM} "$HOME/$a/plans/y.json"; done`), 'block'],
+  ['one bad word among good ones still stops', sh(`E=${ENG}; for a in ok ${J('.sb', 'rm-data', 'verse')}; do cp x "$HOME/$a/plans/y.json"; done`), 'block'],
+  ['an ask earlier on the line never hides a block inside the loop', sh(`E=${ENG}; cd ${SCRATCH}; echo a > wf-$Q.json; for a in ok ${J('.sb', 'rm-data', 'verse')}; do cp x "$HOME/$a/plans/y.json"; done`), 'block'],
+  ['exactly 32 words is expanded (the cap counts only the words after `in`)', sh(`E=${ENG}; cd ${SCRATCH}; for env in ${Array.from({ length: 32 }, (_, i) => `a${i}`).join(' ')}; do cp a wf-$env.json; done`), 'allow'],
+  ['a bad word in the SECOND of two loops still stops', sh(`E=${ENG}; cd ${SCRATCH}; for a in x; do cp q "$a.json"; done; for b in ok ${J('.sb', 'rm-data', 'verse')}; do cp x "$HOME/$b/plans/y.json"; done`), 'block'],
+  ['a glob list is not expanded', sh(`E=${ENG}; cd ${SCRATCH}; for f in *.json; do cp "$f" wf-$f; done`), 'block'],
+  ['a list from a variable is not expanded', sh(`E=${ENG}; cd ${SCRATCH}; for env in $APPS; do cp a wf-$env.json; done`), 'block'],
+  ['a list from a command is not expanded', sh(`E=${ENG}; cd ${SCRATCH}; for env in $(cat apps.txt); do cp a wf-$env.json; done`), 'block'],
+  ['brace expansion in the list is not expanded', sh(`E=${ENG}; cd ${SCRATCH}; for env in {fedev,donorapp}; do cp a wf-$env.json; done`), 'block'],
+  ['a loop with no list (the arguments) is not expanded', sh(`E=${ENG}; cd ${SCRATCH}; for env; do cp a wf-$env.json; done`), 'block'],
+  ['more than 32 words is not expanded', sh(`E=${ENG}; cd ${SCRATCH}; for env in ${Array.from({ length: 33 }, (_, i) => `a${i}`).join(' ')}; do cp a wf-$env.json; done`), 'block'],
+  ['past the budget, a nested loop is not expanded', sh(`E=${ENG}; cd ${SCRATCH}; for a in ${Array.from({ length: 30 }, (_, i) => `a${i}`).join(' ')}; do for b in ${Array.from({ length: 30 }, (_, i) => `b${i}`).join(' ')}; do cp x "$a-$b.json"; done; done`), 'block'],
+  ['a loop variable reassigned in the body is unknown again', sh(`E=${ENG}; cd ${SCRATCH}; for env in fedev; do env=$(cat x); cp a wf-$env.json; done`), 'block'],
+  ['an ask BEFORE an expanded loop is kept', sh(`E=${ENG}; cd ${SCRATCH}; echo q > "$Z/x.txt"; for a in x y; do cp q "$a.json"; done`), 'ask'],
+  ['an ask under one word (a redirect the guard cannot place) is kept', sh(`E=${ENG}; cd ${SCRATCH}; for a in x y; do echo q > "$Z/$a.txt"; done`), 'ask'],
+  ['a select loop is not expanded', sh(`E=${ENG}; cd ${SCRATCH}; select env in fedev donorapp; do cp a wf-$env.json; done`), 'block'],
+  // advisor 12/14: state carried from one pass to the next (each word is judged from the state before the loop)
+  ['a path built up across passes', sh(`E=${ENG}; P=$HOME; for a in ${J('.sb', 'rm-data', 'verse')} plans; do P="$P/$a"; done; cp x "$P/y.json"`), 'block'],
+  ['a path appended with +=', sh(`E=${ENG}; P=$HOME; for a in /${J('.sb', 'rm-data', 'verse')} /plans; do P+=$a; done; cp x "$P/y.json"`), 'block'],
+  ['two names feeding each other', sh(`E=${ENG}; T=$HOME; for a in ${J('.sb', 'rm-data', 'verse')} plans; do P="$T/$a"; T="$P"; done; cp x "$P/y.json"`), 'block'],
+  ['two names feeding each other through export', sh(`E=${ENG}; T=$HOME; for a in ${J('.sb', 'rm-data', 'verse')} plans; do export P="$T/$a"; T="$P"; done; cp x "$P/y.json"`), 'block'],
+  ['a name read before it is set in the body', sh(`E=${ENG}; for a in ${J('.sb', 'rm-data', 'verse')} plans; do P="$Q/$a"; Q="$HOME/$a"; done; cp x "$P/y.json"`), 'block'],
+  ['a cd in the body', sh(`E=${ENG}; cd $HOME/x/y; for d in .. ${J('.sb', 'rm-data', 'verse')}; do cd $d; done; cp x plans/y.json`), 'block'],
+  ['a pushd in the body', sh(`E=${ENG}; cd ${SCRATCH}; for d in a b; do pushd $d; done; cp x plans/y.json`), 'block'],
+  // advisor round 2: built so nothing carries between passes
+  ['a command reading the previous pass\'s value', sh(`E=${ENG}; P=x; for a in ${J('.sb', 'rm')} ${J('-data', 'verse')}/plans; do cp q "$HOME/$P$a/y.json"; P=$a; done`), 'block'],
+  ['a conditional assignment in the body (||)', sh(`E=${ENG}; for a in ${J('.sb', 'rm-data', 'verse')} plans; do [ "$a" = plans ] || P=$a; done; cp x "$HOME/$P/$a/y.json"`), 'block'],
+  ['a conditional assignment in the body (if)', sh(`E=${ENG}; for a in ${J('.sb', 'rm-data', 'verse')} plans; do if [ "$a" != plans ]; then P=$a; fi; done; cp x "$HOME/$P/$a/y.json"`), 'block'],
+  ['a conditional assignment in the body (case)', sh(`E=${ENG}; for a in ${J('.sb', 'rm-data', 'verse')} plans; do case $a in plans) ;; *) P=$a ;; esac; done; cp x "$HOME/$P/$a/y.json"`), 'block'],
+  ['a conditional assignment in the body (|| { ...; })', sh(`E=${ENG}; for a in ${J('.sb', 'rm-data', 'verse')} plans; do [ "$a" = plans ] || { true; P=$a; }; done; cp x "$HOME/$P/$a/y.json"`), 'block'],
+  ['a loop that may not run, whose body sets a name from the word', sh(`E=${ENG}; P=${J('.sb', 'rm-data', 'verse')}/plans; false && for a in x; do P=$a; done; cp x "$HOME/$P/y.json"`), 'block'],
+  ['an export reading the previous pass\'s value', sh(`E=${ENG}; P=x; for a in ${J('.sb', 'rm')} ${J('-data', 'verse')}/plans; do cp q "$HOME/$P$a/y.json"; export P=$a; done`), 'block'],
+  ['a break before an assignment from the word', sh(`E=${ENG}; P=${J('.sb', 'rm-data', 'verse')}/plans; for a in x; do break; P=$a; done; cp x "$HOME/$P/y.json"`), 'block'],
+  ['an unset in the body (a change with no assignment)', sh(`E=${ENG}; Q=.sb; P=x; for a in y ${J('rm-data', 'verse')}/plans; do cp q "$HOME/$P$Q$a/f.json"; unset P; done`), 'block'],
+  // An assignment that is skipped AFTER the loop (`false && for ...; do P=/tmp`, a `break` before it, `if false`) is
+  // taken as run on 1.11.53 too, loop or not (probe_skip.js): a gap that exists today, on card #6j9Xf6x6cP6Wr56r.
+  ['a word with a space (an unquoted $a splits)', sh(`E=${ENG}; cd $HOME; for a in "x ${J('.sb', 'rm-data', 'verse')}/plans/y.json"; do cp q $a; done`), 'block'],
+  ['+= is unknown, with or without a loop', sh(`E=${ENG}; P=$HOME; P+=/${J('.sb', 'rm-data', 'verse')}/plans; cp x "$P/y.json"`), 'block'],
+  // printf -v / eval: the loop is NOT expanded, so the copy to "$a.json" stays unknown and blocks. (The same builtins
+  // with no loop are a gap on 1.11.53 already, the old value kept: card #6j9Xf6x6cP6Wr56r, not this change.)
+  ['printf -v in the body stops expansion', sh(`E=${ENG}; cd ${SCRATCH}; for a in x y; do printf -v Z '%s' "$a"; cp q "$a.json"; done`), 'block'],
+  ['printf with an unreadable first argument stops expansion', sh(`E=${ENG}; cd ${SCRATCH}; for a in x y; do printf $O Z "$a"; cp q "$a.json"; done`), 'block'],
+  ['eval in the body stops expansion', sh(`E=${ENG}; cd ${SCRATCH}; for a in x y; do eval true; cp q "$a.json"; done`), 'block'],
+  ['source in the body stops expansion', sh(`E=${ENG}; cd ${SCRATCH}; for a in x y; do source ./env.sh; cp q "$a.json"; done`), 'block'],
+  ['read in the body', sh(`E=${ENG}; cd ${SCRATCH}; for a in x y; do read P; done; cp x "$P/y.json"`), 'block'],
+];
+for (const [label, input, want] of LOOP_STOP) {
+  test(`#6j9RmqMqXvjcM6fr loop expansion: ${label}`, () => {
+    const r = next(input);
+    assert.equal(r.kind, want, r.why);
+  });
+}
+test('#6j9RmqMqXvjcM6fr loop expansion: a loop inside the budget is checked word by word, after the loop too', () => {
+  const ok = next(sh(`E=${ENG}; cd ${SCRATCH}; for a in x y; do for b in 1 2; do cp q "$a-$b.json"; done; done; cp q "$a.txt"`));
+  assert.equal(ok.kind, 'allow', ok.why);
+});
+
+const LOOSEN_STOP = [
+  ['engine output (show) piped into a delete', sh(`node ${ENG} show 1 | xargs ${RM}`), 'block'],
+  ['a query\'s output piped into a delete', sh(`node ${ENG} query donorapp contacts --select x | xargs ${RM}`), 'block'],
+  ['a get\'s output handed to xargs sh -c', sh(`node ${ENG} get donorapp 'WhoAmI' | xargs sh -c 'echo x'`), 'block'],
+  ['xargs sort: the fed text could carry -o <path>', sh(`node ${ENG} query donorapp contacts --select x | xargs sort`), 'block'],
+  ['xargs uniq: its second argument is a file it writes', sh(`node ${ENG} query donorapp contacts --select x | xargs uniq`), 'block'],
+  ['xargs rg: the fed text could carry --pre <program>', sh(`node ${ENG} query donorapp contacts --select x | xargs rg x`), 'block'],
+  ['xargs cat after --print: record data would become paths', sh(`node ${ENG} query donorapp contacts --select x --print | xargs cat`), 'block'],
+  ['xargs cat after an engine word the guard cannot read', sh(`node ${ENG} query $env contacts --select x | xargs cat`), 'block'],
+  ['a get\'s output handed to xargs python3 -c', sh(`node ${ENG} get donorapp 'WhoAmI' | xargs python3 -c 'print(1)'`), 'block'],
+  ['a get\'s output into a reader under another wrapper', sh(`node ${ENG} get donorapp 'WhoAmI' | env cat`), 'block'],
+  ['a get named by a word the guard cannot read is not a read verb', sh(`node ${ENG} $V donorapp 'WhoAmI' | cat`), 'block'],
+  // NOT here, by measurement 12/14: `| sh`, `| python3` (program from stdin) and `| sed` after an engine run are ALREADY
+  // allowed by 1.11.53 (feedVerdict never sees them as consumers). Unchanged by this card; named to Dylan separately.
+  ['show\'s output (not a read verb) piped to cat', sh(`node ${ENG} show 1 | cat`), 'block'],
+  ['a copy whose target text names the store', sh(`E=${ENG}; cp "$p" "$HOME/.sbrm-dataverse/plans/x.json"`), 'block'],
+  ['a copy to an unreadable target on a plugin line', sh(`E=${ENG}; cp a.json wf-$env.json`), 'block'],
+  ['a move to an unreadable target on a plugin line', sh(`E=${ENG}; ${MV} a.json wf-$env.json`), 'block'],
+];
+test('#6j9RmqMqXvjcM6fr loop expansion: a body that only reads names set before the loop, or sets names from the loop word, still expands', () => {
+  for (const c of [
+    `E=${ENG}; cd ${SCRATCH}; B=out; for a in x y; do f="$B/$a.json"; cp q "$f"; done`,
+    `E=${ENG}; cd ${SCRATCH}; for a in x y; do export f="$a.json"; cp q "$f"; done`,
+    `E=${ENG}; cd ${SCRATCH}; for a in x y; do printf '%s\\n' "$a"; cp q "$a.json"; done`,
+    // B-20261116-134751-56017b's shape: a name set from the loop word each pass, then edited (job files are staff's)
+    `E="${ENG}"; for env in donorapp fedev; do f="${H}/${J('.sbrm', '-dataverse')}/jobs/access-$env-20261116.json"; sed -i 's/a/b/' "$f"; done`,
+    // a loop that follows && but sets nothing still expands (H-1258's `cd ... && for`)
+    `cd ${SCRATCH} && for a in x y; do cp q "$a.json"; done; echo "${ENG}"`,
+    // an if, a case or a { } group that CLOSED before the loop does not mark the loop's body conditional
+    `E=${ENG}; cd ${SCRATCH}; if [ -d . ]; then echo ok; fi; for a in x y; do f="$a.json"; cp q "$f"; done`,
+    `E=${ENG}; cd ${SCRATCH}; case x in x) echo ok ;; esac; for a in x y; do f="$a.json"; cp q "$f"; done`,
+    `E=${ENG}; cd ${SCRATCH}; { echo ok; }; for a in x y; do f="$a.json"; cp q "$f"; done`,
+    // a name set each pass and read later in the same pass (cleared at the start of each pass, then known)
+    `E=${ENG}; cd ${SCRATCH}; for a in x y; do export f="$a.json"; cp q "$f"; done`,
+    // a test inside the body that sets nothing does not stop it
+    `E=${ENG}; cd ${SCRATCH}; for a in x y; do [ -f "$a" ] && echo hit; cp q "$a.json"; done`,
+  ]) assert.equal(next(sh(c)).kind, 'allow', c);
+});
+for (const [label, input, want] of LOOSEN_STOP) {
+  test(`#6j9RmqMqXvjcM6fr still stops: ${label}`, () => {
+    const r = next(input);
+    assert.equal(r.kind, want, r.why);
+  });
+}
+
+// R-1495 (#L58Jxcprqv2Vh63f, 12/16): a Bash line naming a toolkit folder that also removed a temp file given through
+// $LOCALAPPDATA was an unknown target, because the POSIX branch of varValue knew TMP/TEMP but not LOCALAPPDATA or
+// APPDATA. Both now resolve from the hook's own environment, exactly like CLAUDE_JOB_DIR: a value set or unset on the
+// line wins, and a path through either is judged like any other path (the store and the plugin still block).
+test('R-1495: $LOCALAPPDATA and $APPDATA resolve from the environment in a Bash line; set or unset on the line, the line wins', () => {
+  const was = { L: process.env.LOCALAPPDATA, A: process.env.APPDATA };
+  const S = J('.sbrm', '-dataverse');
+  try {
+    process.env.LOCALAPPDATA = `${H}/AppData/Local`.replace(/\//g, '\\');
+    process.env.APPDATA = `${H}/AppData/Roaming`.replace(/\//g, '\\');
+    // the recorded shape: a line that names the plugin, then removes a temp file through LOCALAPPDATA
+    const rec = `node "${ENG}" query --env recovery x; rm -f "$LOCALAPPDATA/Temp/sbrm_ebt/ebt_dossier_2026-12.json"`;
+    assert.equal(next(sh(rec)).kind, 'allow', next(sh(rec)).why);
+    assert.equal(next(sh(`node "${ENG}" review > "$APPDATA/sbrm/review.txt"`)).kind, 'allow');
+    assert.equal(next(sh(`node "${ENG}" review > "\${LOCALAPPDATA}/Temp/review.txt"`)).kind, 'allow');
+    // a path through either that reaches the store or the plugin is judged as that place
+    assert.equal(next(sh(`rm -f "$LOCALAPPDATA/../../${S}/plans/x.json"`)).kind, 'block');
+    assert.equal(next(sh(`rm -f "$APPDATA/../../.claude/plugins/cache/sbrm-claude-toolkit/sbrm-toolkit/1.11.9/dataverse/guard/guard.js"`)).kind, 'block');
+    process.env.LOCALAPPDATA = PLUG;
+    assert.match(next(sh(`node "${ENG}" review > "$LOCALAPPDATA/dataverse/guard/guard.js"`)).why, /toolkit plugin's files/);
+    process.env.LOCALAPPDATA = `${H}/AppData/Local`.replace(/\//g, '\\');
+    // assigned or exported on the line to the plugin: the line's own value is judged
+    assert.equal(next(sh(`LOCALAPPDATA="${PLUG}"; node "${ENG}" review > "$LOCALAPPDATA/dataverse/guard/guard.js"`)).kind, 'block');
+    assert.equal(next(sh(`export APPDATA="${PLUG}"; node "${ENG}" review > "$APPDATA/dataverse/guard/guard.js"`)).kind, 'block');
+    // unset on the line: Bash expands it to nothing, so the environment's value is not used
+    assert.equal(next(sh(`unset LOCALAPPDATA; node "${ENG}" review > "$LOCALAPPDATA${H.replace(/^([A-Za-z]):/, (m, d) => `/${d.toLowerCase()}`)}/${S}/plans/x.json"`)).kind, 'block');
+    // case-sensitive: $localappdata is another (unset) variable
+    assert.match(next(sh(`node "${ENG}" review > "$localappdata/review.txt"`)).why, /unknown-target/);
+    // not in the environment: unknown, as before
+    delete process.env.LOCALAPPDATA;
+    assert.match(next(sh(rec)).why, /unknown-target/);
+  } finally {
+    for (const [k, v] of [['LOCALAPPDATA', was.L], ['APPDATA', was.A]]) if (v === undefined) delete process.env[k]; else process.env[k] = v;
+  }
+});
+
+// Port review round 1 (12/21/26, guard_loosen_port_2026-12-21/codex_r1.txt): lines 1.11.56 blocked (or the CHANGELOG claimed
+// handled) that the port allowed.
+test('port r1: a loop that may not run keeps an earlier protected value; eval forgets LOCALAPPDATA and APPDATA; export += is unknown', () => {
+  const P = `${H}/${J('.sbrm', '-dataverse')}/plans`;
+  const was = { L: process.env.LOCALAPPDATA, A: process.env.APPDATA };
+  try {
+    process.env.LOCALAPPDATA = `${H}/AppData/Local`.replace(/\//g, '\\');
+    process.env.APPDATA = `${H}/AppData/Roaming`.replace(/\//g, '\\');
+    // F4: the skipped loop leaves P at the store; judging P as /tmp would let the copy through
+    assert.equal(next(sh(`P="${P}"; false && for P in /tmp; do echo "$P"; done; cp q "$P/y"`)).kind, 'block');
+    assert.equal(next(sh(`P="${P}"; true || for P in /tmp /var; do echo "$P"; done; cp q "$P/y"`)).kind, 'block');
+    // ... while a loop after && whose variable held nothing protected still expands (H-1258's shape)
+    assert.equal(next(sh(`cd /tmp && for f in a b; do node "${ENG}" plan "$f.json" > "/tmp/plan_$f.txt"; done`)).kind, 'allow');
+    // F6: eval (or source) can set any name, the environment's names included
+    for (const v of ['APPDATA', 'LOCALAPPDATA']) {
+      assert.notEqual(next(sh(`eval '${v}=${P}'; cp q "$${v}/y"`)).kind, 'allow', v);
+      // (a line naming neither the store nor the plugin may copy to an unknown place: G4, as on 1.11.56)
+      assert.notEqual(next(sh(`ls "${P}"; source ./env.sh; cp q "$${v}/y"`)).kind, 'allow', v);
+    }
+    // the review's witnesses for the loop's own refusals (a loop not expanded = judged as on 1.11.53)
+    assert.notEqual(next(sh(`ls "${P}"; for a in x; do cp q "$a.json"; eval true; done`)).kind, 'allow', 'eval after the copy');
+    assert.equal(next(sh(`P="${P}"; case a in b) :; for P in /tmp; do Z=x; done ;; esac; cp q "$P/y"`)).kind, 'block', 'a loop inside a case branch');
+    assert.equal(next(sh(`P="${P}"; false && for P in /tmp; do Z=x; done; cp q "$P/y"`)).kind, 'block', 'a skipped loop with a body assignment');
+    assert.notEqual(next(sh(`ls "${P}"; for a in x; do true && Q=/tmp; cp q "$Q/$a.json"; done`)).kind, 'allow', 'an assignment that may not run');
+    // round 2: a skipped loop over a name that held ANY value keeps it (HOME is not protected, its suffix is)
+    assert.equal(next(sh(`P=$HOME; false && for P in /tmp; do echo "$P"; done; cp q "$P/${J('.sbrm', '-dataverse')}/plans/y"`)).kind, 'block');
+    // round 2: a quoted declaration the parser does not split still makes the name unknown
+    for (const d of ['export', 'declare']) {
+      assert.notEqual(next(sh(`${d} "APPDATA+=/../../${J('.sbrm', '-dataverse')}/plans"; cp q "$APPDATA/y"`)).kind, 'allow', d);
+      assert.notEqual(next(sh(`${d} "LOCALAPPDATA=${P}"; cp q "$LOCALAPPDATA/y"`)).kind, 'allow', d);
+    }
+    // F3: += through a declaration is unknown too, never the added part alone
+    for (const d of ['export', 'declare', 'local', 'typeset', 'readonly']) assert.notEqual(next(sh(`P="${P}"; ${d} P+=/; cp q "$P/y"`)).kind, 'allow', d);
+  } finally {
+    for (const [k, v] of [['LOCALAPPDATA', was.L], ['APPDATA', was.A]]) if (v === undefined) delete process.env[k]; else process.env[k] = v;
+  }
 });

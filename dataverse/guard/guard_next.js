@@ -112,6 +112,9 @@ function varValue(name, ctx) {
     // The job folder Claude Code gives every background session (D-1273, 10/23), read from the hook's own environment
     // when the line does not set it (a value set on the line wins, above). Only this exact name: any other stays unknown.
     if (k === 'CLAUDE_JOB_DIR' && process.env.CLAUDE_JOB_DIR) return process.env.CLAUDE_JOB_DIR.replace(/\\/g, '/');
+    // R-1495 (12/16): the same for the two Windows profile folders ENV_PATHS already reads. The resolved path is then
+    // judged like any other, so the store or the plugin reached through either still blocks.
+    if ((k === 'LOCALAPPDATA' || k === 'APPDATA') && process.env[k]) return process.env[k].replace(/\\/g, '/');
     return null;
   }
   const n = String(name).toLowerCase();
@@ -1180,8 +1183,7 @@ function sedSubsOnly(script) {
 const bsdSuffixSkipped = (pos, flags) => (flagHas(flags, /^-i$|^--in-place$/) && pos.length > 1 && literal(pos[0]) === '' ? 1 : 0);
 // Commands that copy or move a file into place: their content is the SOURCE file's, which the guard cannot read, so a
 // copy into a skill file ASKS (R-1239, Dylan 11/9/26; G4: an untraceable write asks) instead of blocking.
-const FILE_COPIERS = new Set(['cp', 'copy', 'copy-item', 'cpi', 'mv', 'move', 'move-item', 'mi', 'install']);
-function sedEditSafe(c) {
+const FILE_COPIERS = new Set(['cp', 'copy', 'copy-item', 'cpi', 'mv', 'move', 'move-item', 'mi', 'install']);function sedEditSafe(c) {
   if (c.name !== 'sed' && c.name !== 'gsed') return false;
   const { pos, flags } = argsOf(c);
   if (flagHas(flags, /^-[a-zA-Z]*[ef]$|^--(?:expression|file)/) || !pos.length) return false;
@@ -1562,6 +1564,30 @@ function runsEngine(up, ctx) {
   const script = vals.find((v, i) => v === null || (!/^-/.test(v) && !takesValue(vals[i - 1] || '', 'js', false)));
   return !!script && /[\\/]dataverse[\\/]engine[\\/]dataverse-write\.js$/i.test(script) && I.inPlugin(script);
 }
+// #6j9RmqMqXvjcM6fr (12/14/26, F-1512): the output of the engine's READ verbs (get, query, image: a count, the columns and
+// the path of a saved file under sbrm-reads, or with --print the rows themselves) fed to a plain reader is ordinary
+// work; the engine-output rule was written for output fed into a delete (`show 1 | xargs rm`). An ALLOWLIST, never the
+// `mutating` denylist: a plain reader, and nothing else. Under xargs the fed text becomes ARGUMENTS, so there only
+// readers with no output-file or command form (cat, head, tail, wc, grep: never sort -o, uniq's second file, rg --pre,
+// less), and only when the engine ran without --print: then its output is the engine's own text (a count, the
+// columns, the saved file's path), never record data that could name a path. Anything else after any engine run is
+// judged as before. (Measured 12/14 on 1.11.53: this rule only ever sees the pipe readers and xargs; `| python3 -c`,
+// `| sh`, `| sed` after an engine run were already allowed, never seen here, and are unchanged: a card of its own.)
+const ENGINE_READ_VERBS = new Set(['get', 'query', 'image']);
+const ENGINE_OUTPUT_READERS = new Set(['grep', 'egrep', 'fgrep', 'rg', 'head', 'tail', 'cut', 'sort', 'uniq', 'wc', 'tr', 'jq', 'cat', 'less', 'more', 'column']);
+const ENGINE_OUTPUT_XARGS_READERS = new Set(['cat', 'head', 'tail', 'wc', 'grep', 'egrep', 'fgrep']);
+function engineVerb(up, ctx) {
+  const vals = (up.args || []).map((w) => wordValue(w, ctx));
+  const at = vals.findIndex((a) => a !== null && /dataverse-write\.js$/i.test(a));
+  return at >= 0 ? vals[at + 1] : null;
+}
+function readsEngineOutputOnly(c, up, ctx) {
+  const wr = c.wrappers || [];
+  if (!wr.length) return ENGINE_OUTPUT_READERS.has(c.name);
+  if (wr.some((w) => w !== 'xargs')) return false;
+  if ((up.args || []).map((w) => wordValue(w, ctx)).some((a) => a === null || /^--print$/i.test(a))) return false;
+  return ENGINE_OUTPUT_XARGS_READERS.has(c.name);
+}
 
 function feedVerdict(c, ctx, pipe) {
   if (c.pos === 0) return null;
@@ -1574,7 +1600,12 @@ function feedVerdict(c, ctx, pipe) {
     // removes is stopped below, by the plugin path the variable holds. Handing the path of a saved read to a reader is
     // ordinary work (a week of real calls, 12/15/26).
     const acts = SP.SHELLS.has(c.name) || (c.fromStdin && (up.args || []).some((w) => literal(w) === '--print'));
-    if (up.shell !== 'ps' && (I.isEngineRun(up.src || '') || (acts && runsEngine(up, ctx)))) return tag(MSG.store, 'pipe-feed', 'engine output');
+    if (up.shell !== 'ps' && I.isEngineRun(up.src || '')) {
+      // A read verb's output fed only to a plain reader (#6j9RmqMqXvjcM6fr, F-1512).
+      if (ENGINE_READ_VERBS.has(engineVerb(up, ctx)) && readsEngineOutputOnly(c, up, ctx)) continue;
+      return tag(MSG.store, 'pipe-feed', 'engine output');
+    }
+    if (up.shell !== 'ps' && acts && runsEngine(up, ctx)) return tag(MSG.store, 'pipe-feed', 'engine output');
     const words = up.args && up.args.length ? up.args : [];
     const reached = new Set();
     if (LISTERS.has(up.name) && !words.some((w) => !/^-/.test(literal(w) || '-')) && ctx.here) {
@@ -1706,7 +1737,11 @@ function groupByPipeline(cmds) {
 // `names`: the words that name variables; one the guard cannot read could be any of them.
 const forget = (names, c, ctx) => {
   for (const L of names) {
-    if (L === null) for (const k of ctx.vars.keys()) ctx.vars.set(k, null);
+    if (L === null) {
+      for (const k of ctx.vars.keys()) ctx.vars.set(k, null);
+      // and the names read from the environment when the line has not set them (port review r1 F6, 12/21/26)
+      for (const k of ['LOCALAPPDATA', 'APPDATA']) ctx.vars.set(varKey(k, c.shell), null);
+    }
     else if (L && !/^-/.test(L)) ctx.vars.set(varKey(L.replace(/\[.*$/, ''), c.shell), null);
   }
 };
@@ -1719,14 +1754,24 @@ function applyEffects(c, ctx) {
     const standalone = c.kind === 'control' || !c.word;
     if (!standalone) continue;
     const key = varKey(a.name, c.shell);
-    if (a.dynamic || !a.value) { ctx.vars.set(key, null); continue; }
+    // NAME+=value adds to the old value: unknown, never the added part alone (#6j9RmqMqXvjcM6fr, 12/14/26; it was read
+    // as NAME=value, so `P=$HOME; P+=/<store>/plans` was judged as a write to /<store>/plans)
+    if (a.dynamic || !a.value || a.append) { ctx.vars.set(key, null); continue; }
     ctx.vars.set(key, mayStand(c, key, ctx) ? null : wordValue(a.value, ctx));
   }
   if (c.kind !== 'cmd' || !c.word) return;
   if (['export', 'declare', 'typeset', 'local', 'readonly'].includes(c.name)) {
     for (const w of c.args) {
       const a = SP.splitAssign(w);
-      if (a) { const key = varKey(a.name, c.shell); ctx.vars.set(key, mayStand(c, key, ctx) ? null : wordValue(a.value, ctx)); }
+      if (a) { const key = varKey(a.name, c.shell); ctx.vars.set(key, a.append || mayStand(c, key, ctx) ? null : wordValue(a.value, ctx)); } // `export P+=/` too (port review r1 F3)
+      else {
+        // A quoted `export "NAME=..."` is not split, yet Bash sets NAME: unknown (port review r2, 12/21/26). A word the guard
+        // cannot read could set any name.
+        const L = literal(w);
+        const m = L !== null && /^([A-Za-z_]\w*)\+?=/.exec(L);
+        if (m) ctx.vars.set(varKey(m[1], c.shell), null);
+        else if (L === null) forget([null], c, ctx);
+      }
     }
   }
   // The name Bash fills when the line gives none (taken as filled either way), and `read -aNAME` (1.11.55 C1 review F7).
@@ -1761,13 +1806,58 @@ function applyEffects(c, ctx) {
   if (c.name === 'popd' || c.name === 'pop-location') ctx.here = null;
 }
 
+// A `for` loop over plain words (#6j9RmqMqXvjcM6fr, Dylan 12/14/26 "Loop expansion, build it now"): the rest of the line
+// is judged once per word, the loop variable holding that word, so a target built from it is a known place. Only a
+// POSIX `for NAME in` list whose every word is a literal with no glob or brace character, 1 to LOOP_MAX_WORDS of them,
+// and only while the line's budget lasts (nested loops multiply); anything else leaves the variable unknown, as before.
+// Built so nothing carries from one pass to the next (advisor 12/14, two rounds: a list of shapes kept missing one, e.g.
+// `cp q "$HOME/$P$a"; P=$a` reading the PREVIOUS pass's value). Each pass starts with EVERY name the rest of the line
+// sets made unknown (`loopNames`), so a name is known only once this pass has set it. What that cannot model stops the
+// expansion instead (`loopUnmodelled`): a change of folder, a builtin that sets names the guard does not follow, a
+// break / continue, and an assignment that may not run (after && / ||, inside if / while / case, or in a loop that may
+// not run at all), since a skipped assignment leaves an earlier value the guard never saw.
+const LOOP_MAX_WORDS = 32;
+const LOOP_BUDGET = 64;
+const DECLARERS = new Set(['export', 'declare', 'typeset', 'local', 'readonly']);
+const LOOP_STATE_CMDS = new Set(['cd', 'chdir', 'pushd', 'popd', 'set-location', 'sl', 'push-location', 'pop-location', 'read', 'mapfile', 'readarray', 'eval', 'source', '.', 'let', 'getopts', 'break', 'continue']);
+const standaloneSets = (c) => (c.kind === 'control' || !c.word) && (c.assigns || []).some((a) => a.value || a.append);
+const declares = (c) => c.kind === 'cmd' && !!c.word && DECLARERS.has(c.name) && (c.args || []).some((w) => SP.splitAssign(w));
+function loopUnmodelled(rest, header) {
+  for (const c of rest) {
+    if ((standaloneSets(c) || declares(c)) && (c.cond || header.cond)) return true;
+    if (c.kind !== 'cmd' || !c.word) continue;
+    if (LOOP_STATE_CMDS.has(c.name)) return true;
+    if (c.name === 'printf' && c.args && c.args.length && /^-v/.test(literal(c.args[0]) ?? '-v')) return true;
+  }
+  return false;
+}
+function loopNames(rest) {
+  const names = new Set();
+  for (const c of rest) {
+    for (const a of c.assigns || []) names.add(varKey(a.name, c.shell));
+    if (declares(c)) for (const w of c.args) { const a = SP.splitAssign(w); if (a) names.add(varKey(a.name, c.shell)); }
+  }
+  return names;
+}
+function loopWords(c, ctx, rest) {
+  if (c.shell !== 'posix' || c.control !== 'for' || c.loopKeyword !== 'for' || !c.forList || c.assigns.length !== 1 || !ctx.loops) return null;
+  if (loopUnmodelled(rest, c)) return null;
+  const words = c.forList.map(literal);
+  // whitespace too: an unquoted $a splits, so one word "x <path>" is two arguments to the shell (advisor 12/14)
+  if (!words.length || words.length > LOOP_MAX_WORDS || words.some((w) => w === null || /[\s*?[\]{}]/.test(w))) return null;
+  if (words.length > ctx.loops.left) return null;
+  ctx.loops.left -= words.length;
+  return words;
+}
+
 function judge(cmds, ctx, env) {
   let ask = null;
   const pipes = groupByPipeline(cmds);
-  for (const c of cmds) {
+  for (let i = 0; i < cmds.length; i += 1) {
+    const c = cmds[i];
     ctx.shell = c.shell; // how this command's variable names are read (varKey)
     if (c.nested.length) {
-      const r = judge(c.nested, { here: ctx.here, vars: new Map(ctx.vars) }, env);
+      const r = judge(c.nested, { here: ctx.here, vars: new Map(ctx.vars), loops: ctx.loops }, env);
       ctx.shell = c.shell;
       if (typeof r === 'string') return r;
       if (r && !ask) ask = r;
@@ -1775,7 +1865,32 @@ function judge(cmds, ctx, env) {
     const r = judgeOne(c, ctx, env, pipes.get(c.pipeline) || [c]);
     if (typeof r === 'string') return r;
     if (r && !ask) ask = r;
+    // A loop that may not run leaves its variable's earlier value possible: when the line gave that name any value (or made
+    // it unknown), the loop is not expanded (port review r1 F4 and r2, 12/21/26: `false && for P in /tmp` judged P as /tmp,
+    // also when P held $HOME and the store was reached through P's suffix).
+    const stood = c.control === 'for' && (c.assigns || []).length === 1 && !!c.cond && ctx.vars.has(varKey(c.assigns[0].name, c.shell));
     applyEffects(c, ctx);
+    const rest = cmds.slice(i + 1);
+    const words = stood ? null : loopWords(c, ctx, rest);
+    if (words) {
+      const names = loopNames(rest);
+      const loopKey = varKey(c.assigns[0].name, c.shell);
+      let carried = false;
+      let passAsk = null;
+      for (const w of words) {
+        const sub = { ...ctx, vars: new Map(ctx.vars) };
+        for (const n of names) sub.vars.set(n, null);
+        sub.vars.set(loopKey, w);
+        const r2 = judge(rest, sub, env);
+        if (typeof r2 === 'string') return r2;
+        if (r2 && !passAsk) passAsk = r2;
+        // A name the guard saw change WITHOUT an assignment (`unset`, advisor round 3) would carry into the next pass
+        // at a value no pass was judged with: fall back to judging the loop as on 1.11.53 (variable unknown).
+        const keys = new Set([...ctx.vars.keys(), ...sub.vars.keys()]);
+        if (sub.here !== ctx.here || [...keys].some((k) => k !== loopKey && !names.has(k) && sub.vars.get(k) !== ctx.vars.get(k))) carried = true;
+      }
+      if (!carried) return ask || passAsk;
+    }
   }
   return ask;
 }
@@ -1878,7 +1993,7 @@ function shellVerdict(command, cwd = null, shell = 'posix', { ctx = null, depth 
     namesPlugin: I.PLUGIN_IN_TEXT.test(textIn),
   };
   env.protectedNamed = env.namesStore || env.namesPlugin;
-  return judge(cmds, { here, vars: ctx ? new Map(ctx.vars) : new Map() }, env);
+  return judge(cmds, { here, vars: ctx ? new Map(ctx.vars) : new Map(), loops: (ctx && ctx.loops) || { left: LOOP_BUDGET } }, env);
 }
 
 // ---------- Write / Edit ----------

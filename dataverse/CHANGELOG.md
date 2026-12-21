@@ -3,6 +3,26 @@
 One line per release from 1.11.5. Earlier releases are described in their pull requests and squash commits
 (`git log -- dataverse hooks`).
 
+- **1.11.57** (2026-12-21: a guard LOOSENING, its own release; cards #6j9RmqMqXvjcM6fr and #L58Jxcprqv2Vh63f)
+  - **Reading the engine's read output** (F-1512): the output of `get`, `query` or `image` fed to a plain reader (grep, head,
+    tail, cut, sort, uniq, wc, tr, jq, cat, less, more, column) is allowed. Under `xargs` only cat, head, tail, wc and grep, and
+    only when the engine ran without `--print`. `show`, a verb the guard cannot read and every delete still block.
+  - **Loops over plain words** (D-3174, F-1415): `for NAME in w1 w2 ...` is judged once per word, so a target built from the
+    variable is a known place, judged as if typed out. Not expanded (decides as before): globs, variables, command output,
+    braces, more than 32 words or 64 checks a line, a folder change, `read`/`eval`/`source`/`printf -v`, `break`/`continue`,
+    an assignment that may not run, and any state carried from one pass to the next.
+  - **`NAME+=value` is unknown** everywhere (it was read as `NAME=value`): a small tightening outside loops too.
+  - **`$LOCALAPPDATA` and `$APPDATA` in a Bash line** resolve from the hook's environment (R-1495); a value set on the line wins,
+    and the store and the plugin reached through them still block.
+  - Ported 12/21 onto 1.11.56 by a three-way merge (base = staging's guard when the copy was taken 12/14). 1.11.55 already
+    carried the `cond`/`frames` marks; this release adds the loop keyword, `+=` and the read-verb allowlist, which reads the
+    engine path with its variables filled in.
+  - Port review (Codex, 2 rounds, 12/21) found lines the port let through; fixed with tests: a loop after `&&` / `||` over a
+    name the line had already set is not expanded (a skipped loop leaves the earlier value); `eval` and `source` also make
+    `$LOCALAPPDATA` and `$APPDATA` unknown; `export P+=...` and a quoted `export "NAME=..."` make the name unknown. Three
+    allows already in 1.11.56 (a variable holding `--print` or a shell option; a conditional assignment over `$HOME`) went
+    to the fix pool, card #LcVWq9f5Qcqcrrp5.
+
 - **1.11.56** (2026-12-21: the pooled fixes, staged 2026-12-16; no guard change)
   - **Two duplicates merged into one record can be undone together** (pool #L7vQmRwq7j8qppx8). Each merge's filled fields were
     compared with the live record, so the later merge made the earlier one look edited and its old values were left out. The
