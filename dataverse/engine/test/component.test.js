@@ -1589,3 +1589,53 @@ test('flow definitions: a null-valued key equals an absent key; array nulls stil
   assert.notEqual(C.snapshot('workflows', row(cd({ list: [null] }))).hash, C.snapshot('workflows', row(cd({ list: [] }))).hash);
   assert.notEqual(C.snapshot('workflows', row(cd({ templateName: 'x' }))).hash, C.snapshot('workflows', row(cd({}))).hash);
 });
+
+// Pool #LQ95fJj8vxJm37Wv: Power Automate refuses an expression over 8,192 characters at save; plan refuses it first.
+test('validate: a flow expression over 8,192 characters is refused, naming the step, the field and both numbers', () => {
+  const s = 'a'.repeat(64);
+  const base = { component: { set: 'workflows', id: IDS.flow, name: 'Add Soft Credit' }, mode: 'update', snapshot_hash: s, intent: { verb: 'update', component: 'flow', name: 'Add Soft Credit', changed: ['actions'] } };
+  const errs = (cd) => C.validateComponentJob(job({ ...base, definition: { clientdata: cd } }), { envs: ENVS }).errors.join('\n');
+  const step = (inputs, wrap = (a) => a) => { const cd = flowCd(); cd.properties.definition.actions = { ...cd.properties.definition.actions, ...wrap({ Compose_Why: { type: 'Compose', inputs, runAfter: {} } }) }; return cd; };
+  const expr = (n) => `@concat('${'x'.repeat(n - 11)}')`; // n characters in all
+  assert.equal(expr(8192).length, 8192);
+  assert.equal(errs(step(expr(8192))), '', 'at the limit it plans');
+  assert.match(errs(step(expr(8193))), /Compose_Why.*inputs.*8193 characters.*8192/);
+  assert.match(errs(step({ body: { html: `<p>@{concat('${'x'.repeat(9057)}')}</p>` } })), /Compose_Why.*inputs\.body\.html.*9070 characters.*8192/);
+  // nested in a condition's else branch and in a switch case: named once, as the step itself
+  for (const wrap of [
+    (a) => ({ Check: { type: 'If', expression: {}, actions: {}, else: { actions: a }, runAfter: {} } }),
+    (a) => ({ Pick: { type: 'Switch', expression: 'x', cases: { One: { case: '1', actions: a } }, default: { actions: {} }, runAfter: {} } }),
+    (a) => ({ Pick: { type: 'Switch', expression: 'x', cases: {}, default: { actions: a }, runAfter: {} } }),
+  ]) {
+    const e = errs(step(expr(9000), wrap));
+    assert.match(e, /Compose_Why/);
+    assert.doesNotMatch(e, /Check|Pick/);
+    assert.equal(e.match(/9000 characters/g).length, 1, e);
+  }
+  // the trigger's own expressions count too
+  const cd = flowCd();
+  Object.values(cd.properties.definition.triggers)[0].conditions = [{ expression: expr(8300) }];
+  assert.match(errs(cd), /trigger .*conditions.*8300 characters/);
+});
+
+test('validate: long text that is not an expression, an escaped @@, and braces inside quotes are not miscounted', () => {
+  const at = C.longExpressions;
+  const one = (inputs) => at({ triggers: {}, actions: { S: { inputs } } });
+  assert.deepEqual(one('x'.repeat(20000)), []);
+  assert.deepEqual(one(`@@${'x'.repeat(9000)}`), []);
+  assert.deepEqual(one(`mail @@{${'x'.repeat(9000)}}`), []);
+  // two expressions, each under the limit, in one long text: not refused (how the platform counts those is not known)
+  assert.deepEqual(one(`@{a('${'x'.repeat(5000)}')} and @{b('${'x'.repeat(5000)}')}`), []);
+  // a brace or a doubled quote inside a quoted string does not end the expression
+  assert.equal(one(`@{concat('}','it''s }','${'x'.repeat(8200)}')}`).length, 1);
+  assert.equal(one(`@{concat('}')}${'x'.repeat(9000)}`).length, 0);
+});
+
+// Review round 1 F5 (1.11.56).
+test('flow definition: an expression over the limit in an output is named too', () => {
+  const at = C.longExpressions;
+  const x = (n) => `@concat('${'x'.repeat(n - 11)}')`;
+  assert.equal(x(8193).length, 8193);
+  assert.deepEqual(at({ outputs: { Result: { type: 'string', value: x(8192) } } }), []);
+  assert.match(at({ outputs: { Result: { type: 'string', value: x(8193) } } }).join(), /^output Result: the expression in value is 8193 characters/);
+});

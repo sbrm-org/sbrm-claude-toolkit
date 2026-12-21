@@ -326,13 +326,18 @@ function rolesNamed(dv, name) {
   return allRows(dv, `roles?$select=roleid,name,_parentrootroleid_value,_businessunitid_value,ismanaged&$filter=${enc(`name eq '${q(name)}'`)}`);
 }
 
+// null = Dataverse says the role does not exist. An empty answer says nothing either way, so it throws (1.11.56, pool
+// #LXP7ffX3mfc69gvv: after a delete it was reported as "still there").
 function readRole(dv, id) {
+  let r;
   try {
-    return dv.get(`roles(${id})?$select=roleid,name,_parentrootroleid_value,_businessunitid_value,ismanaged`);
+    r = dv.get(`roles(${id})?$select=roleid,name,_parentrootroleid_value,_businessunitid_value,ismanaged`);
   } catch (e) {
     if (e instanceof DataverseError && /0x80040217|does not exist/i.test(`${e.code} ${e.message}`)) return null;
     throw e;
   }
+  if (!r || !r.roleid) throw new Error(`Dataverse answered the read of role ${id} with nothing in it`);
+  return r;
 }
 
 function rootUnit(dv) {

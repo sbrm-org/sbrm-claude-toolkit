@@ -582,3 +582,30 @@ test('a new role answered without its id and not found by name is logged as made
   assert.equal(res.entry.rows[0].changes[0].new_text, 'not made');
   await assert.rejects(S.planSecurityRoleRevert(dv, entryFrom(res), ctx()), /did not make a role/);
 });
+
+// Pool #LXP7ffX3mfc69gvv (3): an empty but successful read after a delete says nothing about the role.
+test('a role deletion read back as an empty answer is not known, never "still there"', async () => {
+  for (const empty of [{}, null, '']) {
+    const dv = dvAs();
+    const made = await applied(await S.planSecurityRole(dv, valid(job()), ctx()), dv);
+    const undo = await S.planSecurityRoleRevert(dv, entryFrom(made.res), ctx());
+    const get = dv.get.bind(dv);
+    const del = dv.deleteRole.bind(dv);
+    let gone = false;
+    dv.deleteRole = (...a) => { const r = del(...a); gone = true; return r; };
+    dv.get = (p, o) => (gone && /^roles\(/.test(p) ? empty : get(p, o));
+    const { res } = await applied(undo, dv);
+    assert.match(res.entry.rows[0].outcome, /^read-back failed/);
+    assert.equal(res.entry.rows[0].changes[0].new_text, 'not known: it could not be read back');
+  }
+});
+
+// (4): the count line says a role was made although it did not get its privileges.
+test('the log count line says when a role was made but not finished', async () => {
+  const log = require('../lib/log');
+  const row = (outcome) => ({ outcome });
+  assert.equal(log.unverified({ rows: [row('part-way: the role was made, but x')] }), ' (1 of them landed only part-way)');
+  assert.equal(log.unverified({ rows: [row('read-back failed: x'), row('part-way: x'), row('part-way: y'), row('written')] }), ' (1 of them went through but could not be verified; 2 of them landed only part-way)');
+  assert.equal(log.unverified({ rows: [row('read-back failed: x')] }), ' (1 of them went through but could not be verified)');
+  assert.equal(log.unverified({ rows: [row('failed: x'), row('written')] }), '');
+});

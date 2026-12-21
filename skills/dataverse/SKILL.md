@@ -146,9 +146,8 @@ Verify the path on first use and say it in full whenever you hand the person a c
    value), `kind: "role"` (who holds a security role), `kind: "appuser"` (an application user for a server job's
    Entra app), `kind: "securityrole"` (a new SBRM security role, or privileges given to or taken off one), `kind: "duperule"` (a
    duplicate-detection rule) or `kind: "command"` (hide a built-in button), see below. Save it in `~/.sbrm-dataverse/jobs/`,
-   never in a git folder (Recovery job files there are refused), with your file-writing tool, not a
-   shell command: the guard blocks a shell line that writes into that folder, so `plan` goes in a
-   command of its own.
+   never in a git folder (Recovery job files there are refused). Prefer your file-writing tool to a
+   shell command, so the person can read the whole job as written. Run `plan` as a command of its own.
 3. **Run `plan <job.json>`.** Planning only reads; nothing changes. If it refuses, or rows were left
    out, tell the person which and why and stop there. The engine checks your `intent` against the job
    and refuses the plan if they disagree.

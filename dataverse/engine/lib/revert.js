@@ -18,6 +18,7 @@
 const { validateJob, BIND_KEY } = require('./contract');
 const { planJob, same, PlanRefused } = require('./resolve');
 const { loadTable, refTable, OWNER, ownerSetOf } = require('./meta');
+const { DataverseError } = require('./cli');
 const { LOG_SET, MAX_PARTS, sha256, tooLargeToUndo } = require('./log');
 const severity = require('./severity');
 
@@ -115,8 +116,7 @@ function localStamp(iso) {
 }
 
 // "/<set>(<guid>)" for a lookup's old value. The set comes from the navigation property's own
-// relationship, so it is exact for an ordinary lookup. A polymorphic one (Customer) has one nav per
-// target table; if the old record was the OTHER kind, plan finds no such record and refuses the row.
+// relationship, so it is exact for an ordinary lookup; undoLookup below handles one with several sides.
 function bindFor(dv, table, navKey, guid) {
   if (guid === null || guid === undefined) return null;
   const nav = table.navs.get(BIND_KEY.exec(navKey)[1]);
@@ -125,6 +125,36 @@ function bindFor(dv, table, navKey, guid) {
   // users, and the plan refuses the row as "does not exist".
   if (nav.referenced === OWNER) return `/${ownerSetOf(dv, guid) || 'systemusers'}(${String(guid).toLowerCase()})`;
   return `/${refTable(dv, table, nav.referenced).set}(${String(guid).toLowerCase()})`;
+}
+
+// { key, value } putting a lookup's old value back. A lookup with several sides (Customer) has one navigation property per
+// target table and the log keeps only the id, so an old record not found on the side that was written is looked for on the
+// others (1.11.56, pool #L3xCvHWGjfRJfFh3: the undo of a donor moved between an account and a person was refused). Found on
+// none, or its own side not readable: the side that was written, and the plan refuses the row as "does not exist".
+function undoLookup(dv, table, navKey, guid) {
+  const own = { key: navKey, value: bindFor(dv, table, navKey, guid) };
+  const name = BIND_KEY.exec(navKey)[1];
+  const nav = table.navs.get(name);
+  if (own.value === null) return own;
+  const others = [...table.navs].filter(([n, x]) => n !== name && x.attr === nav.attr);
+  if (!others.length) return own;
+  const id = String(guid).toLowerCase();
+  const look = (referenced) => {
+    const ref = refTable(dv, table, referenced);
+    try {
+      dv.get(`${ref.set}(${id})?$select=${ref.primaryName}`);
+      return { found: true, set: ref.set };
+    } catch (e) {
+      if (!(e instanceof DataverseError)) throw e;
+      return { absent: e.code === '0x80040217' || e.status === 404 }; // Dataverse's own "no such record", as in component.js
+    }
+  };
+  if (!look(nav.referenced).absent) return own;
+  for (const [n, x] of others) {
+    const r = look(x.referenced);
+    if (r.found) return { key: `${n}@odata.bind`, value: `/${r.set}(${id})` };
+  }
+  return own;
 }
 
 function inactiveStatus(dv, table) {
@@ -175,13 +205,16 @@ function buildJob(dv, entry) {
       const changes = r.changes || [];
       if (!changes.length) continue;
       const body = {};
+      const keyOf = new Map(); // column written -> the key that undoes it (another side of the same lookup when it moved)
       for (const c of changes) {
-        body[c.column] = BIND_KEY.test(c.column) ? bindFor(dv, table, c.column, c.old) : c.old;
+        const back = BIND_KEY.test(c.column) ? undoLookup(dv, table, c.column, c.old) : { key: c.column, value: c.old };
+        body[back.key] = back.value;
+        keyOf.set(c.column, back.key);
         verify.add(BIND_KEY.test(c.column) ? table.navs.get(BIND_KEY.exec(c.column)[1]).attr : c.column);
       }
       rows.push({ name: r.name, id: r.id, body });
       // A long new value may be kept as its hash only (lib/log.js fitForRow 'hashed'): compared by hash below.
-      expect.set(r.id, changes.map((c) => ({ key: c.column, value: c.new, hash: c.new_sha256, text: c.new_sha256 ? `(${c.new_length} characters)` : c.new_text, label: c.label })));
+      expect.set(r.id, changes.map((c) => ({ key: keyOf.get(c.column), value: c.new, hash: c.new_sha256, text: c.new_sha256 ? `(${c.new_length} characters)` : c.new_text, label: c.label })));
     } else {
       rows.push({ name: r.name, id: r.id, body: { statecode: 1, statuscode: status } });
       verify.add('statecode').add('statuscode');
