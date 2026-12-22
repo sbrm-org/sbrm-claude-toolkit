@@ -4,9 +4,8 @@
 
 // "token" but not "tokens": some live flows send max_tokens / max_completion_tokens (a count) in their request
 // bodies, the only false positives when this scan ran over every unmanaged flow in Donor App Dev and the Donor
-// App (10/7, 60 + 82 flows, locations only). Settings: across all five apps on 12/21/26, exactly three
-// non-Secret settings match, all three real secrets (sbrm_SecretId, sbrm_AIPaymentsOCRAPIKey,
-// sbrm_AIPaymentsAIEndpointAPIKey, Donor App and Donor App Dev), so no false positive.
+// App (10/7, 60 + 82 flows, locations only). Settings: across all five apps on 12/21/26, the only
+// non-Secret settings that match are real secrets, so no false positive.
 const SECRET_NAME = /secret|password|passwd|api.?key|apikey|token(?!s)|client.?secret|connection.?string|subscription.?key|access.?key|private.?key|credential/i;
 // Inside an `authentication` object: Basic password, Raw value, ClientCertificate pfx/password,
 // ActiveDirectoryOAuth secret (round 4: Raw auth keeps its secret in `value`).

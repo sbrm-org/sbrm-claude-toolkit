@@ -99,7 +99,7 @@ function validate({ env, raw, opt, envs }) {
 // One GET, or with `all` every page of a collection (up to `max` rows). Display labels are asked for, so a choice
 // or lookup also reads as text, as in `query`. Returns { body, rows, pages, truncated }.
 // Every answer passes lib/readredact.js before it is returned (1.11.58): a flow holding a plain-text secret, and a
-// plain secret setting's default or value, are never saved or printed. `hidden` says what was left out, in words.
+// plain secret setting's default or value, are not saved or printed by an ordinary read. `hidden` says what was left out, in words.
 function read(dv, p, opts = {}) {
   const r = readRaw(dv, p, opts);
   const { body, hidden } = redactBody(dv, r.body);

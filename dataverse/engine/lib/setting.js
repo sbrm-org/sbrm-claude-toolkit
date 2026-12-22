@@ -106,8 +106,8 @@ function typeProblem(type, value) {
   return `a setting of type ${type} is not one this engine knows`;
 }
 
-// The definition WITHOUT its default (1.11.58): a plain Text setting can hold a secret in its default (the Donor
-// App's sbrm_SecretId does), so the default is read only after the name rule below has cleared the setting.
+// The definition WITHOUT its default (1.11.58): a plain Text setting can hold a secret in its default (one
+// did, 12/21/26), so the default is read only after the name rule below has cleared the setting.
 function readDefinition(dv, schemaname) {
   const rows = dv.get(`${DEF_SET}?$select=environmentvariabledefinitionid,schemaname,displayname,type,ismanaged,statecode&$filter=${enc(`schemaname eq '${q(schemaname)}'`)}`).value || [];
   return rows.filter((r) => String(r.schemaname) === schemaname);
@@ -393,7 +393,7 @@ async function planSettingRevert(dv, entry, ctx) {
   if (!['applied', 'applied with problems'].includes(entry.outcome)) throw new PlanRefused([`that change's outcome is "${entry.outcome}"; there is nothing to undo`], 'nothing_to_undo');
   const row = (entry.rows || [])[0];
   // Sent and answered, but never read back: refused, and never called "did not land" (1.11.55, as kind appuser).
-  if (row && /^read-back mismatch/.test(String(row.outcome))) throw new PlanRefused(['that change read back differently from what was written, so nothing is undone from it (the value read back is not kept in the log). Read the setting, then change it back with a new job.'], 'nothing_to_undo');
+  if (row && /^read-back mismatch/.test(String(row.outcome))) throw new PlanRefused(['that change read back differently from what was written, so nothing is undone from it (from 1.11.58 the log keeps only whether it matched). Read the setting, then change it back with a new job.'], 'nothing_to_undo');
   if (row && /^read-back failed/.test(String(row.outcome))) throw new PlanRefused([`that change went through but could not be read back when it was made, so nothing is undone from it (${row.outcome}). Read the setting, then change it back with a new job.`], 'nothing_to_undo');
   if (!row || !obj(row.after) || !/^written/.test(String(row.outcome))) {
     throw new PlanRefused([`that change did not land (${row ? row.outcome : 'no row'}); there is nothing to undo`], 'nothing_to_undo');

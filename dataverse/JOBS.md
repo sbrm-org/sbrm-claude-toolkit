@@ -275,7 +275,9 @@ exactly as the setting stores it.
   in. **Can't be fully undone** when a flow that is on reads it: the flow acts on the new value from its
   next run. A solution carrying the value can set it back when it is imported again (that is how HGS's
   documents switch went to "no" on 12/4/2024), so say so if the plan lists one.
-- Undo: `revert` sets the old value back, only while the setting still holds what the plan wrote.
+- Undo: `revert` sets the old value back, only while the setting still holds what the plan wrote. From 1.11.58 the log
+  keeps the value WRITTEN, never one read back: a change whose read-back did not match is not undone (read the setting,
+  then set it with a new job), and a write that timed out is read again and logged "written" only if it holds the value.
 
 ## Security roles: `kind: "role"` (admin)
 

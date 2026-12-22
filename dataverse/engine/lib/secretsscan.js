@@ -5,8 +5,7 @@
 //      where in it, on or off;
 //   2. every setting that is not of type Secret whose schema or display name marks a credential
 //      (lib/secretnames.js). Its default and value are NEVER read, and whether it has either is not tested: the
-//      secret can sit in the default, a value row or both (12/21/26: all three Donor App Dev ones in value rows only,
-//      the Donor App's sbrm_SecretId in both). A listed setting is one to move to Key Vault and retire, whatever it holds;
+//      secret can sit in the default, a value row or both (12/21/26: both shapes seen). A listed setting is one to move to Key Vault and retire, whatever it holds;
 //   3. every flow that reads a setting from list 2 through a flow parameter (blank in the flow, so list 1 cannot see
 //      it; the value arrives at run time).
 // Exit 0 when all three are empty, 1 otherwise. Nothing is saved: the output is the answer.

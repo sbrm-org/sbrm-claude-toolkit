@@ -7,9 +7,8 @@ One line per release from 1.11.5. Earlier releases are described in their pull r
   - **A setting that keeps a secret as plain text is never read here.** A setting that is not of type Secret, whose name or
     display name marks a credential (secret, password, API key, token, ...), is refused by its name before its default or
     value is read, at plan and again at apply. Before, a plan read it and its "no current value" refusal printed the start of
-    the default, which is recorded as an event: the Donor App's `sbrm_SecretId` holds the Force Rollup client secret in its default.
-    Across all five apps exactly three settings match, all three real secrets.
-  - **`get` and `query` never save or print a plain-text secret.** A flow definition that holds one is replaced by a note
+    the default, which is recorded as an event. Across all five apps the only settings that match are real secrets.
+  - **An ordinary `get` or `query` does not save or print a plain-text secret.** A flow definition that holds one is replaced by a note
     naming where (never what); a clean flow is saved as read. A plain secret setting's default or value is not shown, nor one
     whose setting cannot be told (the names are looked up, never the value); a Secret setting's value is a Key Vault
     reference and is shown. The output names what was left out. The check reads column names, so `get` refuses the reads

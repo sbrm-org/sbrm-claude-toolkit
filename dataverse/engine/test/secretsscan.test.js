@@ -67,7 +67,7 @@ const withSecret = { properties: { connectionReferences: {}, definition: {
   actions: { HTTP: { type: 'Http', inputs: { method: 'GET', uri: 'https://x.invalid', authentication: { type: 'ActiveDirectoryOAuth', secret: C1 } } } } } } };
 // The parameter is bound to the plain setting but blank in the flow: list 1 cannot see it, list 3 must.
 const readsPlain = { properties: { connectionReferences: {}, definition: {
-  parameters: { 'OCR key (sbrm_AIPaymentsOCRAPIKey)': { type: 'String', defaultValue: '', metadata: { schemaName: 'sbrm_AIPaymentsOCRAPIKey' } } },
+  parameters: { 'OCR key (sbrm_ExampleOcrApiKey)': { type: 'String', defaultValue: '', metadata: { schemaName: 'sbrm_ExampleOcrApiKey' } } },
   triggers: { manual: { type: 'Request', inputs: {} } }, actions: {} } } };
 const clean = { properties: { connectionReferences: {}, definition: { triggers: { manual: { type: 'Request', inputs: {} } }, actions: { Compose: { type: 'Compose', inputs: 'hi' } } } } };
 const DEFS = 'environmentvariabledefinitions?$select=environmentvariabledefinitionid,schemaname,displayname,type,ismanaged,statecode';
@@ -81,14 +81,14 @@ test('secrets-scan names every flow holding a secret, every plain secret setting
   const dv = reader(answers({
     defs: [
       { environmentvariabledefinitionid: 'a1', schemaname: 'sbrm_SecretId', displayname: 'SecretId', type: 100000000, ismanaged: false },
-      { environmentvariabledefinitionid: 'a2', schemaname: 'sbrm_AIPaymentsOCRAPIKey', displayname: 'AI Payments OCR API Key', type: 100000000, ismanaged: false },
-      { environmentvariabledefinitionid: 'a3', schemaname: 'sbrm_ForceRollupClientSecret', displayname: 'Force Rollup client secret', type: 100000005, ismanaged: false },
+      { environmentvariabledefinitionid: 'a2', schemaname: 'sbrm_ExampleOcrApiKey', displayname: 'Example OCR API Key', type: 100000000, ismanaged: false },
+      { environmentvariabledefinitionid: 'a3', schemaname: 'sbrm_ExampleClientSecret', displayname: 'Example client secret', type: 100000005, ismanaged: false },
       { environmentvariabledefinitionid: 'a4', schemaname: 'sbrm_BatchSize', displayname: 'Batch Size', type: 100000001, ismanaged: false },
       { environmentvariabledefinitionid: 'a5', schemaname: 'sbrm_VendorThing', displayname: 'Vendor API Key', type: 100000000, ismanaged: false },
     ],
     flows: [
-      flow('b7645a25-3a36-ef11-8409-000d3a58b9dc', 'Child Flow - Force Rollup', 1, withSecret),
-      flow('c0000000-0000-0000-0000-000000000002', 'AI OCR', 0, readsPlain),
+      flow('c0000000-0000-0000-0000-0000000000b1', 'Child Flow - Example Rollup', 1, withSecret),
+      flow('c0000000-0000-0000-0000-000000000002', 'Example OCR', 0, readsPlain),
       flow('c0000000-0000-0000-0000-000000000003', 'Clean', 1, clean),
       flow('c0000000-0000-0000-0000-000000000004', 'Cut', 0, `{"oops ${C1}`),
     ],
@@ -97,12 +97,12 @@ test('secrets-scan names every flow holding a secret, every plain secret setting
   const { code, out } = go(['secrets-scan', 'donorapp'], deps(dv));
   assert.equal(code, 1, out);
   assert.ok(!out.includes(C1), 'a value was printed');
-  assert.match(out, /Flows holding a plain-text secret: 1\n  Child Flow - Force Rollup \(on\) b7645a25-3a36-ef11-8409-000d3a58b9dc\n    at parameter "SecretId \(sbrm_SecretId\)", step "HTTP" \(its authentication secret\)/);
-  assert.match(out, /named like a credential\): 3\n  sbrm_AIPaymentsOCRAPIKey \('AI Payments OCR API Key'\)\n  sbrm_SecretId \('SecretId'\)\n  sbrm_VendorThing \('Vendor API Key'\)\n/);
-  assert.doesNotMatch(out, /sbrm_ForceRollupClientSecret|sbrm_BatchSize/, 'a Secret setting holds a vault reference; an ordinary one is not a secret');
+  assert.match(out, /Flows holding a plain-text secret: 1\n  Child Flow - Example Rollup \(on\) c0000000-0000-0000-0000-0000000000b1\n    at parameter "SecretId \(sbrm_SecretId\)", step "HTTP" \(its authentication secret\)/);
+  assert.match(out, /named like a credential\): 3\n  sbrm_ExampleOcrApiKey \('Example OCR API Key'\)\n  sbrm_SecretId \('SecretId'\)\n  sbrm_VendorThing \('Vendor API Key'\)\n/);
+  assert.doesNotMatch(out, /sbrm_ExampleClientSecret|sbrm_BatchSize/, 'a Secret setting holds a vault reference; an ordinary one is not a secret');
   assert.match(out, /read one of those settings at run time: 2\n/);
-  assert.match(out, /AI OCR \(off\) c0000000-0000-0000-0000-000000000002: sbrm_AIPaymentsOCRAPIKey/);
-  assert.match(out, /Child Flow - Force Rollup \(on\) b7645a25-3a36-ef11-8409-000d3a58b9dc: sbrm_SecretId/);
+  assert.match(out, /Example OCR \(off\) c0000000-0000-0000-0000-000000000002: sbrm_ExampleOcrApiKey/);
+  assert.match(out, /Child Flow - Example Rollup \(on\) c0000000-0000-0000-0000-0000000000b1: sbrm_SecretId/);
   assert.match(out, /could not be checked: 1\n  Cut \(off\)/);
   assert.match(out, /Not clean\./);
   assert.doesNotMatch(out, /\bClean \(/, 'a clean flow is not listed');

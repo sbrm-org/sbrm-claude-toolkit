@@ -73,8 +73,8 @@ function data() {
       def(IDS.defaultOnlyDef, 'sbrm_EmailEnable', 'Email - Enable', TYPE.yesno, 'no'),
       def(IDS.msDef, 'msdyn_SLAWebClientDeprecationAcknowledge', 'SLA Acknowledge', TYPE.number, '0', { ismanaged: true }),
       def(IDS.twoDef, 'sbrm_Twice', 'Twice', TYPE.text, ''),
-      // Plain Text settings that hold a secret (the Donor App's sbrm_SecretId shape, read 12/21/26: type String,
-      // the secret in the default; and one with a value row, the Donor App Dev shape). Their default and value are
+      // Plain Text settings that hold a secret (both shapes seen 12/21/26: type String,
+      // the secret in the default; and one with a value row). Their default and value are
       // CANARIES: the fake throws if any read selects them, and tests search every output for them.
       def(IDS.plainSecretDef, 'sbrm_SecretId', 'SecretId', TYPE.text, CANARY.def),
       def(IDS.plainKeyDef, 'sbrm_VendorThing', 'Vendor API Key', TYPE.text, CANARY.def2),

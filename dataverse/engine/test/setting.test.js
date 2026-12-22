@@ -405,8 +405,7 @@ test('a setting change that was refused is still logged failed', async () => {
 
 // ---- 1.11.58 (the Key Vault card #6hhgrG96Mm4PpFRJ; design vault_move_toolkit\DESIGN_v2_fable.md s1.2) ----
 
-// A plain Text setting that holds a secret (the Donor App's sbrm_SecretId: the Force Rollup client secret in its
-// default) was READ by every plan and its default printed in the "no current value" refusal, which is recorded as
+// A plain Text setting that holds a secret (one held a live client secret in its default, 12/21/26) was READ by every plan and its default printed in the "no current value" refusal, which is recorded as
 // an event. Now its name alone refuses it, before its default or value is ever selected.
 const { CANARY } = require('./fake_setting');
 const canaryIn = (x) => Object.values(CANARY).some((c) => JSON.stringify(x === undefined ? null : x).includes(c));

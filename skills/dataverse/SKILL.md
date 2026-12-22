@@ -73,9 +73,12 @@ and do not report it: switch to the engine. It is a licensing matter for Dylan, 
 - Only this app's data API is read: a full address, `..`, `$batch` and the raw `/$value` form are refused.
 - A misspelt table, column or filter comes back with Dataverse's message; fix the path and run it again. It is not
   something to report.
-- **A plain-text secret is never saved or printed** (1.11.58, `get` and `query`): a flow that holds one comes back as
+- **A plain-text secret is not saved or printed by an ordinary read** (1.11.58, `get` and `query`): a flow that holds one comes back as
   a note naming where it sits, and a setting that keeps a secret as plain text comes back with its default or value
   left out. The output says what was left out. Never try to read it another way: the secret belongs in Key Vault.
+  For the same reason `get` refuses a column read by path (`workflows(<id>)/clientdata`: use `?$select=` instead), and
+  `fetchXml`, `$apply` or `$compute` on or reaching flows or app settings, or asking for every column: use `$select` and
+  `$filter`. These refusals are not something to report.
 
 ### `secrets-scan`: where an app still keeps a secret as plain text
 

@@ -1,7 +1,6 @@
 'use strict';
-// 1.11.58 (the Key Vault card #6hhgrG96Mm4PpFRJ): `get` and `query` never save or print a plain-text secret. The
-// 12/21/26 case: an ordinary read of a Donor App flow and of an environment variable printed the live Force Rollup
-// client secret. Every answer below carries CANARY values; none may survive into what is returned, saved or printed.
+// 1.11.58 (the Key Vault card #6hhgrG96Mm4PpFRJ): an ordinary `get` or `query` does not save or print a plain-text
+// secret. The 12/21/26 case: an ordinary read of a flow and of an environment variable printed a live client secret. Every answer below carries CANARY values; none may survive into what is returned, saved or printed.
 const test = require('node:test');
 const assert = require('node:assert/strict');
 const fs = require('fs');
@@ -21,7 +20,7 @@ const C2 = 'CANARYdefaultValueSecret987654321zz';
 const C3 = 'CANARYvalueRowSecret55555555555yy';
 const seen = (x) => [C1, C2, C3].filter((c) => JSON.stringify(x).includes(c));
 
-const DEF_SECRET = '01f88340-283d-ef11-8409-6045bd07db96';
+const DEF_SECRET = 'c0000000-0000-0000-0000-0000000000b2';
 const DEF_PLAIN = '11111111-283d-ef11-8409-6045bd07db96';
 const DEF_VAULT = '22222222-283d-ef11-8409-6045bd07db96';
 
@@ -38,7 +37,7 @@ const cleanFlow = () => JSON.stringify({ properties: { connectionReferences: {},
 const DEFS = {
   [DEF_SECRET]: { environmentvariabledefinitionid: DEF_SECRET, schemaname: 'sbrm_SecretId', displayname: 'SecretId', type: 100000000 },
   [DEF_PLAIN]: { environmentvariabledefinitionid: DEF_PLAIN, schemaname: 'sbrm_BatchSize', displayname: 'Batch Size', type: 100000001 },
-  [DEF_VAULT]: { environmentvariabledefinitionid: DEF_VAULT, schemaname: 'sbrm_ForceRollupClientSecret', displayname: 'Force Rollup client secret', type: 100000005 },
+  [DEF_VAULT]: { environmentvariabledefinitionid: DEF_VAULT, schemaname: 'sbrm_ExampleClientSecret', displayname: 'Example client secret', type: 100000005 },
 };
 
 // A read connection: answers by path prefix, and the names-only definition lookup. It refuses any lookup that
@@ -61,11 +60,11 @@ function reader(answer) {
 }
 
 test('a flow holding a plain-text secret is not shown; the note names where, never what', () => {
-  const body = { value: [{ workflowid: 'b7645a25-3a36-ef11-8409-000d3a58b9dc', name: 'Child Flow - Force Rollup', clientdata: rollupFlow() }] };
+  const body = { value: [{ workflowid: 'c0000000-0000-0000-0000-0000000000b1', name: 'Child Flow - Example Rollup', clientdata: rollupFlow() }] };
   const { hidden } = redactBody(reader({}), body);
   assert.deepEqual(seen(body), []);
   assert.match(body.value[0].clientdata, /^\(not shown: this flow holds a plain-text secret at parameter "SecretId \(sbrm_SecretId\)", step "HTTP" \(its authentication secret\)\)$/);
-  assert.deepEqual(hidden, ['the definition of Child Flow - Force Rollup (it holds a plain-text secret)']);
+  assert.deepEqual(hidden, ['the definition of Child Flow - Example Rollup (it holds a plain-text secret)']);
 });
 
 test('a clean flow is left exactly as read', () => {
@@ -124,7 +123,7 @@ test('a value row expanded under its definition is judged by that definition', (
 });
 
 test('get: the saved file and the returned body hold no secret; the function that returns a secret is refused', () => {
-  const dv = reader({ value: [{ workflowid: 'b7645a25-3a36-ef11-8409-000d3a58b9dc', name: 'Child Flow - Force Rollup', clientdata: rollupFlow() }] });
+  const dv = reader({ value: [{ workflowid: 'c0000000-0000-0000-0000-0000000000b1', name: 'Child Flow - Example Rollup', clientdata: rollupFlow() }] });
   const r = G.read(dv, 'workflows?$select=name,clientdata');
   const file = G.save(process.env.SBRM_DV_READS, { env: 'donorapp', p: 'workflows?$select=name,clientdata', opt: {}, result: r });
   assert.deepEqual(seen(r.body), []);
@@ -174,8 +173,8 @@ test('a value expanded under an ordinary setting stays, judged by that parent wi
 // Advisor review 12/21 evening: reads that return a secret under ANOTHER key than the one the redaction judges.
 test('get refuses the reads that would bring a secret back under another name', () => {
   const refusedPaths = [
-    'workflows(b7645a25-3a36-ef11-8409-000d3a58b9dc)/clientdata',
-    'environmentvariabledefinitions(01f88340-283d-ef11-8409-6045bd07db96)/defaultvalue',
+    'workflows(c0000000-0000-0000-0000-0000000000b1)/clientdata',
+    'environmentvariabledefinitions(c0000000-0000-0000-0000-0000000000b2)/defaultvalue',
     'environmentvariablevalues(b0000000-0000-0000-0000-000000000001)/value',
     'environmentvariablevalues(b0000000-0000-0000-0000-000000000001)/value?$format=json',
     "RetrieveEnvironmentVariableValue(DefinitionSchemaName='sbrm_SecretId')",
@@ -186,7 +185,7 @@ test('get refuses the reads that would bring a secret back under another name', 
   ];
   for (const p of refusedPaths) assert.ok(G.cleanPath(p).problem, `not refused: ${p}`);
   // Ordinary reads stay open.
-  for (const p of ['workflows(b7645a25-3a36-ef11-8409-000d3a58b9dc)?$select=name,clientdata', 'contacts(c0000000-0000-0000-0000-000000000001)/fullname',
+  for (const p of ['workflows(c0000000-0000-0000-0000-0000000000b1)?$select=name,clientdata', 'contacts(c0000000-0000-0000-0000-000000000001)/fullname',
     `contacts?fetchXml=${encodeURIComponent('<fetch><entity name="contact"><attribute name="fullname"/></entity></fetch>')}`, 'msnfp_transactions?$apply=aggregate($count as n)']) {
     assert.equal(G.cleanPath(p).problem, undefined, p);
   }
@@ -223,7 +222,7 @@ test('R1-1: a definition judged complete only with its display name too (a displ
 test('R1-2/3: a column reached through a navigation property, and fetchXml with character references, are refused', () => {
   for (const p of [
     'environmentvariablevalues(b0000000-0000-0000-0000-00000000000d)/EnvironmentVariableDefinitionId/defaultvalue',
-    'workflows(b7645a25-3a36-ef11-8409-000d3a58b9dc)/clientdata',
+    'workflows(c0000000-0000-0000-0000-0000000000b1)/clientdata',
     `workflows?fetchXml=${encodeURIComponent('<fetch><entity name="workflow"><attribute name="client&#100;ata" alias="x"/></entity></fetch>')}`,
     `workflows?fetchXml=${encodeURIComponent('<fetch><entity name="workflow"><attribute name="client&#x64;ata" alias="x"/></entity></fetch>')}`,
   ]) assert.ok(G.cleanPath(p).problem, `not refused: ${p}`);
@@ -381,5 +380,5 @@ test('F3: a flow the secret scan cannot read (it throws) is hidden as not checke
 
 test('F4: a metadata DefaultValue read by path is not refused; a lowercase column read by path still is', () => {
   assert.equal(G.cleanPath("EntityDefinitions(LogicalName='contact')/Attributes(LogicalName='donotemail')/Microsoft.Dynamics.CRM.BooleanAttributeMetadata/DefaultValue").problem, undefined);
-  assert.ok(G.cleanPath('environmentvariabledefinitions(01f88340-283d-ef11-8409-6045bd07db96)/defaultvalue').problem);
+  assert.ok(G.cleanPath('environmentvariabledefinitions(c0000000-0000-0000-0000-0000000000b2)/defaultvalue').problem);
 });

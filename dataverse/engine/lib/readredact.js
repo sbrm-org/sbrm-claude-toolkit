@@ -1,7 +1,7 @@
 'use strict';
-// What `get` and `query` never save or print (1.11.58, the Key Vault card #6hhgrG96Mm4PpFRJ; design
-// vault_move_toolkit\DESIGN_v2_fable.md s1.3). On 12/21/26 a session read a Donor App flow and an environment
-// variable with an ordinary read and the live Force Rollup client secret was printed. A read here passes every
+// What an ordinary `get` or `query` does not save or print (1.11.58, the Key Vault card #6hhgrG96Mm4PpFRJ; design
+// vault_move_toolkit\DESIGN_v2_fable.md s1.3). On 12/21/26 a session read a flow and an environment variable
+// with an ordinary read and a live client secret was printed. A read here passes every
 // answer through redactBody() before it is saved or printed:
 //
 //   - a flow definition (any object's `clientdata`) in which the flow secret scan finds a plain-text secret is
