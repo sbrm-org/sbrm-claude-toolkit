@@ -467,16 +467,8 @@ function carryConcurrency(oldCd, newCd) {
 // of a String parameter (an environment variable that is not of type Secret), read 10/7 by name and shape
 // only. A job on such a flow would copy it into the plan file, the pop-up's detail and the Write Log, which
 // every writer can read, so the engine refuses it before anything is stored. Returns WHERE (never a value).
-// "token" but not "tokens": some live flows send max_tokens / max_completion_tokens (a count) in their
-// request bodies, the only false positives when this scan ran over every unmanaged flow in Donor App Dev and
-// the Donor App (10/7, 60 + 82 flows, locations only).
-const SECRET_NAME = /secret|password|passwd|api.?key|apikey|token(?!s)|client.?secret|connection.?string|subscription.?key|access.?key|private.?key|credential/i;
-// Inside an `authentication` object: Basic password, Raw value, ClientCertificate pfx/password,
-// ActiveDirectoryOAuth secret (round 4: Raw auth keeps its secret in `value`).
-const AUTH_SECRET_KEY = /secret|password|passwd|pfx|key|token|^value$/i;
-const SECRET_HEADER = /authorization|api.?key|secret|token|password|subscription.?key|functions.?key|cookie|^x-.*key$/i;
-// Query-string names that carry a credential in a URI or a form body (round 4).
-const SECRET_QUERY = /^(key|code|sig|token|apikey|api_key|api-key|access_token|client_secret|secret|password|subscription-key)$/i;
+// The credential names live in lib/secretnames.js since 1.11.58 (shared with the setting rule), unchanged.
+const { SECRET_NAME, AUTH_SECRET_KEY, SECRET_HEADER, SECRET_QUERY } = require('./secretnames');
 
 // A value typed into the definition, as opposed to one the flow computes: an expression (@...) or a string
 // interpolating one (@{...}) is not a literal.

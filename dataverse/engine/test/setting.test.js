@@ -88,7 +88,7 @@ test('validate: a good job passes; typos, missing pieces and intent mismatch are
     [{ source: '' }, /"source" is required/],
     [{ reason: 'two\nlines' }, /"reason" must be one line/],
     [{ intent: undefined }, /"intent" is required/],
-    [{ intent: { verb: 'set', setting: 'sbrm_SharePointDocumentsEnable', value: 'no' } }, /intent does not match the job.*value says "no", the file sets "yes"/],
+    [{ intent: { verb: 'set', setting: 'sbrm_SharePointDocumentsEnable', value: 'no' } }, /intent does not match the job.*value differs from the one the file sets \(neither is shown here\)/],
     [{ intent: { verb: 'set', setting: 'sbrm_Other', value: 'yes' } }, /intent does not match the job.*setting says "sbrm_Other"/],
     [{ intent: { verb: 'clear', setting: 'sbrm_SharePointDocumentsEnable', value: 'yes' } }, /intent does not match the job.*verb says "clear"/],
     [{ intent: { verb: 'set', setting: 'sbrm_SharePointDocumentsEnable', value: 'yes', extra: 1 } }, /unknown key "extra"/],
@@ -277,7 +277,8 @@ test('apply: a value the platform did not keep is "applied with problems"', asyn
   const plan = await S.planSetting(dv, valid(job()), ctx());
   const { res } = await applied(plan, dv);
   assert.equal(res.outcome, 'applied with problems');
-  assert.match(res.rows[0].outcome, /read-back mismatch: the value reads "no", not "yes"/);
+  assert.match(res.rows[0].outcome, /read-back mismatch: the value read back is not the one written \(neither is shown here\)/);
+  assert.equal(res.rows[0].after.value, '(not shown: the value read back is not the one written)');
 });
 
 test('apply: a plan more than 24 hours old is refused', async () => {
@@ -400,4 +401,169 @@ test('a setting change that was refused is still logged failed', async () => {
   dv.update = () => { throw new Error('denied'); };
   const { res } = await applied(plan, dv);
   assert.match(res.entry.rows[0].outcome, /^failed: denied/);
+});
+
+// ---- 1.11.58 (the Key Vault card #6hhgrG96Mm4PpFRJ; design vault_move_toolkit\DESIGN_v2_fable.md s1.2) ----
+
+// A plain Text setting that holds a secret (the Donor App's sbrm_SecretId: the Force Rollup client secret in its
+// default) was READ by every plan and its default printed in the "no current value" refusal, which is recorded as
+// an event. Now its name alone refuses it, before its default or value is ever selected.
+const { CANARY } = require('./fake_setting');
+const canaryIn = (x) => Object.values(CANARY).some((c) => JSON.stringify(x === undefined ? null : x).includes(c));
+
+test('a secret-named plain setting is refused by its name, before its default or value is read', async () => {
+  for (const [setting, display] of [['sbrm_SecretId', 'SecretId'], ['sbrm_VendorThing', 'Vendor API Key']]) {
+    const dv = dvAs();
+    const j = job({ setting, value: 'x', intent: { verb: 'set', setting, value: 'x' } });
+    await assert.rejects(S.planSetting(dv, valid(j), ctx()), (e) => {
+      assert.equal(e.name, 'PlanRefused', e.stack);
+      assert.equal(e.code, 'not_permitted');
+      assert.match(e.message, new RegExp(`'${display}' looks like it holds a secret in a plain Text setting, so its value is never shown or logged here`));
+      assert.ok(!canaryIn(e.message), 'the refusal carries the secret');
+      return true;
+    });
+    assert.ok(!canaryIn(dv.calls), 'a request carries the secret');
+    assert.deepEqual(nonGets(dv), []);
+  }
+});
+
+test('an ordinary setting still shows its default (the name rule does not reach it)', async () => {
+  const dv = dvAs();
+  await refused(S.planSetting(dv, valid(job({ setting: 'sbrm_EmailEnable', value: 'yes', intent: { verb: 'set', setting: 'sbrm_EmailEnable', value: 'yes' } })), ctx()), /it uses its default, "no"/, 'invalid_job');
+});
+
+test('apply: a setting renamed to look like a secret since the plan is refused, its default never read, nothing written', async () => {
+  const dv = dvAs();
+  const j = job({ setting: 'sbrm_SiteUrl', value: 'https://example.invalid/sites/b', intent: { verb: 'set', setting: 'sbrm_SiteUrl', value: 'https://example.invalid/sites/b' } });
+  const plan = await S.planSetting(dv, valid(j), ctx());
+  dv.touch('environmentvariabledefinitions', IDS.textDef, { displayname: 'Site Access Token' });
+  const calls0 = dv.calls.length;
+  await applyRefused(applied(plan, dv).then((x) => x.res), /'Site URL' looks like it holds a secret in a plain Text setting.*Nothing was written/, 'not_permitted');
+  assert.deepEqual(nonGets(dv), []);
+  assert.ok(dv.calls.slice(calls0).every((c) => !/defaultvalue/.test(c.path)), 'apply selected a default');
+});
+
+// ---- Codex review round 1 (12/21 evening) ----
+test('R1-4: apply checks a value row belongs to the cleared setting BEFORE it reads the value (an edited plan)', async () => {
+  const dv = dvAs();
+  const j = job({ setting: 'sbrm_SiteUrl', value: 'https://example.invalid/sites/b', intent: { verb: 'set', setting: 'sbrm_SiteUrl', value: 'https://example.invalid/sites/b' } });
+  const plan = await S.planSetting(dv, valid(j), ctx());
+  const edited = { ...plan, setting: { ...plan.setting, value_id: IDS.plainKeyVal } };
+  await applyRefused(applied(edited, dv).then((x) => x.res), /gone or moved since the plan/, 'snapshot_moved');
+  assert.deepEqual(nonGets(dv), []);
+});
+
+test('R1-5: an intent that disagrees on a secret-named setting never echoes either value', () => {
+  const r = S.validateSettingJob(job({ setting: 'sbrm_SecretId', value: CANARY.def, intent: { verb: 'set', setting: 'sbrm_SecretId', value: 'different' } }), { envs: ENVS });
+  assert.equal(r.errors.length, 1);
+  assert.ok(!canaryIn(r.errors), r.errors[0]);
+  assert.match(r.errors[0], /value differs/);
+});
+
+// ---- Codex review round 2 (12/21 evening) ----
+test('R2-1: an intent mismatch never echoes either value (a display-name-only secret is not known at validation)', () => {
+  const r = S.validateSettingJob(job({ setting: 'sbrm_VendorThing', value: CANARY.def, intent: { verb: 'set', setting: 'sbrm_VendorThing', value: 'other' } }), { envs: ENVS });
+  assert.equal(r.errors.length, 1);
+  assert.ok(!canaryIn(r.errors) && !r.errors[0].includes('other'), r.errors[0]);
+});
+
+test('R2-2: a setting renamed like a secret after the approval: the recovery read records no value', async () => {
+  const { data: mk } = require('./fake_setting');
+  const d = mk();
+  const dv = fakeSettingDv({ email: userOf.admin, d });
+  const j = job({ setting: 'sbrm_SiteUrl', value: 'https://example.invalid/sites/b', intent: { verb: 'set', setting: 'sbrm_SiteUrl', value: 'https://example.invalid/sites/b' } });
+  const plan = await S.planSetting(dv, valid(j), ctx());
+  const def = d.environmentvariabledefinitions.find((r) => r.schemaname === 'sbrm_SiteUrl');
+  const val = d.environmentvariablevalues.find((r) => r._environmentvariabledefinitionid_value === def.environmentvariabledefinitionid);
+  const { DataverseError } = require('../lib/cli');
+  const { res } = await applied(plan, dv, { confirm: () => {
+    def.displayname = 'Vendor API Key'; val.value = CANARY.val;
+    dv.update = () => { throw new DataverseError('version mismatch', { code: '0x80060882' }); };
+    return { approved: true };
+  } });
+  assert.notEqual(res.entry.rows[0].outcome, 'written');
+  assert.ok(!canaryIn(res.entry), JSON.stringify(res.entry.rows[0]));
+});
+
+test('R2-2b: renamed like a secret after the approval and the write lands: the log holds the value WRITTEN, never one read live', async () => {
+  const { data: mk } = require('./fake_setting');
+  const d = mk();
+  const dv = fakeSettingDv({ email: userOf.admin, d });
+  const j = job({ setting: 'sbrm_SiteUrl', value: 'https://example.invalid/sites/b', intent: { verb: 'set', setting: 'sbrm_SiteUrl', value: 'https://example.invalid/sites/b' } });
+  const plan = await S.planSetting(dv, valid(j), ctx());
+  const def = d.environmentvariabledefinitions.find((r) => r.schemaname === 'sbrm_SiteUrl');
+  const { res } = await applied(plan, dv, { confirm: () => { def.displayname = 'Vendor API Key'; return { approved: true }; } });
+  assert.equal(res.entry.rows[0].outcome, 'written');
+  assert.equal(res.entry.rows[0].after.value, 'https://example.invalid/sites/b');
+});
+
+// ---- Codex review round 3 (12/21 evening) ----
+test('R3-1: a value row moved to a secret setting during the approval is not read back', async () => {
+  const { data: mk } = require('./fake_setting');
+  const d = mk();
+  const dv = fakeSettingDv({ email: userOf.admin, d });
+  const j = job({ setting: 'sbrm_SiteUrl', value: 'https://example.invalid/sites/b', intent: { verb: 'set', setting: 'sbrm_SiteUrl', value: 'https://example.invalid/sites/b' } });
+  const plan = await S.planSetting(dv, valid(j), ctx());
+  const def = d.environmentvariabledefinitions.find((r) => r.schemaname === 'sbrm_SiteUrl');
+  const val = d.environmentvariablevalues.find((r) => r._environmentvariabledefinitionid_value === def.environmentvariabledefinitionid);
+  const { DataverseError } = require('../lib/cli');
+  const realUpdate = dv.update;
+  for (const fail of [true, false]) {
+    const before = val.value;
+    val._environmentvariabledefinitionid_value = def.environmentvariabledefinitionid;
+    const { res } = await applied(plan, dv, { confirm: () => {
+      val._environmentvariabledefinitionid_value = IDS.plainSecretDef; val.value = CANARY.val;
+      if (fail) dv.update = () => { throw new DataverseError('version mismatch', { code: '0x80060882' }); };
+      return { approved: true };
+    } });
+    assert.ok(!canaryIn(res.entry), JSON.stringify(res.entry.rows[0]));
+    if (fail) assert.equal(res.entry.rows[0].after, null);
+    else {
+      assert.match(res.entry.rows[0].outcome, /^read-back mismatch: the value read back is not the one written/);
+      assert.equal(res.entry.rows[0].after.value, '(not shown: the value read back is not the one written)');
+    }
+    val.value = before; val._environmentvariabledefinitionid_value = def.environmentvariabledefinitionid; dv.update = realUpdate;
+  }
+});
+
+test('R4 kill: a row that moves between the owner read and the value read is not logged as written', async () => {
+  const { data: mk } = require('./fake_setting');
+  const d = mk();
+  const dv = fakeSettingDv({ email: userOf.admin, d });
+  const j = job({ setting: 'sbrm_SiteUrl', value: 'https://example.invalid/sites/b', intent: { verb: 'set', setting: 'sbrm_SiteUrl', value: 'https://example.invalid/sites/b' } });
+  const plan = await S.planSetting(dv, valid(j), ctx());
+  const def = d.environmentvariabledefinitions.find((r) => r.schemaname === 'sbrm_SiteUrl');
+  const val = d.environmentvariablevalues.find((r) => r._environmentvariabledefinitionid_value === def.environmentvariabledefinitionid);
+  const realGet = dv.get.bind(dv);
+  let armed = false;
+  dv.get = (p, o) => {
+    const out = realGet(p, o);
+    if (armed && /environmentvariablevalues\(.*\$select=_environmentvariabledefinitionid_value$/.test(p)) { val._environmentvariabledefinitionid_value = '99999999-0000-0000-0000-000000000000'; armed = false; }
+    return out;
+  };
+  const { res } = await applied(plan, dv, { confirm: () => { armed = true; return { approved: true }; } });
+  assert.match(res.entry.rows[0].outcome, /^read-back mismatch/);
+});
+
+// ---- final review round (confined Claude reviewer, 12/21) ----
+test('F1: a change whose read-back differed is not auto-undone, and the refusal says why', async () => {
+  const dv = dvAs('admin');
+  dv.readBackDrops = true;
+  const plan = await S.planSetting(dv, valid(job()), ctx());
+  const { res } = await applied(plan, dv);
+  await assert.rejects(S.planSettingRevert(dv, res.entry, ctx()), /read back differently from what was written, so nothing is undone from it/);
+});
+
+test('F2: a timed-out write is re-read: landed = "written" with the value written, else failed; no live value logged', async () => {
+  const { DataverseError } = require('../lib/cli');
+  for (const lands of [true, false]) {
+    const dv = dvAs('admin');
+    const plan = await S.planSetting(dv, valid(job()), ctx());
+    const realUpdate = dv.update.bind(dv);
+    dv.update = (...a) => { if (lands) realUpdate(...a); throw new DataverseError('non-JSON response to PATCH: errorType=TaskCanceledException'); };
+    const { res } = await applied(plan, dv);
+    const row = res.entry.rows[0];
+    if (lands) { assert.match(row.outcome, /^written/); assert.equal(row.after.value, plan.after.value); }
+    else { assert.match(row.outcome, /^failed: .*timed out.*did not land/); assert.equal(row.after, null); }
+  }
 });

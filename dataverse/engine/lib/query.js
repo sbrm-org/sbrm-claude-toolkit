@@ -17,6 +17,7 @@ const fs = require('fs');
 const os = require('os');
 const path = require('path');
 const { gitExposure } = require('./safety');
+const { redactBody } = require('./readredact');
 
 const KEEP_DAYS = 7;
 const PAGE_SIZE = 5000;
@@ -115,9 +116,14 @@ function read(dv, set, opt) {
   let p = firstPath(set, opt);
   let truncated = false;
   let pages = 0;
+  const hidden = [];
   while (p) {
     const page = dv.get(p, { formatted: true, pageSize: PAGE_SIZE });
     pages += 1;
+    // 1.11.58: a plain-text secret is never saved (lib/readredact.js), before the rows are cleaned.
+    const red = redactBody(dv, page);
+    if (red.unchecked) throw new Error('the answer is nested too deeply to be checked for plain-text secrets, so nothing was saved; read fewer levels of --expand');
+    hidden.push(...red.hidden);
     for (const r of page.value || []) {
       if (rows.length >= max) { truncated = true; break; }
       rows.push(clean(r));
@@ -125,7 +131,7 @@ function read(dv, set, opt) {
     if (truncated || rows.length >= max) { truncated = truncated || Boolean(page['@odata.nextLink']); break; }
     p = nextPath(page['@odata.nextLink']);
   }
-  return { rows, truncated, pages, max };
+  return { rows, truncated, pages, max, hidden };
 }
 
 function columns(rows) {

@@ -23,11 +23,12 @@ const { whoAmI, accessFor, PlanRefused } = require('./resolve');
 const { resolveAccess } = require('./access');
 const { ApplyRefused } = require('./apply');
 const { planTooOld, STALE_TEXT, spendPlanFile } = require('./store');
-const { DataverseError } = require('./cli');
+const { DataverseError, isTimeout } = require('./cli');
 const { GUID } = require('./contract');
 const { atLeast } = require('./levels');
 const severity = require('./severity');
 const closedYear = require('./closedyear');
+const { SECRET_NAME } = require('./secretnames');
 
 const CONTRACT = 'sbrm-dv-job/1';
 const MAX_AGE_MS = 24 * 3600 * 1000;
@@ -79,7 +80,9 @@ function validateSettingJob(raw, { envs }) {
     for (const k of Object.keys(intent)) if (!['verb', 'setting', 'value'].includes(k)) mism.push(`unknown key "${k}"`);
     if (intent.verb !== 'set') mism.push(`verb says "${intent.verb}"; a setting job sets a value ("set")`);
     if (intent.setting !== raw.setting) mism.push(`setting says "${intent.setting}", the file changes "${raw.setting}"`);
-    if (intent.value !== raw.value) mism.push(`value says "${shown(intent.value)}", the file sets "${shown(raw.value)}"`);
+    // Neither value is echoed: refusal text is recorded as an event, and a setting named like a secret only by its
+    // display name is not known here (Codex R1-5, R2-1).
+    if (intent.value !== raw.value) mism.push('value differs from the one the file sets (neither is shown here)');
     if (mism.length) err(`intent does not match the job (the plan is refused, nothing is shown for approval): ${mism.join('; ')}`);
   }
   if (errors.length) return { errors };
@@ -103,19 +106,28 @@ function typeProblem(type, value) {
   return `a setting of type ${type} is not one this engine knows`;
 }
 
+// The definition WITHOUT its default (1.11.58): a plain Text setting can hold a secret in its default (the Donor
+// App's sbrm_SecretId does), so the default is read only after the name rule below has cleared the setting.
 function readDefinition(dv, schemaname) {
-  const rows = dv.get(`${DEF_SET}?$select=environmentvariabledefinitionid,schemaname,displayname,type,defaultvalue,ismanaged,statecode&$filter=${enc(`schemaname eq '${q(schemaname)}'`)}`).value || [];
+  const rows = dv.get(`${DEF_SET}?$select=environmentvariabledefinitionid,schemaname,displayname,type,ismanaged,statecode&$filter=${enc(`schemaname eq '${q(schemaname)}'`)}`).value || [];
   return rows.filter((r) => String(r.schemaname) === schemaname);
 }
+
+// A setting whose name says it holds a secret, kept as plain text: never read, shown, planned or logged here
+// (1.11.58, the Key Vault card #6hhgrG96Mm4PpFRJ). Its name alone decides, before any read of its value.
+function plainSecret(d) {
+  return !PORTAL_ONLY.has(d.type) && (SECRET_NAME.test(String(d.schemaname || '')) || SECRET_NAME.test(String(d.displayname || '')));
+}
+const plainSecretText = (display) => `'${display}' looks like it holds a secret in a plain Text setting, so its value is never shown or logged here. Move it to a Secret setting in Key Vault (the maker portal for now), then retire it.`;
 
 function readValues(dv, defId) {
   return (dv.get(`${VALUE_SET}?$select=environmentvariablevalueid,value,ismanaged,statecode&$filter=${enc(`_environmentvariabledefinitionid_value eq ${defId}`)}`).value || [])
     .filter((r) => r.statecode === 0 || r.statecode === undefined || r.statecode === null);
 }
 
-function readValueRow(dv, id) {
+function readValueRow(dv, id, select = 'value,ismanaged,statecode,_environmentvariabledefinitionid_value') {
   try {
-    return dv.get(`${VALUE_SET}(${id})?$select=value,ismanaged,statecode,_environmentvariabledefinitionid_value`, { strong: true });
+    return dv.get(`${VALUE_SET}(${id})?$select=${select}`, { strong: true });
   } catch (e) {
     if (e instanceof DataverseError && /0x80040217|does not exist/i.test(`${e.code} ${e.message}`)) return null;
     throw e;
@@ -188,6 +200,9 @@ async function planCore(dv, job, { envs, access, warnRows = severity.DEFAULT_WAR
     throw new PlanRefused([`'${display}' is a ${typeName} setting; those are changed in the maker portal (the toolkit never handles a secret or a data connection)`], 'not_permitted');
   }
   if (!TYPES[d.type]) throw new PlanRefused([`'${display}' is of ${typeName}, which this engine does not know`], 'invalid_job');
+  if (plainSecret(d)) throw new PlanRefused([plainSecretText(display)], 'not_permitted');
+  const dd = dv.get(`${DEF_SET}(${String(d.environmentvariabledefinitionid).toLowerCase()})?$select=defaultvalue`);
+  d.defaultvalue = dd.defaultvalue;
 
   const values = readValues(dv, String(d.environmentvariabledefinitionid).toLowerCase());
   if (!values.length) {
@@ -290,16 +305,19 @@ async function applySetting(plan, deps, { id, file, fs }) {
   // Re-check that what the plan read is still true: the definition (its name and type) and the value row.
   let d;
   try {
-    d = dv.get(`${DEF_SET}(${s.definition_id})?$select=schemaname,displayname,type,defaultvalue,statecode`, { strong: true });
+    d = dv.get(`${DEF_SET}(${s.definition_id})?$select=schemaname,displayname,type,statecode`, { strong: true });
   } catch (e) {
     if (!(e instanceof DataverseError)) throw e;
     d = null;
   }
   if (!d || d.schemaname !== s.schemaname || d.type !== s.type) throw new ApplyRefused(`'${s.displayname}' changed since the plan (gone, renamed, or a different type). Nothing was written; make a new plan.`, 'snapshot_moved');
   if (PORTAL_ONLY.has(d.type)) throw new ApplyRefused(`'${s.displayname}' is a ${TYPES[d.type]} setting; those are changed in the maker portal. Nothing was written.`, 'not_permitted');
+  if (plainSecret(d)) throw new ApplyRefused(`${plainSecretText(s.displayname)} Nothing was written.`, 'not_permitted');
   const bad = typeProblem(d.type, plan.after.value);
   if (bad) throw new ApplyRefused(`'${s.displayname}': ${bad}. Nothing was written.`, 'invalid_job');
-  const live = readValueRow(dv, s.value_id);
+  // Whose row it is, BEFORE its value is read: an edited plan could name another (secret) setting's row (Codex R1-4).
+  const owner = readValueRow(dv, s.value_id, '_environmentvariabledefinitionid_value');
+  const live = owner && String(owner._environmentvariabledefinitionid_value || '').toLowerCase() === s.definition_id ? readValueRow(dv, s.value_id) : null;
   if (!live || String(live._environmentvariabledefinitionid_value || '').toLowerCase() !== s.definition_id) throw new ApplyRefused(`the current value of '${s.displayname}' is gone or moved since the plan. Nothing was written; make a new plan.`, 'snapshot_moved');
   if (live.ismanaged) throw new ApplyRefused(`the current value of '${s.displayname}' is now managed; managed components are never changed. Nothing was written.`, 'not_permitted');
   const liveValue = live.value === undefined ? null : live.value;
@@ -332,17 +350,32 @@ async function applySetting(plan, deps, { id, file, fs }) {
     before: { value: plan.before.value }, after: null,
   };
   let wrote = false;
+  // After the approval no value read live is ever logged (Codex review rounds 2-4, made fail-closed 12/21): the
+  // read-back records the value WRITTEN when the row reads it back unchanged and still belongs to this setting, and
+  // otherwise says only that it differs. This also covers a setting renamed, retyped or a row moved while the prompt
+  // waited. A failed write is not read again.
+  // Whose row it is first (definition id only), so a row moved to another setting is never selected for its value;
+  // then only whether it holds the value written. The answer is yes or no: the value itself is not kept.
+  const mine = (r) => Boolean(r) && String(r._environmentvariabledefinitionid_value || '').toLowerCase() === s.definition_id;
+  const readsAsWritten = () => {
+    const rb = mine(readValueRow(dv, s.value_id, '_environmentvariabledefinitionid_value')) ? readValueRow(dv, s.value_id) : null;
+    return mine(rb) && (rb.value === undefined ? null : rb.value) === plan.after.value;
+  };
   try {
     dv.update(VALUE_SET, s.value_id, { value: plan.after.value }, etag);
     wrote = true;
-    const rb = readValueRow(dv, s.value_id);
-    const got = rb ? (rb.value === undefined ? null : rb.value) : null;
-    row.after = { value: got };
-    row.outcome = rb && got === plan.after.value ? 'written' : `read-back mismatch: the value reads "${shown(got)}", not "${shown(plan.after.value)}"`;
+    const same = readsAsWritten();
+    row.after = { value: same ? plan.after.value : '(not shown: the value read back is not the one written)' };
+    row.outcome = same ? 'written' : 'read-back mismatch: the value read back is not the one written (neither is shown here); read the setting before doing anything else';
   } catch (e) {
-    if (!wrote && e && e.code === '0x80060882') row.outcome = 'failed: the setting changed between the check and the write; nothing was written to it';
+    // A timeout may still have landed (lib/cli.js), so it is read again, the same yes-or-no way (final review, 12/21).
+    let landed = null;
+    if (!wrote && isTimeout(e)) { try { landed = readsAsWritten(); } catch { landed = null; } }
+    if (landed === true) { row.outcome = 'written'; row.after = { value: plan.after.value }; }
+    else if (landed === false) row.outcome = `failed: the write timed out and the setting does not hold the value written, so it did not land (or something else changed it); read it before doing anything else: ${e.message}`;
+    else if (!wrote && e && e.code === '0x80060882') row.outcome = 'failed: the setting changed between the check and the write; nothing was written to it';
     else row.outcome = wrote ? `read-back failed: the write went through but could not be read back: ${e.message}. Read it before doing anything else` : `failed: ${e.message}`;
-    try { const rb = readValueRow(dv, s.value_id); row.after = rb ? { value: rb.value === undefined ? null : rb.value } : null; } catch { row.after = null; }
+    if (landed !== true) row.after = null;
   }
   const planLeft = spendPlanFile(file, fs);
   const ok = row.outcome === 'written';
@@ -360,8 +393,9 @@ async function planSettingRevert(dv, entry, ctx) {
   if (!['applied', 'applied with problems'].includes(entry.outcome)) throw new PlanRefused([`that change's outcome is "${entry.outcome}"; there is nothing to undo`], 'nothing_to_undo');
   const row = (entry.rows || [])[0];
   // Sent and answered, but never read back: refused, and never called "did not land" (1.11.55, as kind appuser).
+  if (row && /^read-back mismatch/.test(String(row.outcome))) throw new PlanRefused(['that change read back differently from what was written, so nothing is undone from it (the value read back is not kept in the log). Read the setting, then change it back with a new job.'], 'nothing_to_undo');
   if (row && /^read-back failed/.test(String(row.outcome))) throw new PlanRefused([`that change went through but could not be read back when it was made, so nothing is undone from it (${row.outcome}). Read the setting, then change it back with a new job.`], 'nothing_to_undo');
-  if (!row || !obj(row.after) ||!/^(written|read-back mismatch)/.test(String(row.outcome))) {
+  if (!row || !obj(row.after) || !/^written/.test(String(row.outcome))) {
     throw new PlanRefused([`that change did not land (${row ? row.outcome : 'no row'}); there is nothing to undo`], 'nothing_to_undo');
   }
   const envs = (ctx && ctx.envs) || {};

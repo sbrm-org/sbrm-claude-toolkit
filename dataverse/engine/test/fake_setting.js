@@ -41,7 +41,14 @@ const IDS = {
   airslate: 'd0000000-0000-0000-0000-000000000001',
   cmupdates: 'd0000000-0000-0000-0000-000000000002',
   defaultSol: 'fd140aae-4df4-11dd-bd17-0019b9312238',
+  plainSecretDef: 'a0000000-0000-0000-0000-00000000000c',
+  plainKeyDef: 'a0000000-0000-0000-0000-00000000000d',
+  plainKeyVal: 'b0000000-0000-0000-0000-00000000000d',
 };
+
+// Values that must never be read, printed, planned or logged (1.11.58, the Key Vault card).
+const CANARY = { def: 'CANARYdefaultSecret0123456789abc', def2: 'CANARYsecondDefault0123456789xyz', val: 'CANARYvalueRowSecret0123456789q' };
+const SECRET_DEFS = new Set([IDS.plainSecretDef, IDS.plainKeyDef]);
 
 const TYPE = { text: 100000000, number: 100000001, yesno: 100000002, json: 100000003, source: 100000004, secret: 100000005 };
 
@@ -66,6 +73,11 @@ function data() {
       def(IDS.defaultOnlyDef, 'sbrm_EmailEnable', 'Email - Enable', TYPE.yesno, 'no'),
       def(IDS.msDef, 'msdyn_SLAWebClientDeprecationAcknowledge', 'SLA Acknowledge', TYPE.number, '0', { ismanaged: true }),
       def(IDS.twoDef, 'sbrm_Twice', 'Twice', TYPE.text, ''),
+      // Plain Text settings that hold a secret (the Donor App's sbrm_SecretId shape, read 12/21/26: type String,
+      // the secret in the default; and one with a value row, the Donor App Dev shape). Their default and value are
+      // CANARIES: the fake throws if any read selects them, and tests search every output for them.
+      def(IDS.plainSecretDef, 'sbrm_SecretId', 'SecretId', TYPE.text, CANARY.def),
+      def(IDS.plainKeyDef, 'sbrm_VendorThing', 'Vendor API Key', TYPE.text, CANARY.def2),
     ],
     environmentvariablevalues: [
       val(IDS.docsVal, IDS.docsDef, 'no'),
@@ -78,6 +90,7 @@ function data() {
       val(IDS.msVal, IDS.msDef, '0', { ismanaged: true }),
       val(IDS.twoValA, IDS.twoDef, 'a'),
       val(IDS.twoValB, IDS.twoDef, 'b'),
+      val(IDS.plainKeyVal, IDS.plainKeyDef, CANARY.val),
     ],
     workflows: [
       { workflowid: IDS.docsFlow, name: 'Guest > Integrate Documents', category: 5, statecode: 1, clientdata: cd(['sbrm_SharePointDocumentsEnable']) },
@@ -130,6 +143,12 @@ function fakeSettingDv({ email = 'admin@example.org', userId = IDS.me, fullname 
   const tag = (set, id) => `W/"${etags.get(`${set}/${id}`) || 1}"`;
   const bump = (set, id) => etags.set(`${set}/${id}`, (etags.get(`${set}/${id}`) || 1) + 1);
   const find = (set, id) => (d[set] || []).find((r) => String(r[ID_COL[set]]).toLowerCase() === String(id).toLowerCase());
+  // A read that would bring a plain secret's default or value into memory is a defect in itself (the cli error
+  // path can echo a response), so the fake refuses it outright rather than let a test search for it later.
+  const guardSecret = (set, rec, cols) => {
+    if (set === 'environmentvariabledefinitions' && SECRET_DEFS.has(rec.environmentvariabledefinitionid) && cols.includes('defaultvalue')) throw new Error(`fake_setting: read the default of the plain secret ${rec.schemaname}`);
+    if (set === 'environmentvariablevalues' && SECRET_DEFS.has(rec._environmentvariabledefinitionid_value) && cols.includes('value')) throw new Error('fake_setting: read the value row of a plain secret');
+  };
   const dv = {
     cliVersion: 'fake',
     host,
@@ -148,6 +167,7 @@ function fakeSettingDv({ email = 'admin@example.org', userId = IDS.me, fullname 
       if ((m = /^(environmentvariabledefinitions|environmentvariablevalues|workflows|solutions)\(([0-9a-f-]{36})\)\?\$select=(.*)$/.exec(p))) {
         const rec = find(m[1], m[2]);
         if (!rec) throw new DataverseError('Does Not Exist', { code: '0x80040217' });
+        guardSecret(m[1], rec, m[3].split(','));
         const out = { '@odata.etag': tag(m[1], m[2]) };
         for (const k of m[3].split(',')) out[k] = rec[k] === undefined ? null : rec[k];
         return out;
@@ -159,6 +179,7 @@ function fakeSettingDv({ email = 'admin@example.org', userId = IDS.me, fullname 
         const cols = m[2].split(',');
         return {
           value: rows.filter(keep).map((r) => {
+            guardSecret(m[1], r, cols);
             const out = ID_COL[m[1]] ? { '@odata.etag': tag(m[1], r[ID_COL[m[1]]]) } : {};
             for (const c of cols) out[c] = r[c] === undefined ? null : r[c];
             return out;
@@ -200,4 +221,4 @@ const ACCESS = {
   },
 };
 
-module.exports = { fakeSettingDv, data, IDS, TYPE, ENVS, ACCESS };
+module.exports = { fakeSettingDv, data, IDS, TYPE, ENVS, ACCESS, CANARY };
