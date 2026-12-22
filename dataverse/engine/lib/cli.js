@@ -98,6 +98,16 @@ function cliPath(apiPath) {
   return p.startsWith('api/') ? p : 'api/data/v9.2/' + p;
 }
 
+// What a non-JSON answer says in an error (recorded as an event): ONLY the CLI's own log lines, each cut at its first
+// quote, brace or a [ that is not a short tag like [ERR] or [0], and whether it timed out. Anything else can be record data, so it is never echoed (Codex review
+// rounds 1-4, made fail-closed 12/21; a record holding the word "timeout" can only make a write be re-read).
+const CLI_LOG_LINE = /^\s*(?:info|warn|fail|error|crit|dbug|trce):\s/i;
+function nonJsonText(method, apiPath, txt) {
+  const kept = txt.split(/\r\n|\r|\n/).filter((l) => CLI_LOG_LINE.test(l)).map((l) => l.split(/["{]|\[(?![A-Za-z]{1,12}\]|\d{1,4}\])/)[0].trim().slice(0, 200)).join(' | ').slice(0, 400);
+  const timedOut = isTimeout(new Error(txt)) ? ' (it timed out: TaskCanceled)' : '';
+  return `non-JSON response to ${method} ${apiPath}: ${kept ? `${kept} ` : ''}(${txt.length} characters in all; only the CLI's own log lines are shown, the rest can hold record data)${timedOut}`;
+}
+
 // timeoutMs (1.11.9): the version check-in's send gives up after a minute rather than five.
 function request(cli, host, apiPath, { method = 'GET', headers = [], bodyFile = null, timeoutMs = 300000 } = {}) {
   apiPath = cliPath(apiPath);
@@ -116,7 +126,7 @@ function request(cli, host, apiPath, { method = 'GET', headers = [], bodyFile = 
   try {
     got = JSON.parse(txt);
   } catch {
-    throw new DataverseError(`non-JSON response to ${method} ${apiPath}: ${txt.slice(0, 400)}`);
+    throw new DataverseError(nonJsonText(method, apiPath, txt));
   }
   if (got && typeof got === 'object' && got.error && typeof got.error === 'object') {
     throw new DataverseError(`${method} ${apiPath}: ${got.error.message || JSON.stringify(got.error)}`, { code: got.error.code });
@@ -149,7 +159,7 @@ function getAsync(cli, host, apiPath) {
       const txt = out.trim();
       if (!txt) { resolve(code === 0 ? { ok: true, value: {} } : { ok: false, error: new DataverseError(`GET ${apiPath} failed (exit ${code}): ${err.slice(0, 400)}`) }); return; }
       let got;
-      try { got = JSON.parse(txt); } catch { resolve({ ok: false, error: new DataverseError(`non-JSON response to GET ${apiPath}: ${txt.slice(0, 400)}`) }); return; }
+      try { got = JSON.parse(txt); } catch { resolve({ ok: false, error: new DataverseError(nonJsonText('GET', apiPath, txt)) }); return; }
       if (got && typeof got === 'object' && got.error && typeof got.error === 'object') {
         resolve({ ok: false, error: new DataverseError(`GET ${apiPath}: ${got.error.message || JSON.stringify(got.error)}`, { code: got.error.code }) });
         return;
@@ -192,4 +202,4 @@ function readConnection(host, cli = resolveCli()) {
   };
 }
 
-module.exports = { resolveCli, readConnection, request, getMany, cliPath, launchError, isTimeout, DataverseError, FORMATTED, platformDir };
+module.exports = { resolveCli, readConnection, request, getMany, cliPath, launchError, isTimeout, DataverseError, FORMATTED, platformDir, nonJsonText };

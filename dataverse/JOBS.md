@@ -267,11 +267,17 @@ exactly as the setting stores it.
 - Refused: a Secret or Data source setting (maker portal), a setting with no current value of its own
   (its default applies; the first value is made in the maker portal for now), a managed value, and the
   value it already has.
+- Refused by its name alone (1.11.58), before its default or value is read: a setting that is not of type Secret
+  whose name or display name marks a credential (secret, password, API key, token, credential, ...). It keeps a
+  secret as plain text; it is moved to a Secret setting in Key Vault and retired, never changed here.
+  `secrets-scan <app>` lists them.
 - The plan names every cloud flow that reads the setting (on or off) and every solution its value sits
   in. **Can't be fully undone** when a flow that is on reads it: the flow acts on the new value from its
   next run. A solution carrying the value can set it back when it is imported again (that is how HGS's
   documents switch went to "no" on 12/4/2024), so say so if the plan lists one.
-- Undo: `revert` sets the old value back, only while the setting still holds what the plan wrote.
+- Undo: `revert` sets the old value back, only while the setting still holds what the plan wrote. From 1.11.58 the log
+  keeps the value WRITTEN, never one read back: a change whose read-back did not match is not undone (read the setting,
+  then set it with a new job), and a write that timed out is read again and logged "written" only if it holds the value.
 
 ## Security roles: `kind: "role"` (admin)
 

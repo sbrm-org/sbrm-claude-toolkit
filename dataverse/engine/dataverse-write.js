@@ -866,6 +866,7 @@ function cmdQuery(run, deps, args) {
   const cols = query.columns(result.rows);
   console.log(`\nRead ${result.rows.length} rows of ${set} from the ${envs[env].name} into:\n  ${file}`);
   if (result.truncated) console.log(`  Stopped at --max ${result.max}: more rows exist. Narrow the filter or raise --max.`);
+  if (result.hidden && result.hidden.length) console.log(`  Not shown or saved (a plain-text secret): ${[...new Set(result.hidden)].slice(0, 12).join('; ')}`);
   console.log(`  Columns (${cols.length}): ${cols.slice(0, 40).join(', ')}${cols.length > 40 ? ', ...' : ''}`);
   console.log(`Nothing was changed. Read the file with a script, not into the chat. Files in ${dir} are deleted after ${query.KEEP_DAYS} days${purged ? ` (${purged} older file(s) deleted now)` : ''}.\n`);
   return 0;
@@ -931,6 +932,7 @@ function cmdGet(run, deps, args) {
   }
   const file = get.save(dir, { env, p, opt, result });
   console.log(`\nRead ${p.slice(0, 160)} from the ${envs[env].name}: ${get.describe(result)}.\n  Saved to: ${file}`);
+  if (result.hidden && result.hidden.length) console.log(`  Not shown or saved (a plain-text secret): ${[...new Set(result.hidden)].slice(0, 12).join('; ')}`);
   if (opt.print) {
     const text = JSON.stringify(result.body, null, 1);
     if (text.length <= get.PRINT_MAX) console.log(text);
@@ -938,6 +940,26 @@ function cmdGet(run, deps, args) {
   }
   console.log(`Nothing was changed. Files in ${dir} are deleted after ${query.KEEP_DAYS} days${purged ? ` (${purged} older file(s) deleted now)` : ''}.\n`);
   return 0;
+}
+
+// Where an app still keeps a credential as plain text (1.11.58, the Key Vault card): READ ONLY, names only, nothing saved.
+function cmdSecretsScan(run, deps, args) {
+  const ss = require('./lib/secretsscan');
+  const { pos } = options(args, []);
+  const [env, extra] = pos;
+  const { envs } = config();
+  if (!env || !envs[env] || extra !== undefined) throw new Refusal('usage', 'secrets-scan', [`secrets-scan <app>: one of ${Object.keys(envs).join(', ')}`], { exitCode: 2, nothing: 'read' });
+  run.env = env;
+  const dv = connect(run, deps, 'read', envs[env].host);
+  let r;
+  try {
+    r = ss.scan(dv);
+  } catch (e) {
+    if (e instanceof DataverseError) throw new Refusal('bad_query', 'secrets-scan', [e.message], { nothing: 'read' });
+    throw e;
+  }
+  console.log(`\n${ss.report(r, envs[env].name)}\nNothing was changed.\n`);
+  return r.clean ? 0 : 1;
 }
 
 // "--name value" options after the positional arguments.
@@ -1346,7 +1368,7 @@ function cmdResolve(run, deps, args) {
   return 0;
 }
 
-const USAGE = 'usage: dataverse-write.js check|plan <job.json> | show <plan-id> | apply <plan-id> [<plan-id> ...] | revert <plan-id> [env] | whoami <env> [--as flowwriter] | flowwriter setup --tenant <id> --client <id> --thumbprint <40 hex> | flowwriter show | snapshot <env> <set> <id> | doctor [--apps a,b] | report "<words>" | review [--days N] [--brief] | resolve <number> [<number> ...] <resolution> "<note>" | apps [a,b | all] | query <app> <table> [--select ...] [--filter ...] [--max N] [--csv] | image <app> <table> <column> <record id> [...] [--thumb] | get <app> "<Web API path>" [--all] [--print]';
+const USAGE = 'usage: dataverse-write.js check|plan <job.json> | show <plan-id> | apply <plan-id> [<plan-id> ...] | revert <plan-id> [env] | whoami <env> [--as flowwriter] | flowwriter setup --tenant <id> --client <id> --thumbprint <40 hex> | flowwriter show | snapshot <env> <set> <id> | doctor [--apps a,b] | report "<words>" | review [--days N] [--brief] | resolve <number> [<number> ...] <resolution> "<note>" | apps [a,b | all] | query <app> <table> [--select ...] [--filter ...] [--max N] [--csv] | image <app> <table> <column> <record id> [...] [--thumb] | get <app> "<Web API path>" [--all] [--print] | secrets-scan <app>';
 
 function dispatch(run, deps, argv) {
   const [cmd, arg, arg2] = argv;
@@ -1368,6 +1390,7 @@ function dispatch(run, deps, argv) {
     case 'query': return cmdQuery(run, deps, argv.slice(1));
     case 'image': return cmdImage(run, deps, argv.slice(1));
     case 'get': return cmdGet(run, deps, argv.slice(1));
+    case 'secrets-scan': return cmdSecretsScan(run, deps, argv.slice(1));
     default: throw new Refusal('usage', 'usage', [USAGE], { exitCode: 2 });
   }
 }

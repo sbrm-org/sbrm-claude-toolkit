@@ -3,6 +3,36 @@
 One line per release from 1.11.5. Earlier releases are described in their pull requests and squash commits
 (`git log -- dataverse hooks`).
 
+- **1.11.58** (staged 2026-12-21: tightenings only, the first half of the Key Vault card #6hhgrG96Mm4PpFRJ; no guard change)
+  - **A setting that keeps a secret as plain text is never read here.** A setting that is not of type Secret, whose name or
+    display name marks a credential (secret, password, API key, token, ...), is refused by its name before its default or
+    value is read, at plan and again at apply. Before, a plan read it and its "no current value" refusal printed the start of
+    the default, which is recorded as an event. Across all five apps the only settings that match are real secrets.
+  - **An ordinary `get` or `query` does not save or print a plain-text secret.** A flow definition that holds one is replaced by a note
+    naming where (never what); a clean flow is saved as read. A plain secret setting's default or value is not shown, nor one
+    whose setting cannot be told (the names are looked up, never the value); a Secret setting's value is a Key Vault
+    reference and is shown. The output names what was left out. The check reads column names, so `get` refuses the reads
+    that would rename one: `RetrieveEnvironmentVariableValue` and `RetrieveEnvironmentVariableSecretValue`, a single column
+    read by path, also through a navigation (`workflows(<id>)/clientdata`, `.../defaultvalue`, `.../value`: use `$select`),
+    and `$apply`, `$compute` or `fetchXml` on or reaching flows or app settings, or asking for every column
+    (`all-attributes`), character references decoded (use `$select` and `$filter`; a mention only inside a filter value
+    is refused too). A flow definition under any other key (an alias) is still judged by its content. An intent that
+    disagrees with a setting job no longer echoes either value, and a setting renamed like a secret during the approval
+    is not read back. Residual: a secret copied into some
+    other text column is not recognised (none is known).
+  - **Error text keeps only the CLI's own log lines** (each cut at a quote or brace) and says whether it timed out; the
+    rest of a non-JSON answer is never echoed (error text is recorded as an event).
+  - **A setting change's read-back logs the value written, never a value read live**: a read-back that differs says so
+    without showing either (and such a change is not undone automatically: read it, then set it with a new job); a write
+    that timed out is read again and logged "written" only when it holds the value written; an intent that disagrees with
+    the job no longer echoes the values (any setting).
+  - **What this is and is not:** it keeps an ordinary read or write from saving, printing or logging a plain-text secret,
+    and fails closed where it cannot tell (an answer nested too deeply is not saved; an undecodable `fetchXml` is
+    refused). It is not a boundary: the Dataverse read tools and the maker portal show the same values to the same
+    person. The boundary is moving the secrets into Key Vault (Release 2).
+  - **New read: `secrets-scan <app>`** lists, by name only, every flow holding a plain-text secret, every plain secret
+    setting and every flow that reads one at run time. Exit 0 when clean. The done-test for the Key Vault move.
+
 - **1.11.57** (2026-12-21: a guard LOOSENING, its own release; cards #6j9RmqMqXvjcM6fr and #L58Jxcprqv2Vh63f)
   - **Reading the engine's read output** (F-1512): the output of `get`, `query` or `image` fed to a plain reader (grep, head,
     tail, cut, sort, uniq, wc, tr, jq, cat, less, more, column) is allowed. Under `xargs` only cat, head, tail, wc and grep, and
