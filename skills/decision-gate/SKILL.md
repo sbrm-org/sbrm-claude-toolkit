@@ -17,7 +17,7 @@ Jev is a decision-only model: your code hands it a text `state` and a fixed yes/
 
 ## What Jev is
 - TypeSafe AI's model, pinned snapshot `typesafe/jev-1.13-20260917`. The bare `typesafe/jev-1.13` slug floats and the library refuses it.
-- Reached only through OpenRouter, `POST https://openrouter.ai/api/alpha/decisions`. Never call TypeSafe directly: their direct terms carry a telemetry clause. Retention and training depend on the SBRM OpenRouter account's privacy settings and the provider's policy; confirm the current setting with Tim Molloy before the first live call.
+- Reached only through OpenRouter, `POST https://openrouter.ai/api/alpha/decisions`. Never call TypeSafe directly: their direct terms carry a telemetry clause. Retention and training depend on the SBRM OpenRouter account's privacy settings and the provider's policy; confirm the current setting with Dylan Gross before the first live call.
 - 64K context; keep the state well under that (long context makes it worse, see hazards below).
 
 Three edges. Name all three when you propose a use:
@@ -31,7 +31,7 @@ Weak spots: arithmetic, counting, dates, multi-step reasoning, long irrelevant c
 ## Does the decision fit
 **The fit test: is the answer already in the text you would hand it?** If yes, code assembles the facts and Jev decides. Code computes every date, count and comparison and states it as a plain fact ("email domain matches: YES", "days since last gift: 412"). If the answer needs reasoning the text does not contain, or the output is text, it is a chat-model job, not a Jev job.
 
-**v1 is yes/no only.** The API also has `choice` (pick one of several) and `score` (an ordered scale), and the library's client parses them, but `decide()` only bands a yes/no (`noul`) question. If your decision is multiple choice or a score, stop and ask Tim Molloy: a v2 of the library is needed first. Do not fake it with a chain of yes/no questions.
+**v1 is yes/no only.** The API also has `choice` (pick one of several) and `score` (an ordered scale), and the library's client parses them, but `decide()` only bands a yes/no (`noul`) question. If your decision is multiple choice or a score, stop and ask Dylan Gross: a v2 of the library is needed first. Do not fake it with a chain of yes/no questions.
 
 **Tie rule:** where Jev only ties a cheap chat model on accuracy, build it with Jev anyway. A loss on accuracy is the reason to skip; a tie is not.
 
@@ -40,7 +40,7 @@ The wire shape, so you can read a log or a test. Request: `{"model": "typesafe/j
 ## SBRM data rules
 - **Never send client, resident, patient, or program-participant data of any kind.** Not names, not initials, not case notes, not intake fields, not anything derived from them. The library refuses `data_class: hipaa` and `practice`, but the label does not scan the state: whoever adds the job owns that it is true.
 - **Send only the fields the decision needs.** Gift amounts, fund names and dates are fine to send. Strip donor names, emails, addresses and free text unless they are the deciding field, and then send only the normalized form computed by code (an email domain match flag, a name similarity score), never the raw value.
-- **When unsure whether a field is allowed, ask Tim Molloy before the first call.** Not after.
+- **When unsure whether a field is allowed, ask Dylan Gross before the first call.** Not after.
 - Every SBRM job is `data_class: sbrm` in jobs.yaml.
 
 ## Install and configure
@@ -53,11 +53,11 @@ uv add git+ssh://git@github.com/sbrm-org/decision-gate.git@v1.0.0
 python3 -c "import decision_gate; print('decision_gate ok')"
 ```
 
-The repo (`https://github.com/sbrm-org/decision-gate`, private, v1.0.0) needs SSH access to the sbrm-org GitHub; ask Tim Molloy if the clone is refused. Python 3.11 or newer; dependencies `requests`, `pybreaker`, `pyyaml`. If `import decision_gate` fails, stop and say so. Never hand-roll a POST to the endpoint instead.
+The repo (`https://github.com/sbrm-org/decision-gate`, private, v1.0.0) needs SSH access to the sbrm-org GitHub; ask Dylan Gross if the clone is refused. Python 3.11 or newer; dependencies `requests`, `pybreaker`, `pyyaml`. If `import decision_gate` fails, stop and say so. Never hand-roll a POST to the endpoint instead.
 
 | Variable | Meaning |
 |---|---|
-| `OPENROUTER_API_KEY` | An SBRM OpenRouter key. Ask Tim Molloy for one; never a personal key. Read at call time, never logged. |
+| `OPENROUTER_API_KEY` | An SBRM OpenRouter key. Ask Dylan Gross for one; never a personal key. Read at call time, never logged. |
 | `DECISION_GATE_CONFIG` | **Absolute** path to your `jobs.yaml`. A relative path resolves against the process's working directory, so a cron or Cloudron job started elsewhere silently escalates everything with `config_error`. Without it the library uses its packaged file, which does not know your job. |
 | `DECISION_GATE_LOG_DIR` | Decision log directory; default `~/.local/state/decision_gate`. Point it somewhere that survives redeploys: it is both the audit trail and the spend-cap ledger. |
 | `DECISION_GATE_FORCE_ESCALATE` | Kill switch for every job (see below). |
@@ -127,7 +127,7 @@ A threshold is never guessed, never a default like 0.95, and never carried over 
 3. **Label them.** Either from what actually happened next (the human reviewer's decision, the record that was later merged) or by hand. Record the labels with stable ids.
 4. **Run the gate over the held-out set** in `log` mode, or with a script that calls `decide()` on each item and keeps `v.probability` beside the label. Repeat the run three times: Jev is not fully deterministic (per-item p typically spreads by 0.01 to 0.02, occasionally 0.1).
 5. **Pick the threshold from the curve.** For each candidate cutoff count costly misses and precision on the held-out set. Take the loosest cutoff that hides zero costly misses at acceptable precision in every replicate, not the best single run. If no cutoff does, Jev does not get the job; say so.
-6. **Put the one-sided 95% upper bound on the miss rate in the report.** Zero misses among 5 positives still leaves a bound near 45%. If that is too loose for the stakes, collect more cases or take it to Tim Molloy.
+6. **Put the one-sided 95% upper bound on the miss rate in the report.** Zero misses among 5 positives still leaves a bound near 45%. If that is too loose for the stakes, collect more cases or take it to Dylan Gross.
 7. **Record the threshold, the labeled-set size, and the date in the jobs.yaml comments** (template below), so the next person knows what it rests on.
 
 Research hazards that shape the test:
@@ -168,9 +168,9 @@ Optional, and recommended for hard-to-undo actions. Shadow mode is a setting in 
 
 ## When a gate misbehaves
 - **A live miss:** find it by `decision_id` in the log, then ask whether it is a class: a fact the builder never states, a date or count left for Jev, a wording gap. Fix it for every item, then re-run the labeled test; a changed wording or builder voids the threshold.
-- **Everything escalating** with `error:*`, `breaker_open` or `invalid_answer`: the key, the network or the endpoint, not your job. Check `OPENROUTER_API_KEY` is set, then report to Tim Molloy; a contract change is fixed once in the library.
+- **Everything escalating** with `error:*`, `breaker_open` or `invalid_answer`: the key, the network or the endpoint, not your job. Check `OPENROUTER_API_KEY` is set, then report to Dylan Gross; a contract change is fixed once in the library.
 - **`config_error` on every call:** run `DECISION_GATE_CONFIG=/abs/path/jobs.yaml python3 -c "from decision_gate.config import load_job; load_job('fru-donor-match')"` to see which rule refused the entry.
-- **`cap_reached`:** raising `monthly_cap_usd` is Tim Molloy's call; show the spend from `stats`.
+- **`cap_reached`:** raising `monthly_cap_usd` is Dylan Gross's call; show the spend from `stats`.
 
 ## Before you ship, re-check
 Re-read the rules above and confirm each against what you built:

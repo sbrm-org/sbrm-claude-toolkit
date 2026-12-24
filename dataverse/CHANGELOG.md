@@ -3,6 +3,8 @@
 One line per release from 1.11.5. Earlier releases are described in their pull requests and squash commits
 (`git log -- dataverse hooks`).
 
+- **1.11.59** (2026-12-23): no change to the write path. The skills `sbrmapps-platform` and `decision-gate` name Dylan Gross instead of
+  Tim Molloy as the person to ask.
 - **1.11.58** (staged 2026-12-21: tightenings only, the first half of the Key Vault card #6hhgrG96Mm4PpFRJ; no guard change)
   - **A setting that keeps a secret as plain text is never read here.** A setting that is not of type Secret, whose name or
     display name marks a credential (secret, password, API key, token, ...), is refused by its name before its default or
