@@ -16,7 +16,7 @@ description: >
 
 SBRM runs its self-hosted apps (wiki, e-signature, bill intake, Grist, internal bots) on one Cloudron server. Dashboard: `https://my.sbrmapps.com`. Apps live at `<name>.sbrmapps.com`.
 
-This skill is for approved platform operators. Everyone else: use the per-app skills (`bookstack`, `documenso`) and route platform requests to the administrator (Tim). Using an app never requires this skill.
+This skill is for approved platform operators. Everyone else: use the per-app skills (`bookstack`, `documenso`) and route platform requests to the administrator (Dylan Gross). Using an app never requires this skill.
 
 ## Read these first (every session, before any change)
 
@@ -89,7 +89,7 @@ A yes for one action does not extend to the next one.
 ## Hard rules (the short list; the wiki page has the full set and the reasons)
 
 1. **Administrative data only.** Client, treatment, and health records never go on this platform. An app that would hold them is not a Cloudron app.
-2. **Adopt before you build.** Official Cloudron store package first, community package second, custom package last, and only after talking it through with Tim. Never fork an app, never patch its code in place.
+2. **Adopt before you build.** Official Cloudron store package first, community package second, custom package last, and only after talking it through with Dylan. Never fork an app, never patch its code in place.
 3. **Cloudron owns the server.** No OS packages, no nginx or firewall edits, no new inbound ports. If the only way to make something work is to go around Cloudron, the answer is a different app or a different platform, not a workaround.
 4. **Sign-in goes through Microsoft Entra.** Prefer apps where SSO-only can be set in configuration at install. Prove SSO with one account before switching passwords off. Keep the break-glass account.
 5. **Secrets never go in Cloudron-level app env.** Secrets go in the package's own data-directory env file. An app gets only its own scoped credential, never a shared or master key.
