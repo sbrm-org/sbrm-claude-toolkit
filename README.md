@@ -22,7 +22,7 @@ A Claude Code plugin for Santa Barbara Rescue Mission staff. It bundles the skil
 | documenso | Using SBRM's self-hosted e-signature service at sign.sbrmapps.com: getting access, creating your own API key, and driving documents through the API (upload a PDF, place fields, send for signing, download the signed file and certificate) |
 | bookstack | Using the SBRM Wiki (BookStack at wiki.sbrmapps.com) with an AI agent: how Departments, Notebooks, Sections and Pages map to the API, creating your own API token for your agent, reading/searching/creating/updating pages through the REST API, and the house rules that keep the wiki tidy |
 | sbrmapps-operator | For approved platform operators only: operating SBRM's self-hosted app platform (Cloudron at my.sbrmapps.com) with an AI agent. Creating your own API token, the rules for adding to the platform, the install checklist, and verification. Rules and live facts are read from the restricted Platform Ops book on the SBRM Wiki |
-| sbrmapps-platform | For any staff member's agent: SBRM runs its own SSO-gated app platform at *.sbrmapps.com and can self-host databases, web apps, automations, wikis, and e-signing. Says how to check the SBRM Wiki for what the platform is and what is on it, when self-hosting beats a new SaaS subscription, and that proposals go to Tim Molloy |
+| sbrmapps-platform | For any staff member's agent: SBRM runs its own SSO-gated app platform at *.sbrmapps.com and can self-host databases, web apps, automations, wikis, and e-signing. Says how to check the SBRM Wiki for what the platform is and what is on it, when self-hosting beats a new SaaS subscription, and that proposals go to Dylan Gross |
 | decision-gate | Put a calibrated yes/no decision model (Jev via the `decision_gate` library from sbrm-org GitHub) in front of a binary decision in SBRM automation: when it fits, the SBRM data rules, install and `decide(job_id, state)`, building a labeled test to set the threshold, and the kill switch |
 | web-research | Layered web search and fetching beyond the built-in tools: Tavily API (paid, if key set) plus free fallbacks (DuckDuckGo search, Jina Reader fetch). Fetches take a "what you're looking for" query and return only the matching passages of a page (focus.py, also usable on any saved or pasted text) |
 | competitor-pay | Competitive pay research for HR: sweeps local nonprofit career pages and job boards for postings with pay, matches them to SBRM's 16 tracked roles, and syncs the good ones to the "Competitor's Pay" SharePoint list HR uses to set floor pay. Needs extra setup (see below) |
@@ -68,7 +68,7 @@ Everything else in this plugin works the moment it is installed. `competitor-pay
 
 After installing the plugin, run `/comp-setup` in Claude Code and follow it. It walks through the whole thing one step at a time and assumes no technical background. Two items it cannot get for you:
 
-- **The list address and service account.** Ask Tim for the `site_id` and `list_id`, and for which Microsoft 365 account is the SharePoint service account. They all go in `~/.competitor-pay/config.local.json` (`/comp-setup` asks for the account and saves it there for you):
+- **The list address and service account.** Ask Dylan for the `site_id` and `list_id`, and for which Microsoft 365 account is the SharePoint service account. They all go in `~/.competitor-pay/config.local.json` (`/comp-setup` asks for the account and saves it there for you):
 
   ```json
   {"sharepoint": {"site_id": "...", "list_id": "...", "account": "..."}}
@@ -85,4 +85,4 @@ The `claude-ai-zips/` folder contains upload-ready zips of the skills most usefu
 To install one: on claude.ai go to **Settings > Capabilities > Skills** and upload the zip. The skill then activates automatically in your chats when relevant.
 ## Notes
 - All content has been sanitized for distribution: no internal paths, credentials, or personal infrastructure references.
-- Maintained by Tim Molloy. Report issues or suggestions directly.
+- Maintained by Dylan Gross. Report issues or suggestions directly.

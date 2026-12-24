@@ -13,7 +13,7 @@ description: >
 
 SBRM runs its own copy of **Documenso**, an open-source e-signature platform, at **https://sign.sbrmapps.com**. It replaces paid signing services for HR and volunteer paperwork. Documents stay on SBRM-controlled infrastructure and are signed with SBRM's own certificate.
 
-This skill is for staff *using* the service. Server administration — installing, upgrading, backups, environment config, creating accounts — is not covered here; route those to the administrator (Tim).
+This skill is for staff *using* the service. Server administration — installing, upgrading, backups, environment config, creating accounts — is not covered here; route those to the administrator (Dylan Gross).
 
 ## Getting access
 
