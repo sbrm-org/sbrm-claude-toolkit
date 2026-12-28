@@ -366,17 +366,30 @@ function flowDef(cd) {
 
 // Every action however deeply nested, with where it sits (the earlier Python component tool _walk, plus the parent path,
 // so an action MOVED into a scope counts as changed: a move changes when it runs).
-function walkActions(actions, parent = '', out = new Map()) {
-  if (!obj(actions)) return out;
+function eachAction(actions, parent, fn) {
+  if (!obj(actions)) return;
   for (const [name, a] of Object.entries(actions)) {
     if (!obj(a)) continue;
-    out.set(name, { parent, a });
-    walkActions(a.actions, `${parent}${name}/`, out);
-    if (obj(a.else)) walkActions(a.else.actions, `${parent}${name}/else/`, out);
-    if (obj(a.cases)) for (const [cn, c] of Object.entries(a.cases)) if (obj(c)) walkActions(c.actions, `${parent}${name}/${cn}/`, out);
-    if (obj(a.default)) walkActions(a.default.actions, `${parent}${name}/default/`, out);
+    fn(name, parent, a);
+    eachAction(a.actions, `${parent}${name}/`, fn);
+    if (obj(a.else)) eachAction(a.else.actions, `${parent}${name}/else/`, fn);
+    if (obj(a.cases)) for (const [cn, c] of Object.entries(a.cases)) if (obj(c)) eachAction(c.actions, `${parent}${name}/${cn}/`, fn);
+    if (obj(a.default)) eachAction(a.default.actions, `${parent}${name}/default/`, fn);
   }
+}
+function walkActions(actions, parent = '', out = new Map()) {
+  eachAction(actions, parent, (name, at, a) => out.set(name, { parent: at, a }));
   return out;
+}
+
+// Pool #LphwwVvwHMxgxvc8: a step name used twice (one in each branch of a Condition) would show as ONE step in the plan,
+// since walkActions keys steps by name. Power Automate needs each step name once in a flow, so it is refused at plan,
+// naming every place it sits.
+function duplicateSteps(actions) {
+  const at = new Map();
+  eachAction(actions, '', (name, parent) => at.set(name, [...(at.get(name) || []), parent]));
+  return [...at].filter(([, places]) => places.length > 1).map(([name, places]) =>
+    `step name "${name}" is used ${places.length} times (${places.map((p) => (p ? `inside ${p.slice(0, -1)}` : 'at the top level')).join('; ')}); each step needs its own name in a flow, so rename all but one`);
 }
 
 // What an action DOES, without its children, its order (runAfter, compared apart) or its note.
@@ -1421,6 +1434,7 @@ function checkFlowDefinition(cd, err) {
   for (const [n, t] of Object.entries(d.triggers || {})) if (obj(t) && String(t.description || '').length > 256) err(`trigger ${n}: its note is ${t.description.length} characters; the platform limit is 256`);
   const long = [...walkActions(d.actions).entries()].filter(([, x]) => String(x.a.description || '').length > 256).map(([k]) => k);
   if (long.length) err(`step note(s) over 256 characters (the platform limit): ${names(long, 6)}`);
+  for (const x of duplicateSteps(d.actions)) err(`"definition.clientdata": ${x}`);
   for (const x of longExpressions(d)) err(x);
   const secrets = flowSecrets(cd);
   if (secrets.length) err(secretRefusal(secrets));
@@ -1628,11 +1642,11 @@ function isNotFound(e) {
 
 // The component as it stands: { definition, name, statecode, statuscode, owner, table, managed, category, etag },
 // or null when Dataverse says it does not exist. Any other read error is thrown, never read as "gone".
-function readComponent(dv, set, id) {
+function readComponent(dv, set, id, { strong = false } = {}) {
   const spec = SETS[set];
   let row;
   try {
-    row = dv.get(`${set}(${id})?$select=${spec.select}`, { formatted: true });
+    row = dv.get(`${set}(${id})?$select=${spec.select}`, { formatted: true, ...(strong ? { strong: true } : {}) });
   } catch (e) {
     if (isNotFound(e)) return null;
     throw e;
@@ -2136,29 +2150,94 @@ function liveTriggerRefusal(facts, name) {
 // this machine's clock (1.11.27 review F8). null = the subscription could not be read (F7: then it is NOT KNOWN).
 function subscriptionStamp(dv, id) {
   try {
-    const cb = dv.get(filterPath('callbackregistrations', 'callbackregistrationid,name,modifiedon,filteringattributes,message,scope,runas', `name eq '${q(id)}'`)).value || [];
-    return canonical(cb.map((c) => [c.callbackregistrationid, c.modifiedon, c.filteringattributes, c.message, c.scope, c.runas].map((x) => (x === undefined ? null : x))).sort());
+    const cb = dv.get(filterPath('callbackregistrations', 'callbackregistrationid,name,modifiedon,entityname,filteringattributes,filterexpression,message,scope,runas', `name eq '${q(id)}'`), { strong: true }).value;
+    if (!Array.isArray(cb)) return null; // an answer with no list is not "no registrations"
+    return canonical(cb.map((c) => [c.callbackregistrationid, c.modifiedon, c.entityname, c.filteringattributes, c.filterexpression, c.message, c.scope, c.runas].map((x) => (x === undefined ? null : x))).sort());
   } catch {
     return null;
   }
 }
 
-// R-1309 (11/16/26): after a flow write's exact tag was refused, is the flow exactly as apply read it? The same tag, the
-// same definition hash, state and owner, and the same trigger subscription (both reads readable). Any read failure,
-// or any difference, is "moved": then no retry.
-function unmovedSince(dv, set, id, live, etag, beforeHash, subBefore) {
+// What a subscription stamp says the trigger IS (table, column and row filter, event, scope, run-as), without which registration carries it or
+// when it was made: two stamps with the same terms are the same trigger, registered again.
+function subscriptionTerms(stamp) {
+  return canonical(JSON.parse(stamp).map((c) => c.slice(2)).sort());
+}
+
+// After a flow write's exact tag was refused: may the same write go once more without it? null = no. Otherwise, what
+// moved (REFUSED_BECAUSE words it):
+//   'nothing'       R-1309 (11/16/26): the same tag, definition hash, state and owner, and the same trigger subscription.
+//   'registration'  pool #L3Rj9WQwwHVW3G5v (10 of 25 updates on 12/21/26; ruled by Dylan 12/28/26): Power Automate
+//                   registered the flow's own trigger again during our save, which moved the version before its own
+//                   check. The name, definition, state and owner are as read and the trigger is the same one; only its
+//                   registration, and so the tag, is new.
+// A designer save moves the definition, a turn-off the state, a hand-over the owner, a rename the name (which the
+// definition hash leaves out). Any of those, another trigger, or a read that fails is "no".
+// Someone else's save looks the same while it is IN PROGRESS: the platform registers the trigger first and saves the
+// definition after (1.11.61 review). So for 'registration' the flow is read, left alone for RESEND_SETTLE_MS and read
+// again: the tag must be there, be a new one (the refused tag back = a stale read), and nothing may move in between. What
+// is left is the moment between the last read and the write, and a save that takes longer than the wait.
+const RESEND_SETTLE_MS = 10000;
+function resendable(dv, set, id, live, etag, beforeHash, subBefore, sleep) {
   try {
-    if (!live || !etag || subBefore === null) return false;
-    const sub = subscriptionStamp(dv, id);
-    if (sub === null || sub !== subBefore) return false;
-    const now = readComponent(dv, set, id);
-    if (!now || now.etag !== etag || now.statecode !== live.statecode) return false;
-    if ((now.owner && now.owner.id) !== (live.owner && live.owner.id)) return false;
-    return hashDef(set, now.id, now.definition) === beforeHash;
+    if (!live || !etag || subBefore === null) return null;
+    const look = () => {
+      const sub = subscriptionStamp(dv, id);
+      if (sub === null) return null;
+      const again = sub !== subBefore;
+      if (again && subscriptionTerms(sub) !== subscriptionTerms(subBefore)) return null;
+      const now = readComponent(dv, set, id, { strong: true });
+      if (!now || !now.etag || (now.etag === etag) === again) return null;
+      if (now.name !== live.name || now.statecode !== live.statecode) return null;
+      if ((now.owner && now.owner.id) !== (live.owner && live.owner.id)) return null;
+      if (hashDef(set, now.id, now.definition) !== beforeHash) return null;
+      // JSON.parse reads two whole numbers past 2^53 as one, so with one that long the text itself must be the same
+      if (/\d{16}/.test(now.definition.clientdata) && now.definition.clientdata !== live.definition.clientdata) return null;
+      return { again, sub, etag: now.etag };
+    };
+    const first = look();
+    if (!first) return null;
+    if (!first.again) return 'nothing';
+    sleep(RESEND_SETTLE_MS);
+    const second = look();
+    return second && second.sub === first.sub && second.etag === first.etag ? 'registration' : null;
   } catch {
-    return false;
+    return null;
   }
 }
+
+// After a refused flow write: what the live trigger and the flow look like now, in words that claim only what a fresh
+// read shows (1.11.61 review: "the saved definition did not change" was said without reading it).
+//   known   both subscription reads worked; moved = the registration is another one; terms = the trigger itself differs
+//   now     the flow as read (what the log keeps as the after-state), null = it could not be read
+//   same    its name and definition are the ones read before the write (null = not read); false also covers a write that
+//           landed after all
+//   saved   the sentence for `same`; also = what else is seen to have moved (on or off, the owner), or ''
+function afterRefusal(dv, set, id, live, beforeHash, subBefore) {
+  const sub = subscriptionStamp(dv, id);
+  let now = null;
+  let same = null;
+  try {
+    now = readComponent(dv, set, id, { strong: true });
+    // an answer without the state, the name, the definition or the owner it had is half an answer: not read
+    if (now && (now.statecode === null || now.name === null || !now.definition.clientdata || (live.owner && !now.owner))) now = null;
+    if (now) same = now.name === live.name && hashDef(set, now.id, now.definition) === beforeHash;
+  } catch { now = null; same = null; }
+  const known = subBefore !== null && sub !== null;
+  const also = !now ? '' : `${now.statecode === live.statecode ? '' : ` It is now ${now.statecode === 1 ? 'on' : 'off'}.`}${(now.owner && now.owner.id) === (live.owner && live.owner.id) ? '' : ` Its owner is now ${now.owner ? now.owner.name : 'nobody'}.`}`;
+  return {
+    known, moved: known && sub !== subBefore, terms: known && subscriptionTerms(sub) !== subscriptionTerms(subBefore), now, same, also,
+    // turned on or off meanwhile: that alone moves the registration, so nothing is said to be partly written
+    turned: now && now.statecode !== live.statecode ? (now.statecode === 1 ? 'on' : 'off') : null,
+    saved: same === true ? 'the saved definition did not change'
+      : same === false ? 'the saved name or definition is not the one read before the write (someone else saved it, or this write landed after all)'
+        : 'the flow could not be read, so it is NOT KNOWN whether the saved name or definition changed',
+  };
+}
+const REFUSED_BECAUSE = {
+  nothing: 'Dataverse refused the version check although nothing had moved',
+  registration: "Dataverse refused the version check because Power Automate re-registered the flow's own trigger during the save",
+};
 
 // What PublishXml names after a write: that sitemap, that web resource, or the view's or form's table; a flow is not
 // published. Plan and apply both build it from here (apply from the id it wrote).
@@ -3086,6 +3165,7 @@ async function applyComponent(plan, deps, { id, file, fs }) {
   let wrote = false;
   const flowUpdate = set === 'workflows' && plan.mode === 'update';
   const subBefore = flowUpdate ? subscriptionStamp(dv, rid) : null;
+  let seen = null; // after a refused flow update: what a fresh read shows (afterRefusal)
   let timedOut = null; // the outcome of a timed-out write that never showed up (1.11.30)
   let solutionSent = false; // a new solution's POST went out (1.11.41 review F3)
   let reconciled = false; // a timed-out write that was found by re-reading (1.11.30)
@@ -3131,19 +3211,20 @@ async function applyComponent(plan, deps, { id, file, fs }) {
         } catch (e1) {
           // R-1309 (11/16/26): Dataverse refused the exact tag on a flow update though nothing had moved (version,
           // definition and modifiedon all unchanged; F-1032 on 10/22 the same). Only when a fresh read proves nothing
-          // moved, the subscription included, is the same body written ONCE more with If-Match *. A real save meanwhile
-          // moves the tag or the definition and stays a refusal.
-          if (!(flowUpdate && e1 && e1.code === '0x80060882' && unmovedSince(dv, set, rid, live, etag, plan.before_hash, subBefore))) throw e1;
+          // moved, or nothing but the registration of the flow's own trigger (#L3Rj9WQwwHVW3G5v), is the same body
+          // written ONCE more with If-Match *. A real save meanwhile moves the definition and stays a refusal.
+          const moved = flowUpdate && e1 && e1.code === '0x80060882' ? resendable(dv, set, rid, live, etag, plan.before_hash, subBefore, sleep) : null;
+          if (!moved) throw e1;
           // The note goes on only once the retry's outcome is known (review F2, 11/16): never "written" ahead of a
           // retry that is then refused or times out.
           try {
             await dv.update(set, rid, body, '*', via);
           } catch (e2) {
-            if (e2 && typeof e2 === 'object' && !isTimeout(e2)) e2.retryRefused = true;
-            else row.notes.push('Dataverse refused the version check although nothing had moved, so the same change was sent once more without it; that second request timed out on this computer (the outcome says whether it landed).');
+            if (e2 && typeof e2 === 'object' && !isTimeout(e2)) e2.retryRefused = moved;
+            else row.notes.push(`${REFUSED_BECAUSE[moved]}, so the same change was sent once more without it; that second request timed out on this computer (the outcome says whether it landed; if it lands later, it lands over any save made since).`);
             throw e2;
           }
-          row.notes.push('Dataverse refused the version check although nothing had moved (same version, same definition, same state and owner, re-read just now), so the same change was written once more without it.');
+          row.notes.push(`${REFUSED_BECAUSE[moved]} (${moved === 'nothing' ? 'same version, same definition' : 'same definition, same trigger'}, same state and owner, re-read just now), so the same change was written once more without it.`);
         }
       }
     } catch (e) {
@@ -3171,26 +3252,45 @@ async function applyComponent(plan, deps, { id, file, fs }) {
       // A flow UPDATE: the trigger subscription is compared as on the version-conflict path below (round 4 F10): the
       // platform may re-register a trigger and then refuse. Whether it does before a connection refusal is unmeasured.
       if (flowUpdate) {
-        const subAfter = subscriptionStamp(dv, rid);
-        if (subBefore === null || subAfter === null) row.outcome = `${row.outcome.replace('Nothing changed. ', 'Nothing was saved to its definition. ')} The trigger subscription could not be read, so it is NOT KNOWN whether the live trigger changed: check it in the designer.`;
-        else if (subAfter !== subBefore) row.outcome = `failed: PARTLY WRITTEN: Power Automate refused the write, but the live trigger changed (the platform re-registered it first). Turn the flow off, re-plan the update on the off flow, then turn it on. Power Automate said: ${paWords(e)}`;
+        seen = afterRefusal(dv, set, rid, live, plan.before_hash, subBefore);
+        if (e.retryRefused) row.notes.push(`${REFUSED_BECAUSE[e.retryRefused]}, so the same change was sent once more without it; that was refused too.`);
+        // "Nothing changed" stays only when a fresh read shows it; otherwise what was read is said instead (round 3).
+        if (!seen.known || seen.moved || seen.same !== true || seen.also) {
+          if (seen.moved && !seen.turned) row.outcome = `failed: PARTLY WRITTEN: Power Automate refused the write, but the live trigger ${e.retryRefused && !seen.terms ? 'was registered again' : 'changed'}${seen.terms ? '' : ' (the platform re-registered it first)'}. ${seen.same === true ? 'Turn the flow off, re-plan the update on the off flow, then turn it on' : 'Read the flow in the designer before re-planning'}. Power Automate said: ${paWords(e)}`;
+          else row.outcome = row.outcome.replace('Nothing changed. ', '');
+          if (!seen.known) row.outcome += ' The trigger subscription could not be read, so it is NOT KNOWN whether the live trigger changed: check it in the designer.';
+          row.outcome += ` After the refusal, ${seen.saved}.${seen.also}`;
+        }
       }
     }
     else if (!wrote && e && e.retryRefused) {
       // R-1309: the retry without the version check was refused too. Never "the component changed" (it had not).
-      const subAfter = subscriptionStamp(dv, rid);
-      if (subBefore === null || subAfter === null) {
-        row.outcome = `failed: Dataverse refused the version check although nothing had moved, then refused the write again without it (${e.message}), and the flow's trigger subscription could not be read, so it is NOT KNOWN whether the live trigger changed. Check the trigger in the designer before re-planning`;
-      } else if (subAfter !== subBefore) {
-        row.outcome = `failed: PARTLY WRITTEN: Dataverse refused the version check although nothing had moved, then refused the write again without it (${e.message}), and the live trigger changed meanwhile. Turn the flow off, re-plan the update on the off flow, then turn it on`;
-      } else row.outcome = `failed: Dataverse refused the version check although nothing had moved, and refused the write again without it (${e.message}); nothing was written to it`;
+      // An error with no code is no answer from Dataverse (a dropped connection), so it is not called a refusal.
+      seen = afterRefusal(dv, set, rid, live, plan.before_hash, subBefore);
+      const twice = `${REFUSED_BECAUSE[e.retryRefused]}, then ${e.code ? 'refused the write again' : 'the write failed again'} without it (${e.message})`;
+      const readIt = 'Read the flow in the designer before re-planning';
+      if (!seen.known) {
+        row.outcome = `failed: ${twice}, and the flow's trigger subscription could not be read, so it is NOT KNOWN whether the live trigger changed; ${seen.saved}. ${readIt}.${seen.also}`;
+      } else if (seen.moved) {
+        row.outcome = `failed: ${seen.turned && (seen.same === true || e.code) ? '' : e.code || seen.same === true ? 'PARTLY WRITTEN: ' : 'NOT KNOWN whether this change landed: '}${twice}; the live trigger ${seen.terms ? 'changed' : 'was registered again'}, ${seen.saved}. ${seen.same === true && !seen.turned ? 'Turn the flow off, re-plan the update on the off flow, then turn it on' : readIt}.${seen.also}`;
+      } else if (seen.same !== true) {
+        row.outcome = `failed: ${twice}; the live trigger did not change, and ${seen.saved}. ${readIt}.${seen.also}`;
+      } else row.outcome = `failed: ${twice}; ${e.code ? 'nothing was written to it' : 'a fresh read shows its name and definition as they were'}.${seen.also}`;
     } else if (!wrote && e && e.code === '0x80060882' && flowUpdate) {
-      const subAfter = subscriptionStamp(dv, rid);
-      if (subBefore === null || subAfter === null) {
-        row.outcome = 'failed: the flow write was refused (version conflict), and its trigger subscription could not be read, so it is NOT KNOWN whether the live trigger changed. Check the trigger in the designer before re-planning';
-      } else if (subAfter !== subBefore) {
-        row.outcome = 'failed: PARTLY WRITTEN: the live trigger changed, the saved definition did not (the platform re-registered the trigger, then refused the definition write). Turn the flow off, re-plan the update on the off flow, then turn it on';
-      } else row.outcome = 'failed: the component changed between the check and the write; nothing was written to it';
+      seen = afterRefusal(dv, set, rid, live, plan.before_hash, subBefore);
+      if (!seen.known) {
+        row.outcome = `failed: the flow write was refused (version conflict), and its trigger subscription could not be read, so it is NOT KNOWN whether the live trigger changed; ${seen.saved}. Check the trigger in the designer before re-planning.${seen.also}`;
+      } else if (seen.turned) {
+        row.outcome = `failed: the flow was turned ${seen.turned} between the check and the write; ${seen.saved}. Plan the update again on the flow as it is now.${seen.also}`;
+      } else if (seen.moved && seen.same === true) {
+        row.outcome = `failed: PARTLY WRITTEN: the live trigger changed, the saved definition did not (${seen.terms ? 'this write or someone else changed it' : 'the platform re-registered the trigger, then refused the definition write'}). Turn the flow off, re-plan the update on the off flow, then turn it on.${seen.also}`;
+      } else if (seen.moved) {
+        row.outcome = `failed: PARTLY WRITTEN: the live trigger changed, and ${seen.saved}. Read the flow in the designer before re-planning.${seen.also}`;
+      } else if (seen.same === null) {
+        row.outcome = `failed: the flow write was refused (version conflict) and nothing was written to it; the live trigger did not change, and ${seen.saved}`;
+      } else if (seen.same === true && !seen.also && (seen.now.etag === etag || !seen.now.etag)) {
+        row.outcome = 'failed: Dataverse refused the version check, though a fresh read shows nothing changed; nothing was written to it. Plan the update again';
+      } else row.outcome = `failed: the component changed between the check and the write; nothing was written to it.${seen.also}`;
     } else if (!wrote && e && e.code === '0x80060882') row.outcome = 'failed: the component changed between the check and the write; nothing was written to it';
     // The write went through and only what came after it failed (1.11.30 review F5): never "failed", as for records.
     else if (wrote) {
@@ -3208,7 +3308,8 @@ async function applyComponent(plan, deps, { id, file, fs }) {
     else row.outcome = `failed: ${e.message}`;
     if (!wrote && row.new_solution) row.notes.push(`the solution '${plan.solution.name}' (${plan.solution.uniquename}) was created and stays (empty); plan again into it, or remove it in the maker portal`);
     else if (!wrote && solutionSent) row.notes.push(`the solution '${plan.solution.name}' (${plan.solution.uniquename}) was sent and may exist; look for it in the maker portal before planning again`);
-    try { row.after = wrote ? stateOf(readComponent(dv, set, rid)) : stateOf(live); } catch { row.after = null; }
+    // After a refused flow write: the flow as just read; not read = not known, never "as before".
+    try { row.after = wrote ? stateOf(readComponent(dv, set, rid)) : stateOf(seen ? seen.now : live); } catch { row.after = null; }
   }
   const planLeft = spendPlanFile(file, fs);
   // Words apply adds are bounded (C2 review 11/30 round 5 F1: a 12,000-character error kept whole in a note pushed an

@@ -3,6 +3,27 @@
 One line per release from 1.11.5. Earlier releases are described in their pull requests and squash commits
 (`git log -- dataverse hooks`).
 
+- **1.11.61** (staged 2026-12-28: the weekly pool; no guard change)
+  - **An update of a flow that is on lands when the platform's own trigger registration got in its way** (D-3770, D-3774, pool
+    #L3Rj9WQwwHVW3G5v): on 12/21, 10 of 25 definition updates of flows with a Dataverse trigger came back PARTLY WRITTEN. Power
+    Automate had registered the flow's own trigger again during the save, which moved the version, and then refused our
+    version check. When two fresh reads 10 seconds apart show that registration is ALL that moved (same name, definition, state
+    and owner; same trigger table, filters, event, scope and run-as), the same change is sent ONCE more without the version
+    check and read back, with a note on the row. A designer save, one still in progress included, a rename, a turn-off, a new
+    owner, another trigger or a read that fails still refuses. What a refused flow update says, and what the log
+    keeps as the state after it, now come from a fresh read (name, definition, on or off, owner); not read = not known.
+  - **An event or Write Log row holding a character Dataverse refuses now lands** (pool #6j9Rj7hJVr5JgFrr): a control character
+    from a program's own output made Dataverse refuse the whole row, on every retry. Such characters (all controls but tab
+    and line breaks, half an emoji, U+FFFE/FFFF) are taken out of the toolkit's own two tables' text at the send
+    (`lib/sendable.js`). Never out of a person's data, and undo
+    still reads the logged values whole. Text a person typed can no longer be read as the log's own JSON block. An event set aside whose one retry was spent on that gets one more.
+  - **Undoing a merge whose moved record pointed at the duplicate through two columns** (pool #LxWG4QHcpGW9cVXc) puts both back:
+    the record is read again before the second move (it went out on a stale version and was refused). A column moved by
+    someone since, or a record that cannot be read again, is left alone, and when the first move is refused the second
+    is not made.
+  - **A flow that uses one step name twice is refused at plan**, naming every place (pool #LphwwVvwHMxgxvc8): one of the two was
+    missing from the change summary and from the length check.
+
 - **1.11.60** (2026-12-23): no change to the write path. `sbrmapps-operator`, `documenso` and the README name Dylan Gross instead of Tim
   Molloy as the person to ask; the packaged `documenso.zip` is made again from the current skill.
 - **1.11.59** (2026-12-23): no change to the write path. The skills `sbrmapps-platform` and `decision-gate` name Dylan Gross instead of

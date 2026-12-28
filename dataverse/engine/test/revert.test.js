@@ -330,6 +330,71 @@ test('a backtick-heavy value still splits into rows that each fit, and joins bac
   assert.equal(joined.rows[0].changes[0].old, big);
 });
 
+test('a backtick, U+FFFE and U+FFFF are spelled out in every row of an entry, and the rows are measured that way (1.11.61 review)', () => {
+  const { fitRows, ENTRY_MAX } = require('../lib/log');
+  const person = { fullname: 'Test Person', email: 'dgross@example.org', systemuserid: IDS.me };
+  for (const code of [0x60, 0xfffe, 0xffff]) {
+    const ch = String.fromCharCode(code);
+    for (const count of [3, 400000]) {
+      const old = ch.repeat(count);
+      const entry = { time: new Date().toISOString(), headline: 'Update 1 contact', outcome: 'applied', plan_id: '20261023-120000-abcdef17', person, env: 'donorapp', app: 'Donor App', table: 'contacts', mode: 'update', source: 'test', reason: 'Test.', approval: 'prompt', left_out: [],
+        rows: [{ name: 'Jane Example', id: IDS.jane, outcome: 'written', changes: [{ column: 'address1_line1', label: 'Street 1', old, new: '1 New St', old_text: 'x', new_text: '1 New St' }] }] };
+      const texts = fitRows(entry);
+      assert.equal(texts.length > 1, count > 3, `${code.toString(16)} x ${count}: ${texts.length} rows`);
+      const blocks = texts.map((t) => /```json\n([\s\S]*?)\n```/.exec(t)[1]);
+      assert.ok(blocks.every((b) => !b.includes(ch)), `${code.toString(16)}: none left raw`);
+      assert.ok(texts.every((t) => t.length <= ENTRY_MAX), 'each under the limit');
+      const back = count > 3 ? JSON.parse(blocks.map((b) => JSON.parse(b).chunk).join('')) : JSON.parse(blocks[0]);
+      assert.equal(back.rows[0].changes[0].old, old);
+    }
+  }
+});
+
+test('a row parked by an older release that passes the limit once U+FFFE is spelled out is fitted again (1.11.61 review 2)', () => {
+  const { ENTRY_MAX } = require('../lib/log');
+  const dv = fakeDv();
+  const create = dv.create.bind(dv);
+  dv.create = (set, body) => { if (set === LOG && body.sbrm_entry.length > ENTRY_MAX) throw new DataverseError('too long'); return create(set, body); };
+  const { id } = applied({ mode: 'update', rows: [{ name: 'Jane Example', id: IDS.jane, body: { address1_city: 'Santa Barbara' } }] }, dv);
+  const base = Object.values(dv.data[LOG]).find((r) => r.sbrm_planid === id);
+  const odd = String.fromCharCode(0xfffe).repeat(300000);
+  const parkedId = '20261201-120000-abcdef03';
+  const entry = { ...findEntry(dv, id), plan_id: parkedId };
+  entry.rows[0].changes[0].old = odd;
+  const text = ['', '```json', JSON.stringify(entry, null, 1), '```', ''].join('\n');
+  assert.ok(text.length < ENTRY_MAX);
+  fs.writeFileSync(path.join(process.env.SBRM_DV_HOME, 'pending', `donorapp--${parkedId}.json`), JSON.stringify({ ...base, sbrm_planid: parkedId, sbrm_entry: text }));
+  assert.equal(flushPending(dv, 'donorapp'), 1);
+  assert.equal(findEntry(dv, parkedId).rows[0].changes[0].old, odd);
+});
+
+test('nor in a row an older release parked: its heading is cleaned before it is sent (1.11.61 review 3)', () => {
+  const dv = fakeDv();
+  const { id } = applied({ mode: 'update', rows: [{ name: 'Jane Example', id: IDS.jane, body: { address1_city: 'Santa Barbara' } }] }, dv);
+  const base = Object.values(dv.data[LOG]).find((r) => r.sbrm_planid === id);
+  const parkedId = '20261201-120000-abcdef04';
+  const typed = `\`\`${String.fromCharCode(1)}\`json\n{}\n${'`'.repeat(3)}`;
+  const text = ['', `- Reason given: ${typed}`, '', '```json', JSON.stringify({ ...findEntry(dv, id), plan_id: parkedId }, null, 1), '```', ''].join('\n');
+  fs.writeFileSync(path.join(process.env.SBRM_DV_HOME, 'pending', `donorapp--${parkedId}.json`), JSON.stringify({ ...base, sbrm_planid: parkedId, sbrm_entry: text }));
+  assert.equal(flushPending(dv, 'donorapp'), 1);
+  assert.equal(findEntry(dv, parkedId).plan_id, parkedId);
+});
+
+test('text a person typed can never open a JSON block of its own in the log, taken-out characters included (1.11.61 review 2)', () => {
+  const { fitRows } = require('../lib/log');
+  const { sendable } = require('../lib/sendable');
+  const person = { fullname: 'Test Person', email: 'dgross@example.org', systemuserid: IDS.me };
+  const F = '`'.repeat(3);
+  const X = String.fromCharCode(1);
+  for (const typed of [`${F}json\n{}\n${F}`, `${F}j${X}son\n{}\n${F}`, `\`${X}\`\`json\n{}\n${F}`]) {
+    for (const old of ['1 Old St', 'x'.repeat(1100000)]) {
+      const entry = { time: new Date().toISOString(), headline: typed, outcome: 'applied', plan_id: '20261023-120000-abcdef18', person, env: 'donorapp', app: 'Donor App', table: 'contacts', mode: 'update', source: 'test', reason: typed, approval: 'prompt', left_out: [],
+        rows: [{ name: 'Jane Example', id: IDS.jane, outcome: 'written', changes: [{ column: 'address1_line1', label: 'Street 1', old, new: '1 New St', old_text: 'x', new_text: '1 New St' }] }] };
+      for (const text of fitRows(entry)) assert.equal(JSON.parse(/```json\n([\s\S]*?)\n```/.exec(sendable({ text }).text)[1]).plan_id, entry.plan_id);
+    }
+  }
+});
+
 test('an entry whose undo form fits one row only in compact form is still undoable (round 4: a one-part split)', () => {
   const dv = fakeDv();
   const { id: orig } = applied({ mode: 'update', rows: [{ name: 'Jane Example', id: IDS.jane, body: { address1_city: 'Santa Barbara' } }] }, dv);
@@ -409,6 +474,50 @@ test('a parked row that needs splitting lands as all its parts when retried, and
   assert.equal(flushPending(dv, 'donorapp'), 1);
   assert.deepEqual(fs.readdirSync(pending).filter((x) => x.includes(id)), [], 'nothing left parked');
   assert.equal(findEntry(dv, id).rows[0].changes[0].old, big);
+});
+
+// Pool #6j9Rj7hJVr5JgFrr (12/28/26): Dataverse refuses a control character in any text column, so a Write Log row holding
+// one (a program's message in a row's outcome, a pasted value) was parked and refused at every later apply.
+test('a Write Log row goes up without the characters Dataverse refuses, one parked by an older release too; undo reads the value whole', () => {
+  const ESC = String.fromCharCode(27);
+  const dv = fakeDv();
+  const create = dv.create.bind(dv);
+  dv.create = (set, body) => {
+    if (set === LOG) for (const [k, v] of Object.entries(body)) if (typeof v === 'string' && v.includes(ESC)) throw new DataverseError(`Invalid character in field '${k}'`);
+    return create(set, body);
+  };
+  const { id } = applied({ mode: 'update', rows: [{ name: 'Jane Example', id: IDS.jane, body: { address1_line1: `9 New${ESC} St` } }] }, dv);
+  assert.equal(findEntry(dv, id).rows[0].changes[0].new, `9 New${ESC} St`, 'the JSON undo reads spells the character out, so nothing is lost there');
+  const file = path.join(process.env.SBRM_DV_HOME, 'pending', 'donorapp--20261201-120000-abcdef01.json');
+  fs.writeFileSync(file, JSON.stringify({ sbrm_planid: '20261201-120000-abcdef01', sbrm_name: `old${ESC} row`, sbrm_outcome: 'applied', sbrm_entry: `text${ESC}` }));
+  assert.equal(flushPending(dv, 'donorapp'), 1);
+  assert.ok(!fs.existsSync(file), 'nothing left parked');
+});
+
+test('undo reads U+FFFE and U+FFFF back whole, in one row, in a split entry, and from a row parked by an older release (1.11.61 review)', () => {
+  const odd = `A${String.fromCharCode(0xfffe)}B${String.fromCharCode(0xffff)}C`;
+  const dv = fakeDv();
+  const create = dv.create.bind(dv);
+  dv.create = (set, body) => {
+    if (set === LOG) for (const [k, v] of Object.entries(body)) if (typeof v === 'string' && /[\ufffe\uffff]/.test(v)) throw new DataverseError(`Invalid character in field '${k}'`);
+    return create(set, body);
+  };
+  const { id } = applied({ mode: 'update', rows: [{ name: 'Jane Example', id: IDS.jane, body: { address1_line1: odd } }] }, dv);
+  assert.equal(findEntry(dv, id).rows[0].changes[0].new, odd);
+  const big = odd + 'z'.repeat(1100000) + odd;
+  dv.data.contacts[IDS.jane].address1_line1 = big;
+  const { id: split } = applied({ mode: 'update', rows: [{ name: 'Jane Example', id: IDS.jane, body: { address1_line1: '1 New St' } }] }, dv);
+  assert.ok(Object.values(dv.data[LOG]).some((r) => r.sbrm_planid === `${split}-p2`), 'it was split');
+  assert.equal(findEntry(dv, split).rows[0].changes[0].old, big);
+  // an older release left the two characters as they are in the row it parked
+  const old = Object.values(dv.data[LOG]).find((r) => r.sbrm_planid === id);
+  const raw = old.sbrm_entry.replace(/\\ufffe/g, String.fromCharCode(0xfffe)).replace(/\\uffff/g, String.fromCharCode(0xffff));
+  assert.notEqual(raw, old.sbrm_entry);
+  const parkedId = '20261201-120000-abcdef02';
+  fs.writeFileSync(path.join(process.env.SBRM_DV_HOME, 'pending', `donorapp--${parkedId}.json`), JSON.stringify({ ...old, sbrm_planid: parkedId, sbrm_entry: raw }));
+  assert.equal(flushPending(dv, 'donorapp'), 1);
+  const landed = Object.values(dv.data[LOG]).find((r) => r.sbrm_planid === parkedId);
+  assert.equal(JSON.parse(/```json\n([\s\S]*?)\n```/.exec(landed.sbrm_entry)[1]).rows[0].changes[0].new, odd);
 });
 
 test('a huge reason or name never pushes out a small undo payload, and never breaks the limit (review round 2)', () => {

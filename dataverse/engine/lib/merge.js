@@ -837,6 +837,11 @@ async function applyUnmerge(plan, deps, { id, file, fs }) {
   };
   const rows = [];
   const landed = new Map(); // kept record id -> whether its last restore was written and read back
+  // Pool #LxWG4QHcpGW9cVXc: one moved record pointing at the duplicate through two columns has a step per column, all
+  // checked before any write. A move after the first on that record looks at it again: the earlier one changed its version.
+  // Only after one that was accepted: when it failed, for whatever reason, the next is not sent, so a refused first move
+  // never leaves the record half moved (1.11.61 review, both rounds).
+  const childMoved = new Map(); // "set|id" of a moved record a move was already sent for -> whether it was accepted
   for (const s of steps.sort((a, b) => order[a.kind] - order[b.kind])) {
     const name = s.kind === 'child' ? `${s.k.singular} back to ${s.p.duplicate_name}` : s.kind === 'reactivate' ? `reactivate ${s.p.duplicate_name}` : `restore fields on ${s.p.keep_name}`;
     const out = { name, id: s.id, step: s.kind, set: s.set, body: s.body };
@@ -860,16 +865,31 @@ async function applyUnmerge(plan, deps, { id, file, fs }) {
       }
       if (stop) { landed.set(s.id, false); rows.push({ ...out, outcome: `not attempted: ${stop}` }); continue; }
     }
+    if (s.kind === 'child' && childMoved.has(`${s.set}|${s.id}`)) {
+      let stop = childMoved.get(`${s.set}|${s.id}`) ? null : 'the move before this one on it did not go through (see its own line)';
+      if (!stop) try {
+        const c = dv.get(`${s.set}(${s.id})?$select=_${s.k.attr}_value`, { strong: true });
+        if (String(c[`_${s.k.attr}_value`] || '').toLowerCase() !== s.p.keep_id) stop = `its ${s.k.attr} was moved since the check, so it is left where it is`;
+        etag = c['@odata.etag'];
+        if (!stop && !etag) stop = `no version tag came back for it, so the write could not be protected`;
+      } catch (e) {
+        stop = `it could not be read again after the move before this one (${(e && e.message) || e})`;
+      }
+      if (stop) { rows.push({ ...out, outcome: `not attempted: ${stop}` }); continue; }
+    }
     let sent = false;
     try {
+      if (s.kind === 'child') childMoved.set(`${s.set}|${s.id}`, false);
       dv.update(s.set, s.id, s.body, etag);
       sent = true;
+      if (s.kind === 'child') childMoved.set(`${s.set}|${s.id}`, true);
       const cols = s.kind === 'child' ? [`_${s.k.attr}_value`] : Object.keys(s.body);
       const backRow = dv.get(`${s.set}(${s.id})?$select=${cols.join(',')}`);
       const ok = s.kind === 'child'
         ? String(backRow[`_${s.k.attr}_value`] || '').toLowerCase() === s.p.duplicate_id
         : Object.entries(s.body).every(([c, v]) => same(backRow[c], v));
       out.outcome = ok ? 'written' : 'read-back mismatch';
+      if (s.kind === 'child' && !ok) childMoved.set(`${s.set}|${s.id}`, false); // it did not stay where it was moved
     } catch (e) {
       // As for the merge itself (pool #6j9Rj4C4HjCPM3GJ): once the update was answered, a failure is the read-back's.
       out.outcome = sent ? `read-back failed: the write went through but could not be read back: ${e.message}` : `failed: ${e.message}`;

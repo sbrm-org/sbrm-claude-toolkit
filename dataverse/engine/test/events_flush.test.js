@@ -201,3 +201,89 @@ test('parkedList names each parked event\'s kind, date and last error', () => {
   assert.match(p.error, /exceeds the limit/);
   assert.equal(p.retried, false);
 });
+
+// Pool #6j9Rj7hJVr5JgFrr, the cause (measured 12/28/26 on Dylan's laptop): the parked event's detail held a control
+// character, which Dataverse refuses in any text column, so no retry could ever land it. They are taken out at the send.
+const ch = (...n) => String.fromCharCode(...n);
+const ESC = ch(27);
+const SMILE = String.fromCodePoint(0x1f600);
+const badCode = (n) => (n < 32 && ![9, 10, 13].includes(n)) || (n >= 0xd800 && n <= 0xdfff) || n === 0xfffe || n === 0xffff;
+function likeDataverse() {
+  const got = [];
+  return {
+    got,
+    createEvent(body) {
+      for (const [k, v] of Object.entries(body)) {
+        if (typeof v === 'string' && [...v].some((c) => badCode(c.codePointAt(0)))) throw new Error(`Invalid character in field '${k}': is an invalid character.`);
+      }
+      got.push(body);
+    },
+  };
+}
+
+test('characters Dataverse refuses are taken out of every text column at the send; tabs, line breaks and emoji stay', () => {
+  reset();
+  const run = events.newRun(['doctor', `x${ESC}y`]);
+  run.person = { fullname: `Jane${ESC} Example`, email: 'jane@example.org' };
+  events.record(run, { kind: 'report', headline: `red ${ESC}[31mtext`, words: `it said ${ESC}[1mno`, detail: `a\tb\r\nc${ch(0, 8, 11, 12, 14, 27, 31, 0xfffe, 0xffff, 0xde00)}d ${SMILE} ${ch(0xe9)}`, env: 'machine' });
+  const c = likeDataverse();
+  const r = events.flush(c, 'donorapp');
+  assert.equal(r.sent, 1, r.error);
+  assert.equal(c.got[0].sbrm_name, 'red [31mtext');
+  assert.equal(c.got[0].sbrm_words, 'it said [1mno');
+  assert.ok(c.got[0].sbrm_detail.endsWith(`a\tb\r\ncd ${SMILE} ${ch(0xe9)}`), JSON.stringify(c.got[0].sbrm_detail));
+  assert.match(c.got[0].sbrm_detail, /Person: Jane Example/);
+  assert.equal(c.got[0].sbrm_signal, true, 'a value that is not text is left alone');
+});
+
+test('a text cut in the middle of an emoji still sends', () => {
+  reset();
+  const run = events.newRun(['report']);
+  events.record(run, { kind: 'report', headline: 'h', words: `${'x'.repeat(1999)}${SMILE}`, detail: 'd', env: 'machine' }); // cut at 2,000
+  const c = likeDataverse();
+  assert.equal(events.flush(c, 'donorapp').sent, 1);
+  assert.equal(c.got[0].sbrm_words, 'x'.repeat(1999));
+});
+
+// One event set aside whose one retry was already spent by a release that sent the characters as they were.
+function parkedBefore(detail) {
+  reset();
+  const run = events.newRun(['doctor']);
+  const e = events.record(run, { kind: 'health check', headline: 'h', detail, env: 'machine' });
+  const f = `machine--${e.event_id}.json`;
+  const dir = store.dir(path.join('events', 'parked'));
+  fs.renameSync(path.join(pendingDir(), f), path.join(dir, f));
+  fs.writeFileSync(path.join(dir, `${f}.meta`), JSON.stringify({ at: new Date(Date.now() - 5 * DAY).toISOString(), retried: true, error: 'Invalid character in field' }));
+  checkins(1, true); // something this flush can send, so the app answered
+  return e.event_id;
+}
+
+test('an event whose one retry was spent before the characters were taken out gets one more, and lands', () => {
+  const id = parkedBefore(`the program said ${ESC}[31mno`);
+  assert.equal(events.parkedList()[0].retried, false, 'one more try is owed');
+  const c = likeDataverse();
+  const r = events.flush(c, 'donorapp');
+  assert.deepEqual(r.retried, [`machine--${id}.json`]);
+  assert.ok(c.got.some((b) => b.sbrm_eventid === id));
+  assert.equal(events.parkedCount(), 0);
+});
+
+test('that extra try is given once, and never to an event that held no such character', () => {
+  const id = parkedBefore(`the program said ${ESC}[31mno`);
+  events.flush(conn({ bad: [id] }), 'donorapp'); // still refused, for another reason
+  assert.equal(events.parkedList()[0].retried, true, 'spent');
+  checkins(1);
+  const again = conn();
+  events.flush(again, 'donorapp');
+  assert.ok(!again.got.includes(id), 'not a second extra try');
+  const plain = parkedBefore('nothing odd in here');
+  const c = conn();
+  assert.deepEqual(events.flush(c, 'donorapp').retried, []);
+  assert.ok(!c.got.includes(plain));
+  assert.equal(events.parkedList()[0].retried, true);
+  // a file that cannot be read keeps its spent retry
+  const [f] = fs.readdirSync(store.dir(path.join('events', 'parked'))).filter((x) => x.endsWith('.json'));
+  fs.writeFileSync(path.join(store.dir(path.join('events', 'parked')), f), '{ not json');
+  checkins(1);
+  assert.deepEqual(events.flush(conn(), 'donorapp').retried, []);
+});

@@ -670,6 +670,9 @@ test('10/31 backstop: a refused flow write whose trigger was re-registered durin
   cd.properties.definition.actions.Compose_total.inputs = 'changed';
   const plan = await C.planComponent(dv, valid(flowJob(dv, cd, { changed: ['actions'] })), ctx());
   dv.reRegisterThenConflict = true;
+  // Since #L3Rj9WQwwHVW3G5v a re-registration ALONE is sent once more (below); here the owner changed with it, so it is not.
+  const live = dv.update;
+  dv.update = (...a) => { dv.data.workflows[IDS.flow]._ownerid_value = IDS.me; return live(...a); };
   const { res } = await applied(plan, dv);
   assert.equal(res.outcome, 'applied with problems');
   assert.match(res.rows[0].outcome, /^failed: PARTLY WRITTEN: the live trigger changed, the saved definition did not/);
@@ -778,7 +781,7 @@ test('R-1309: an exact tag refused with nothing moved is re-read and written onc
   assert.ok(res.rows[0].notes.some((n) => /refused the version check although nothing had moved/.test(n)), JSON.stringify(res.rows[0].notes));
 });
 
-test('R-1309: no retry when something did move: a real save meanwhile, or a re-registered trigger', async () => {
+test('R-1309: no retry when something did move: a real save meanwhile', async () => {
   // someone saved the flow between the read and the write: the version moved, so it is a true conflict, one PATCH
   const dv = dvAs('admin');
   const plan = await C.planComponent(dv, valid(flowJob(dv, actionsCd(), { changed: ['actions'] })), ctx());
@@ -799,13 +802,6 @@ test('R-1309: no retry when something did move: a real save meanwhile, or a re-r
   const r2 = (await applied(p2, h)).res;
   assert.match(r2.rows[0].outcome, /^failed: /);
   assert.equal(patches(h).length, 1, 'never written with * over another edit');
-  // the trigger was re-registered during the refused write: still PARTLY WRITTEN, never retried
-  const t = dvAs('admin');
-  const p3 = await C.planComponent(t, valid(flowJob(t, actionsCd(), { changed: ['actions'] })), ctx());
-  t.reRegisterThenConflict = true;
-  const r3 = (await applied(p3, t)).res;
-  assert.match(r3.rows[0].outcome, /^failed: PARTLY WRITTEN/);
-  assert.equal(patches(t).length, 1);
 });
 
 test('R-1309: no retry when the state, owner or trigger subscription moved, or the refusal was not a version refusal', async () => {
@@ -831,7 +827,7 @@ test('R-1309: no retry when the state, owner or trigger subscription moved, or t
   const owner = await refusedWith((dv, id) => { dv.data.workflows[id]._ownerid_value = IDS.me; });
   assert.equal(owner.n, 1, 'handed to someone else meanwhile: no retry');
   const sub = await refusedWith((dv, id) => { for (const c of dv.data.callbackregistrations) if (c.name === id) c.filteringattributes = 'statecode'; });
-  assert.equal(sub.n, 1, 'trigger re-registered meanwhile: no retry');
+  assert.equal(sub.n, 1, 'another trigger registered meanwhile: no retry');
   assert.match(sub.res.rows[0].outcome, /^failed: PARTLY WRITTEN/);
   const other = await refusedWith(() => {}, new DataverseError('Some other refusal', { code: '0x80040220' }));
   assert.equal(other.n, 1, 'not a version refusal: no retry');
@@ -874,6 +870,320 @@ test('R-1309 review F4: a retry that times out goes through the timeout re-read;
   assert.match(r.rows[0].outcome, /NOT KNOWN whether the live trigger changed/);
 });
 
+// Pool #L3Rj9WQwwHVW3G5v (D-3770, D-3774, 12/21/26; ruled by Dylan 12/28/26): 10 of 25 definition updates of ON flows with
+// a Dataverse trigger came back PARTLY WRITTEN. The platform re-registered the flow's own trigger during our save, which
+// moved the version, and then refused our exact tag. When that registration is ALL that moved, the same change is sent
+// once more without the version check. A designer save, a turn-off, a new owner or another trigger still refuse.
+async function reRegistered(extra = () => {}, { onRetry = null, over = {}, before = () => {} } = {}) {
+  const dv = dvAs('admin');
+  const plan = await C.planComponent(dv, valid(flowJob(dv, actionsCd(), { changed: ['actions'] })), ctx());
+  before(dv);
+  const real = dv.update;
+  dv.update = (set, id, body, etag, opts) => {
+    if (etag === '*') return onRetry ? onRetry(dv, () => real(set, id, body, etag, opts), { set, id, body, etag }) : real(set, id, body, etag, opts);
+    dv.calls.push({ method: 'PATCH', path: `${set}(${id})`, body, etag });
+    for (const c of dv.data.callbackregistrations) if (c.name === id) { c.callbackregistrationid = 'cb000000-0000-0000-0000-0000000000ff'; c.modifiedon = '2026-12-21T19:09:43Z'; }
+    dv.touch(set, id, {}); // the version moves with it
+    extra(dv, id);
+    throw new DataverseError('version mismatch', { code: '0x80060882' });
+  };
+  const { res } = await applied(plan, dv, over);
+  return { dv, row: res.rows[0], res, patches: patches(dv) };
+}
+
+test('L3Rj9: only the trigger registration moved, so the same change is sent once more without the version check, and lands', async () => {
+  const { dv, row, res, patches: p } = await reRegistered();
+  assert.equal(res.outcome, 'applied', JSON.stringify(row));
+  assert.equal(row.outcome, 'written');
+  assert.equal(p.length, 2, 'the exact tag, then * once');
+  assert.match(p[0].etag, /^W\/"\d+"$/);
+  assert.equal(p[1].etag, '*');
+  assert.deepEqual(p[1].body, p[0].body, 'the same body both times');
+  assert.match(JSON.stringify(dv.data.workflows[IDS.flow].clientdata), /changed/, 'the new definition landed');
+  assert.ok(row.notes.some((n) => /re-registered the flow's own trigger/.test(n) && /written once more/.test(n)), JSON.stringify(row.notes));
+  assert.ok(!row.notes.some((n) => /nothing had moved/.test(n)), 'never says nothing moved: the registration did');
+});
+
+test('L3Rj9: anything else that moved with the registration still refuses: one write, never *', async () => {
+  const cases = {
+    'a designer save': (dv, id) => { const rec = dv.data.workflows[id]; const cd = JSON.parse(rec.clientdata); cd.properties.definition.actions.Compose_total.inputs = 'someone else'; rec.clientdata = JSON.stringify(cd); },
+    'a new description': (dv, id) => { dv.data.workflows[id].description = 'someone else wrote this'; },
+    'a turn-off': (dv, id) => { dv.data.workflows[id].statecode = 0; dv.data.workflows[id].statuscode = 1; },
+    'a new owner': (dv, id) => { dv.data.workflows[id]._ownerid_value = IDS.me; },
+    'another trigger filter': (dv, id) => { for (const c of dv.data.callbackregistrations) if (c.name === id) c.filteringattributes = 'statecode'; },
+    'another trigger event': (dv, id) => { for (const c of dv.data.callbackregistrations) if (c.name === id) c.message = 1; },
+    'another trigger scope': (dv, id) => { for (const c of dv.data.callbackregistrations) if (c.name === id) c.scope = 1; },
+    'another trigger run-as': (dv, id) => { for (const c of dv.data.callbackregistrations) if (c.name === id) c.runas = 3; },
+    'another trigger table': (dv, id) => { for (const c of dv.data.callbackregistrations) if (c.name === id) c.entityname = 'contact'; },
+    'another trigger row filter': (dv, id) => { for (const c of dv.data.callbackregistrations) if (c.name === id) c.filterexpression = 'statecode eq 0'; },
+    'a rename': (dv, id) => { dv.data.workflows[id].name = 'Renamed by someone else'; },
+    'the registration gone': (dv, id) => { dv.data.callbackregistrations = dv.data.callbackregistrations.filter((c) => c.name !== id); },
+    'a second registration': (dv, id) => { dv.data.callbackregistrations.push({ ...dv.data.callbackregistrations.find((c) => c.name === id), callbackregistrationid: 'cb000000-0000-0000-0000-0000000000fe' }); },
+  };
+  for (const [what, extra] of Object.entries(cases)) {
+    const { dv, row, patches: p } = await reRegistered(extra);
+    assert.equal(p.length, 1, `${what}: no second write`);
+    const now = dv.data.workflows[IDS.flow];
+    assert.deepEqual([row.after.name, row.after.statecode, row.after.owner.id, row.after.definition.clientdata], [now.name, now.statecode, now._ownerid_value, now.clientdata], `${what}: the log holds the flow as it is now`);
+    assert.equal(/It is now off/.test(row.outcome), what === 'a turn-off', row.outcome);
+    assert.equal(/Its owner is now/.test(row.outcome), what === 'a new owner', row.outcome);
+    // it says the saved definition did not change only when a fresh read shows that (1.11.61 review)
+    if (['a designer save', 'a new description', 'a rename'].includes(what)) {
+      assert.match(row.outcome, /^failed: PARTLY WRITTEN: the live trigger changed, and the saved name or definition is not the one read before the write/, what);
+      assert.doesNotMatch(row.outcome, /saved definition did not/, what);
+    } else if (what === 'a turn-off') assert.match(row.outcome, /^failed: the flow was turned off between the check and the write; the saved definition did not change/, what);
+    else assert.match(row.outcome, /^failed: PARTLY WRITTEN: the live trigger changed, the saved definition did not/, what);
+  }
+});
+
+test('L3Rj9: a designer save still in progress is waited for: the definition that arrives during the wait is never overwritten', async () => {
+  const slept = [];
+  let held = null;
+  const { dv, row, patches: p } = await reRegistered((d) => { held = d; }, {
+    over: { sleep: (ms) => {
+      slept.push(ms);
+      if (slept.length > 1) return;
+      const rec = held.data.workflows[IDS.flow];
+      const cd = JSON.parse(rec.clientdata);
+      cd.properties.definition.actions.Compose_total.inputs = 'someone else, landing late';
+      held.touch('workflows', IDS.flow, { clientdata: JSON.stringify(cd) });
+    } },
+  });
+  assert.ok(slept[0] >= 5000, `waited before deciding: ${slept}`);
+  assert.equal(p.length, 1, 'no second write');
+  assert.match(JSON.stringify(dv.data.workflows[IDS.flow].clientdata), /landing late/, 'their save is still there');
+  assert.match(row.outcome, /^failed: PARTLY WRITTEN/);
+});
+
+test('L3Rj9: anything that moves during the wait refuses, the version tag alone included', async () => {
+  for (const [what, move] of Object.entries({
+    'the tag': (d) => d.touch('workflows', IDS.flow, {}),
+    'the registration again': (d) => { for (const c of d.data.callbackregistrations) if (c.name === IDS.flow) c.modifiedon = '2026-12-21T19:10:00Z'; },
+  })) {
+    let held = null;
+    let n = 0;
+    const { patches: p } = await reRegistered((d) => { held = d; }, { over: { sleep: () => { if ((n += 1) === 1) move(held); } } });
+    assert.equal(p.length, 1, `${what}: no second write`);
+  }
+});
+
+test('L3Rj9: a re-read with no version tag, or still the refused one, is not proof: no second write', async () => {
+  for (const [what, tag] of [['no tag', () => undefined], ['the refused tag', (first) => first]]) {
+    let first;
+    const r = await reRegistered((dv) => {
+      const get = dv.get;
+      first = dv.calls.filter((c) => c.method === 'PATCH')[0].etag;
+      dv.get = (p, o) => { const x = get(p, o); return /^workflows\(/.test(p) ? { ...x, '@odata.etag': tag(first) } : x; };
+    });
+    assert.equal(r.patches.length, 1, what);
+  }
+});
+
+test('L3Rj9: after a second refusal the outcome says only what a fresh read shows', async () => {
+  const refuse = (change) => ({
+    onRetry: (dv, go, c) => { dv.calls.push({ method: 'PATCH', path: `${c.set}(${c.id})`, body: c.body, etag: c.etag }); change(dv, c, go); throw new DataverseError('connection reset', { code: null }); },
+  });
+  const landed = await reRegistered(() => {}, refuse((dv, c, go) => go()));
+  assert.doesNotMatch(landed.row.outcome, /saved definition did not change/);
+  assert.match(landed.row.outcome, /saved name or definition is not the one read before the write/);
+  assert.match(landed.row.after.definition.clientdata, /changed/, 'the log holds what is there now');
+  const other = await reRegistered(() => {}, refuse((dv) => { for (const c of dv.data.callbackregistrations) c.filteringattributes = 'statecode'; }));
+  assert.match(other.row.outcome, /the live trigger changed, the saved definition did not change/);
+  const unread = await reRegistered(() => {}, refuse((dv) => { const get = dv.get; dv.get = (p, o) => { if (/^workflows\(/.test(p)) throw new Error('offline'); return get(p, o); }; }));
+  assert.match(unread.row.outcome, /NOT KNOWN whether the saved name or definition changed/);
+  assert.equal(unread.row.after, null, 'not known, so never logged as before');
+});
+
+// The exact tag refused with nothing moved, then `second` decides what the write without it does.
+async function nothingThen(second) {
+  const dv = dvAs('admin');
+  const plan = await C.planComponent(dv, valid(flowJob(dv, actionsCd(), { changed: ['actions'] })), ctx());
+  dv.refuseExactTag = true;
+  const real = dv.update;
+  dv.update = (set, id, body, etag, o) => {
+    if (etag !== '*') return real(set, id, body, etag, o);
+    second(dv, () => real(set, id, body, etag, o));
+    throw new DataverseError('connection reset', { code: null });
+  };
+  return (await applied(plan, dv)).res.rows[0];
+}
+
+test('R-1309: after "nothing had moved", a second write that fails is PARTLY WRITTEN only when the trigger is seen to have moved', async () => {
+  const unread = await nothingThen((dv) => { const get = dv.get; dv.get = (p, o) => { if (/^workflows\(/.test(p)) throw new Error('offline'); return get(p, o); }; });
+  assert.doesNotMatch(unread.outcome, /PARTLY WRITTEN|nothing was written/);
+  assert.match(unread.outcome, /the live trigger did not change, and the flow could not be read, so it is NOT KNOWN/);
+  assert.equal(unread.after, null);
+  const landed = await nothingThen((dv, go) => go());
+  assert.doesNotMatch(landed.outcome, /PARTLY WRITTEN|nothing was written/);
+  assert.match(landed.outcome, /this write landed after all/);
+  const renamed = await nothingThen((dv) => dv.touch('workflows', IDS.flow, { name: 'The new name' }));
+  assert.doesNotMatch(renamed.outcome, /nothing was written|did not change\b.*nothing/, 'a name that moved is not "nothing"');
+  assert.match(renamed.outcome, /saved name or definition is not the one read/);
+  assert.equal(renamed.after.name, 'The new name');
+  const lost = await nothingThen(() => {});
+  assert.match(lost.outcome, /then the write failed again without it \(connection reset\); a fresh read shows its name and definition as they were/, 'no answer came, so it is not called refused');
+});
+
+test('L3Rj9: an answer with no list of registrations is a failed read, never "no registrations"', async () => {
+  const dv = dvAs('admin');
+  dv.data.callbackregistrations = [];
+  const plan = await C.planComponent(dv, valid(flowJob(dv, actionsCd(), { changed: ['actions'] })), ctx());
+  dv.refuseExactTag = true;
+  const get = dv.get;
+  dv.get = (p, o) => (/^callbackregistrations/.test(p) && patches(dv).length ? {} : get(p, o));
+  const { res } = await applied(plan, dv);
+  assert.equal(patches(dv).length, 1, 'no second write');
+  assert.match(res.rows[0].outcome, /NOT KNOWN whether the live trigger changed/);
+});
+
+test('a version conflict says the component changed only when a fresh read shows it (1.11.61 review 2)', async () => {
+  const run = async (after) => {
+    const dv = dvAs('admin');
+    const plan = await C.planComponent(dv, valid(flowJob(dv, actionsCd(), { changed: ['actions'] })), ctx());
+    dv.update = (set, id, body, etag) => { dv.calls.push({ method: 'PATCH', path: `${set}(${id})`, body, etag }); after(dv); throw new DataverseError('version mismatch', { code: '0x80060882' }); };
+    return (await applied(plan, dv)).res.rows[0];
+  };
+  const unread = await run((dv) => { const get = dv.get; dv.get = (p, o) => { if (/^workflows\(/.test(p)) throw new Error('offline'); return get(p, o); }; });
+  assert.doesNotMatch(unread.outcome, /the component changed/);
+  assert.match(unread.outcome, /could not be read, so it is NOT KNOWN/);
+  const seen = await run((dv) => dv.touch('workflows', IDS.flow, { description: 'someone else' }));
+  assert.match(seen.outcome, /^failed: the component changed between the check and the write; nothing was written to it/);
+  const both = await run((dv) => { dv.subscriptionReadsFail = true; dv.touch('workflows', IDS.flow, { description: 'someone else' }); });
+  assert.match(both.outcome, /NOT KNOWN whether the live trigger changed.*saved name or definition is not the one read/);
+});
+
+test('after a refusal no sentence contradicts another: a failed first look, a turn-off, half an answer (1.11.61 review 3)', async () => {
+  const run = async (after) => {
+    const dv = dvAs('admin');
+    const plan = await C.planComponent(dv, valid(flowJob(dv, actionsCd(), { changed: ['actions'] })), ctx());
+    dv.update = (set, id, body, etag) => { dv.calls.push({ method: 'PATCH', path: `${set}(${id})`, body, etag }); after(dv); throw new DataverseError('version mismatch', { code: '0x80060882' }); };
+    return (await applied(plan, dv)).res.rows[0];
+  };
+  let failed = 0;
+  const recovered = await run((dv) => { const get = dv.get; dv.get = (p, o) => { if (/^workflows\(/.test(p) && (failed += 1) === 1) throw new Error('offline'); return get(p, o); }; });
+  assert.doesNotMatch(recovered.outcome, /the component changed/);
+  assert.match(recovered.outcome, /a fresh read shows nothing changed; nothing was written to it/);
+  const off = await run((dv) => { dv.touch('workflows', IDS.flow, { statecode: 0, statuscode: 1 }); dv.data.callbackregistrations = []; });
+  assert.match(off.outcome, /^failed: the flow was turned off between the check and the write; the saved definition did not change/);
+  assert.doesNotMatch(off.outcome, /PARTLY WRITTEN|Turn the flow off|re-registered/);
+  const other = await run((dv) => { for (const c of dv.data.callbackregistrations) if (c.name === IDS.flow) c.filteringattributes = 'statecode'; });
+  assert.match(other.outcome, /this write or someone else changed it/);
+  assert.doesNotMatch(other.outcome, /the platform re-registered/);
+  const half = await run((dv) => { const get = dv.get; dv.get = (p, o) => { const x = get(p, o); if (!/^workflows\(/.test(p)) return x; const { statecode: _s, _ownerid_value: _o, ...rest } = x; return rest; }; }); // eslint-disable-line no-unused-vars
+  assert.doesNotMatch(half.outcome, /It is now|Its owner is now/, 'a missing column is not a turn-off');
+  assert.match(half.outcome, /could not be read, so it is NOT KNOWN/);
+  assert.equal(half.after, null);
+});
+
+test('L3Rj9: an edit the hash cannot see (whole numbers past 2^53) is never written over (1.11.61 review 4)', async () => {
+  const put = (dv, n) => { const w = dv.data.workflows[IDS.flow]; w.clientdata = w.clientdata.replace(/"inputs":\s*("[^"]*"|\d+)/, `"inputs":${n}`); };
+  const go = async (first, then) => {
+    const dv = dvAs('admin');
+    put(dv, first);
+    const cd = JSON.parse(dv.data.workflows[IDS.flow].clientdata);
+    cd.properties.definition.actions.Compose_total.inputs = 'changed';
+    const plan = await C.planComponent(dv, valid(flowJob(dv, cd, { changed: ['actions'] })), ctx());
+    const real = dv.update;
+    dv.update = (set, id, body, etag, o) => {
+      if (etag === '*') return real(set, id, body, etag, o);
+      dv.calls.push({ method: 'PATCH', path: `${set}(${id})`, body, etag });
+      for (const c of dv.data.callbackregistrations) if (c.name === id) c.modifiedon = '2026-12-21T19:09:43Z';
+      put(dv, then);
+      dv.touch(set, id, {});
+      throw new DataverseError('version mismatch', { code: '0x80060882' });
+    };
+    await applied(plan, dv);
+    return patches(dv).length;
+  };
+  assert.equal(await go('9007199254740992', '9007199254740993'), 1, 'their edit stays');
+  assert.equal(await go('9007199254740992', '9007199254740992'), 2, 'the same text is the same flow');
+});
+
+test('after a refusal: no tag, no name and an edit with a turn-off are said as read (1.11.61 review 4)', async () => {
+  const run = async (after) => {
+    const dv = dvAs('admin');
+    const plan = await C.planComponent(dv, valid(flowJob(dv, actionsCd(), { changed: ['actions'] })), ctx());
+    dv.update = (set, id, body, etag) => { dv.calls.push({ method: 'PATCH', path: `${set}(${id})`, body, etag }); after(dv); throw new DataverseError('version mismatch', { code: '0x80060882' }); };
+    return (await applied(plan, dv)).res.rows[0];
+  };
+  const without = (k) => (dv) => { const get = dv.get; dv.get = (p, o) => { const x = get(p, o); if (!/^workflows\(/.test(p)) return x; const { [k]: _gone, ...rest } = x; return rest; }; }; // eslint-disable-line no-unused-vars
+  assert.doesNotMatch((await run(without('@odata.etag'))).outcome, /the component changed/);
+  for (const k of ['name', 'clientdata']) {
+    const r = await run(without(k));
+    assert.match(r.outcome, /could not be read, so it is NOT KNOWN/, k);
+    assert.equal(r.after, null, k);
+  }
+  const both = await run((dv) => { dv.touch('workflows', IDS.flow, { statecode: 0, statuscode: 1, description: 'someone else' }); dv.data.callbackregistrations = []; });
+  assert.match(both.outcome, /^failed: the flow was turned off between the check and the write; the saved name or definition is not the one read/);
+  assert.doesNotMatch(both.outcome, /PARTLY WRITTEN/);
+});
+
+test('a refusal over a connection says "Nothing changed" only when a fresh read shows it (1.11.61 review 3)', async () => {
+  const run = async (after) => {
+    const dv = dvAs('admin');
+    const plan = await C.planComponent(dv, valid(flowJob(dv, actionsCd(), { changed: ['actions'] })), ctx());
+    dv.update = () => { after(dv); throw new DataverseError('ConnectionAuthorizationFailed', { code: 'ConnectionAuthorizationFailed', status: 403 }); };
+    return (await applied(plan, dv)).res.rows[0].outcome;
+  };
+  assert.match(await run(() => {}), /Nothing changed\./);
+  const owner = await run((dv) => { dv.data.workflows[IDS.flow]._ownerid_value = IDS.me; });
+  assert.doesNotMatch(owner, /Nothing changed/);
+  assert.match(owner, /the saved definition did not change\. Its owner is now/);
+  const blind = await run((dv) => { dv.get = () => { throw new Error('offline'); }; });
+  assert.doesNotMatch(blind, /Nothing changed|Nothing was saved/);
+  assert.match(blind, /NOT KNOWN whether the live trigger changed.*NOT KNOWN whether the saved name or definition changed/);
+  const off = await run((dv) => { dv.touch('workflows', IDS.flow, { statecode: 0, statuscode: 1 }); dv.data.callbackregistrations = []; });
+  assert.doesNotMatch(off, /Nothing changed|PARTLY WRITTEN|Turn the flow off/);
+  assert.match(off, /It is now off\./);
+});
+
+test('L3Rj9: a second write refused over a connection says a second one was sent, and what a fresh read shows', async () => {
+  const { row, patches: p } = await reRegistered(() => {}, {
+    onRetry: (dv, go, c) => { dv.calls.push({ method: 'PATCH', path: `${c.set}(${c.id})`, body: c.body, etag: c.etag }); throw new DataverseError('ConnectionAuthorizationFailed', { code: 'ConnectionAuthorizationFailed', status: 403 }); },
+  });
+  assert.equal(p.length, 2);
+  assert.match(row.outcome, /Power Automate refused the write, but the live trigger was registered again/);
+  assert.ok(row.notes.some((n) => /re-registered the flow's own trigger/.test(n) && /sent once more without it; that was refused too/.test(n)), JSON.stringify(row.notes));
+});
+
+test('L3Rj9: a registration or a flow that cannot be re-read means no second write', async () => {
+  const sub = await reRegistered(() => {}, { before: (dv) => { dv.subscriptionReadsFail = true; } });
+  assert.equal(sub.patches.length, 1);
+  assert.match(sub.row.outcome, /NOT KNOWN whether the live trigger changed/);
+  const flow = await reRegistered((dv) => {
+    const get = dv.get;
+    dv.get = (p, o) => { if (/^workflows\(/.test(p)) throw new DataverseError('The service is temporarily unavailable', { code: '0x80072322', status: 503 }); return get(p, o); };
+  });
+  assert.equal(flow.patches.length, 1);
+  assert.match(flow.row.outcome, /^failed: PARTLY WRITTEN/);
+});
+
+test('L3Rj9: a second write that is refused too says what happened, and there is never a third', async () => {
+  const { row, res, patches: p } = await reRegistered(() => {}, {
+    onRetry: (dv, go, c) => { dv.calls.push({ method: 'PATCH', path: `${c.set}(${c.id})`, body: c.body, etag: c.etag }); throw new DataverseError('still refused', { code: '0x80060882' }); },
+  });
+  assert.equal(res.outcome, 'applied with problems');
+  assert.equal(p.length, 2);
+  assert.match(row.outcome, /^failed: PARTLY WRITTEN: .*re-registered the flow's own trigger.*then refused the write again without it \(still refused\)/);
+  assert.match(row.outcome, /the saved definition did not change/);
+  assert.doesNotMatch(row.outcome, /nothing had moved/);
+  assert.ok(!row.notes.some((n) => /written once more/.test(n)), 'no "written" note on a refused second write');
+});
+
+test('L3Rj9: a second write that times out goes through the timeout re-read, with its own note', async () => {
+  const TIMEOUT = new DataverseError('non-JSON response to PATCH: The request was canceled due to the configured HttpClient.Timeout of 100 seconds elapsing.');
+  const clock = () => { let t = 0; return () => (t += 60000); };
+  const lost = await reRegistered(() => {}, {
+    over: { clock: clock() },
+    onRetry: (dv, go, c) => { dv.calls.push({ method: 'PATCH', path: `${c.set}(${c.id})`, body: c.body, etag: c.etag }); throw TIMEOUT; },
+  });
+  assert.equal(lost.patches.length, 2);
+  assert.match(lost.row.outcome, /^failed: the request timed out on this computer and the change was not on/);
+  assert.ok(lost.row.notes.some((n) => /re-registered the flow's own trigger/.test(n) && /second request timed out/.test(n)), JSON.stringify(lost.row.notes));
+  const found = await reRegistered(() => {}, { over: { clock: clock() }, onRetry: (dv, go) => { go(); throw TIMEOUT; } });
+  assert.equal(found.row.outcome, 'written', JSON.stringify(found.row));
+});
+
 test('R-1309: a retry that is refused too says so, never "the component changed"; a view is never retried', async () => {
   const dv = dvAs('admin');
   const plan = await C.planComponent(dv, valid(flowJob(dv, actionsCd(), { changed: ['actions'] })), ctx());
@@ -885,7 +1195,7 @@ test('R-1309: a retry that is refused too says so, never "the component changed"
   };
   const r = (await applied(plan, dv)).res;
   assert.equal(r.outcome, 'applied with problems');
-  assert.match(r.rows[0].outcome, /^failed: Dataverse refused the version check although nothing had moved, and refused the write again without it/);
+  assert.match(r.rows[0].outcome, /^failed: Dataverse refused the version check although nothing had moved, then refused the write again without it/);
   assert.match(r.rows[0].outcome, /nothing was written/);
   assert.doesNotMatch(r.rows[0].outcome, /the component changed/);
   assert.equal(patches(dv).length, 2);
@@ -1616,6 +1926,29 @@ test('validate: a flow expression over 8,192 characters is refused, naming the s
   const cd = flowCd();
   Object.values(cd.properties.definition.triggers)[0].conditions = [{ expression: expr(8300) }];
   assert.match(errs(cd), /trigger .*conditions.*8300 characters/);
+});
+
+// Pool #LphwwVvwHMxgxvc8: one step name in both branches of a Condition showed as ONE step in the plan (steps keyed by name).
+test('validate: a step name used twice in a flow is refused at plan, naming every place it sits', () => {
+  const s = 'a'.repeat(64);
+  const base = { component: { set: 'workflows', id: IDS.flow, name: 'Add Soft Credit' }, mode: 'update', snapshot_hash: s, intent: { verb: 'update', component: 'flow', name: 'Add Soft Credit', changed: ['actions'] } };
+  const errs = (acts) => {
+    const cd = flowCd();
+    cd.properties.definition.actions = { ...cd.properties.definition.actions, ...acts };
+    return C.validateComponentJob(job({ ...base, definition: { clientdata: cd } }), { envs: ENVS }).errors.join('\n');
+  };
+  const step = () => ({ type: 'Compose', inputs: 'x', runAfter: {} });
+  // both branches of an If
+  const e = errs({ Check: { type: 'If', expression: {}, actions: { Send_Note: step() }, else: { actions: { Send_Note: step() } }, runAfter: {} } });
+  assert.match(e, /step name "Send_Note" is used 2 times \(inside Check; inside Check\/else\)/, e);
+  // a switch case and the top level
+  const e2 = errs({ Send_Note: step(), Pick: { type: 'Switch', expression: 'x', cases: { One: { case: '1', actions: { Send_Note: step() } } }, default: { actions: {} }, runAfter: {} } });
+  assert.match(e2, /step name "Send_Note" is used 2 times \(at the top level; inside Pick\/One\)/, e2);
+  // a switch default and a scope's body, three times in all
+  const e3 = errs({ Send_Note: step(), Wrap: { type: 'Scope', actions: { Send_Note: step() }, runAfter: {} }, Pick: { type: 'Switch', expression: 'x', cases: {}, default: { actions: { Send_Note: step() } }, runAfter: {} } });
+  assert.match(e3, /"Send_Note" is used 3 times \(at the top level; inside Wrap; inside Pick\/default\)/, e3);
+  // distinct names in the two branches plan as before
+  assert.equal(errs({ Check: { type: 'If', expression: {}, actions: { Send_Yes: step() }, else: { actions: { Send_No: step() } }, runAfter: {} } }), '');
 });
 
 test('validate: long text that is not an expression, an escaped @@, and braces inside quotes are not miscounted', () => {

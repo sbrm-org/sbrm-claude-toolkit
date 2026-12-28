@@ -16,6 +16,7 @@ const path = require('path');
 const crypto = require('crypto');
 const store = require('./store');
 const { DataverseError } = require('./cli');
+const { sendable, clean } = require('./sendable');
 
 const LOG_SET = 'sbrm_dataversewritelogs';
 const LOG_ID = 'sbrm_dataversewritelogid';
@@ -48,6 +49,15 @@ function unverified(entry) {
 // entry = { time, headline, outcome, plan_id, person, env, app, table, mode, source, reason,
 //           approval, rows: [{name, id, outcome, changes, before, after}], left_out: [{name, id, why}] }
 // `rowLines: false` (an entry trimmed for the Write Log row, fitForRow) leaves out the per-row lines.
+// JSON text with three more characters written as escapes (still the same JSON): a backtick, so no value can close the
+// fence, and U+FFFE and U+FFFF, which Dataverse refuses and JSON.stringify leaves as they are (1.11.61 review).
+const escaped = (c) => `\\u${c.charCodeAt(0).toString(16).padStart(4, '0')}`;
+const spelled = (json) => json.replace(/[`\ufffe\uffff]/g, escaped);
+// The lines people read, then the one JSON block every reader takes: text a person typed (a reason, a name) can hold a
+// fence of its own, and must never be read as that block. Cleaned first, or taking a character out could make one.
+const shown = (text) => clean(text).replace(/```/g, "'''");
+const withJson = (lines, value) => [shown(lines.join('\n')), '', '```json', spelled(JSON.stringify(value, null, 1)), '```', ''].join('\n');
+
 // The entry's heading and summary lines (also the head of a split entry's first part, splitText).
 function headerLines(entry, suffix = '') {
   const p = entry.person;
@@ -97,9 +107,7 @@ function entryText(entry, { rowLines = true } = {}) {
     }
   });
   if (rowLines) for (const x of entry.left_out) out.push(`- Left out: ${x.name}: ${x.why}`);
-  // Backticks escaped as ` (still valid JSON) so no value can close the fence.
-  out.push('', '```json', JSON.stringify(entry, null, 1).replace(/`/g, '\\u0060'), '```', '');
-  return out.join('\n');
+  return withJson(out, entry);
 }
 
 // The Write Log row's entry column holds at most 1,048,576 characters (D-1174, 10/17: an import's 1,314,762-character
@@ -201,7 +209,7 @@ const MAX_PARTS = 20;
 const PART_MAX = 900000; // a part's slice, escaped as a JSON string; the heading adds well under 100,000
 // A slice's length as the row writes it: JSON-escaped, and each backtick as ` (round 4: a backtick-heavy part
 // was measured before that last escape and came out several times the limit).
-const writtenLength = (x) => JSON.stringify(x).replace(/`/g, '\\u0060').length;
+const writtenLength = (x) => spelled(JSON.stringify(x)).length;
 function sliceJson(s) {
   const out = [];
   for (let i = 0; i < s.length;) {
@@ -217,8 +225,7 @@ function splitText(base, chunk, k, n) {
   const out = k === 1 ? headerLines(base, ` [log part 1 of ${n}]`) : ['', `## ${localStamp(base.time)} - ${base.headline} [log part ${k} of ${n}]`, ''];
   out.push(`- Over Dataverse's 1 MB limit for one row, so this entry is split across ${n} Write Log rows (plan ${base.plan_id}, then -p2 to -p${n}); undo joins them in order. The full entry is also in ${base.person.email}'s local log on the computer that applied it (~/.sbrm-dataverse/log/).`);
   const part = { plan_id: base.plan_id, log_trimmed: 'split', part: k, parts: n, chunk };
-  out.push('', '```json', JSON.stringify(part, null, 1).replace(/`/g, '\\u0060'), '```', '');
-  return out.join('\n');
+  return withJson(out, part);
 }
 // The entry's row texts: one, or the parts of a split entry in order.
 function fitRows(entry, text = entryText(entry), { maxParts = MAX_PARTS } = {}) {
@@ -291,10 +298,12 @@ function isDuplicateKey(e) {
   return e instanceof DataverseError && (e.code === '0x80040237' || /matching key values|duplicate key/i.test(e.message));
 }
 
-// Create one row. true = landed (or had already landed); throws anything else.
+// Create one row. true = landed (or had already landed); throws anything else. Sent without the characters Dataverse
+// refuses (lib/sendable.js), here so that a row parked by an older release lands too. The JSON block undo reads spells
+// such a character out as an escape (`spelled`), so it loses nothing.
 function createRow(dv, row) {
   try {
-    dv.create(LOG_SET, row);
+    dv.create(LOG_SET, sendable(row));
     return true;
   } catch (e) {
     if (isDuplicateKey(e)) return true;
@@ -319,10 +328,15 @@ function flushPending(dv, env) {
     if (!part && waiting.has(key)) continue;
     try {
       const row = JSON.parse(fs.readFileSync(file, 'utf8'));
+      // A release before 1.11.61 left U+FFFE and U+FFFF raw in the JSON block: spelled out before the length is judged.
+      row.sbrm_entry = String(row.sbrm_entry || '').replace(/[\ufffe\uffff]/g, escaped);
+      // Its heading is cleaned as withJson does now. The engine's own block is the last one: inside it a line never starts.
+      const at = row.sbrm_entry.lastIndexOf('\n```json\n');
+      if (at >= 0) row.sbrm_entry = shown(row.sbrm_entry.slice(0, at)) + row.sbrm_entry.slice(at);
       let rows = [row];
       // A row parked by 1.11.18 or earlier was never trimmed (D-1174): fit it from its own JSON block, splitting it
       // across rows when even the undo form does not fit one.
-      if (String(row.sbrm_entry || '').length > ENTRY_MAX) {
+      if (row.sbrm_entry.length > ENTRY_MAX) {
         const entry = JSON.parse(/```json\n([\s\S]*?)\n```/.exec(row.sbrm_entry)[1]);
         rows = rowsFor(entry, fitRows(entry, row.sbrm_entry), row);
         rows = [...rows.slice(1), rows[0]];

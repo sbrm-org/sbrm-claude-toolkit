@@ -20,6 +20,7 @@ const crypto = require('crypto');
 const store = require('./store');
 const { request, resolveCli, DataverseError } = require('./cli');
 const { toolkitVersion } = require('./note');
+const { sendable, holdsRefused } = require('./sendable');
 
 const ENGINE_VERSION = '2026.10.09.1'; // 1.11.6: guard blocks recorded, `report --blocked`; versions name the toolkit
 const EVENT_SET = 'sbrm_dataverseevents';
@@ -119,7 +120,7 @@ function record(run, { kind, code, headline, words = null, detail = null, env = 
 }
 
 // The table row for an event. Signal events and reports open as issues; routine ones carry no status.
-function rowFor(e) {
+function asRecorded(e) {
   const who = e.person ? `${e.person.fullname} <${e.person.email}>` : 'not known yet (recorded before sign-in)';
   const head = [`Time: ${e.time}`, `Person: ${who}`, `Command: ${e.command || '(none)'}`, ''];
   return {
@@ -138,6 +139,8 @@ function rowFor(e) {
     sbrm_status: e.signal ? 'open' : null,
   };
 }
+// As sent: without the characters Dataverse refuses, which no retry could ever get past (lib/sendable.js).
+const rowFor = (e) => sendable(asRecorded(e));
 
 function isDuplicateKey(err) {
   return err instanceof DataverseError && (err.code === '0x80040237' || /matching key values|duplicate key/i.test(err.message));
@@ -187,27 +190,34 @@ function readTries() {
 // on an outage). Sent = removed; failed = stays parked, retried: true, never tried again. Never moved back into the
 // queue: several that still fail would read there as an outage and hold every later check-in again (advisor review
 // 12/14/26, the D-1255 .. D-1482 failure). A file parked before 1.11.54 has no sidecar: its own time stands in for `at`.
+// `clean: true` = that retry went without the characters Dataverse refuses (12/28/26). An event that holds one and whose
+// retry was spent before that could never have landed, so it is owed one more.
 const RETRY_PARKED_AFTER_MS = 24 * 3600 * 1000;
 const metaOf = (f) => path.join(parkedDir(), `${f}.meta`);
 function readMeta(f) {
   try { return JSON.parse(fs.readFileSync(metaOf(f), 'utf8')); } catch { /* none */ }
   try { return { at: fs.statSync(path.join(parkedDir(), f)).mtime.toISOString(), retried: false, error: null }; } catch { return null; }
 }
-const ownedBy = (f, env) => f.endsWith('.json') && (f.startsWith(`${env}--`) || f.startsWith('machine--'));
+const readParked = (f) => JSON.parse(fs.readFileSync(path.join(parkedDir(), f), 'utf8'));
+function retrySpent(f, m) {
+  if (!m.retried || m.clean) return !!m.retried;
+  try { return !holdsRefused(asRecorded(readParked(f))); } catch { return true; }
+}
+const ownedBy = (f, env) =>f.endsWith('.json') && (f.startsWith(`${env}--`) || f.startsWith('machine--'));
 function retryParked(conn, env, now) {
   const tried = [];
   for (const f of fs.readdirSync(parkedDir()).filter((x) => ownedBy(x, env)).sort()) {
     const m = readMeta(f);
-    if (!m || m.retried || !(now - Date.parse(m.at) >= RETRY_PARKED_AFTER_MS)) continue;
+    if (!m || retrySpent(f, m) || !(now - Date.parse(m.at) >= RETRY_PARKED_AFTER_MS)) continue;
     const file = path.join(parkedDir(), f);
     let err = null;
     try {
-      conn.createEvent(rowFor(JSON.parse(fs.readFileSync(file, 'utf8'))));
+      conn.createEvent(rowFor(readParked(f)));
     } catch (e) {
       if (!isDuplicateKey(e)) err = e;
     }
     try {
-      if (err) fs.writeFileSync(metaOf(f), JSON.stringify({ ...m, retried: true, error: String(err.message).slice(0, 300) }), 'utf8');
+      if (err) fs.writeFileSync(metaOf(f), JSON.stringify({ ...m, retried: true, clean: true, error: String(err.message).slice(0, 300) }), 'utf8');
       else { fs.rmSync(file, { force: true }); fs.rmSync(metaOf(f), { force: true }); }
     } catch { /* best effort: it stays parked and is named by the health check */ }
     tried.push(f);
@@ -268,13 +278,13 @@ function flush(conn, env, { now = Date.now() } = {}) {
   return { sent, left, error: stopped, skipped, parked, retried };
 }
 
-// What is parked, for the health check: each event's kind, its own time, the last error and whether it was retried.
+// What is parked, for the health check: each event's kind, its own time, the last error and whether its retry is spent.
 function parkedList() {
   return fs.readdirSync(parkedDir()).filter((f) => f.endsWith('.json')).sort().map((f) => {
     let e = {};
-    try { e = JSON.parse(fs.readFileSync(path.join(parkedDir(), f), 'utf8')); } catch { /* unreadable: named by file */ }
+    try { e = readParked(f); } catch { /* unreadable: named by file */ }
     const m = readMeta(f) || {};
-    return { file: f, kind: e.kind || '(unreadable)', time: e.time || m.at || null, error: m.error || null, retried: m.retried === true };
+    return { file: f, kind: e.kind || '(unreadable)', time: e.time || m.at || null, error: m.error || null, retried: retrySpent(f, m) };
   });
 }
 
