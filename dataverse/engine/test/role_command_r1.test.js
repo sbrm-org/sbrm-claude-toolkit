@@ -184,7 +184,7 @@ test('review F21: a new row that lands but loses its answer is found, logged, an
   const { res } = await cmdApply(plan, dv);
   assert.equal(res.outcome, 'applied with problems');
   const row = res.entry.rows[0];
-  assert.match(row.outcome, /^failed: The request timed out \(the new row [0-9a-f-]{36} was made, 0 of 2 rules linked; revert shows the button again\)$/);
+  assert.match(row.outcome, /^failed: the request timed out on this computer and the button is hidden only part-way \(the new row [0-9a-f-]{36} was made, 0 of 2 rules linked; revert shows the button again\): /);
   assert.equal(row.after.hidden, true);
   dv.createCommandHide = make;
   const undo = await C.planCommandRevert(dv, entryFrom(res), cmdCtx());
@@ -245,7 +245,7 @@ test('advisor 11/23: a hide that failed after linking every rule is not called s
   const link = dv.linkCommandRule;
   dv.linkCommandRule = (...a) => { const r = link(...a); linked += 1; if (linked === 2) throw new DataverseError('The request timed out', { code: 'timeout' }); return r; };
   const { res } = await cmdApply(plan, dv);
-  assert.match(res.entry.rows[0].outcome, /1 of 2 rules linked/, 'the second link timed out before it was counted');
+  assert.equal(res.entry.rows[0].outcome, 'written', 'the second link landed, as the re-read shows (1.11.61 review round 5)');
   // a full link then a failed read-back:
   const d2 = cmdDv();
   const p2 = await C.planCommand(d2, cmdJob(), cmdCtx());
@@ -368,14 +368,14 @@ test('round-2 F8 + F9: short of rules is judged from the live rows: a flipped sh
   let { res } = await cmdApply(await C.planCommand(dv, cmdJob(), cmdCtx()), dv);
   let undo = await C.planCommandRevert(dv, entryFrom(res), cmdCtx());
   assert.ok(undo.severity.lines.some((l) => /^Note: Deactivate on the list comes back with fewer visibility rules/.test(l)), JSON.stringify(undo.severity.lines));
-  // every rule landed, the last link lost its answer: the outcome says 1 of 2, the row has both, the undo does not warn
+  // every rule landed, the last link lost its answer: written, and the undo does not warn
   dv = cmdDv();
   const plan = await C.planCommand(dv, cmdJob(), cmdCtx());
   let n = 0;
   const link = dv.linkCommandRule;
   dv.linkCommandRule = (...a) => { const r = link(...a); n += 1; if (n === 2) throw new DataverseError('The request timed out', { code: 'timeout' }); return r; };
   ({ res } = await cmdApply(plan, dv));
-  assert.match(res.entry.rows[0].outcome, /1 of 2 rules linked/);
+  assert.equal(res.entry.rows[0].outcome, 'written');
   dv.linkCommandRule = link;
   undo = await C.planCommandRevert(dv, entryFrom(res), cmdCtx());
   assert.doesNotMatch(C.commandSummary(undo), /fewer rules/);

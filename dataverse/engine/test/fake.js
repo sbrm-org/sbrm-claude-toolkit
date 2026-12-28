@@ -190,7 +190,9 @@ function accessRows(access, env = 'donorapp') {
 
 // beforeWrite / afterWrite (dv, set, id): run as a PATCH arrives / once it has landed; either may change the record
 // or throw (afterWrite throwing = a write that landed but whose answer never came back, D-1240).
-function fakeDv({ email = 'dgross@example.org', dupHits = [], userId = IDS.me, ignoreOnWrite = [], beforeWrite = null, afterWrite = null, data = records(), access = ACCESS } = {}) {
+// `rels`: the one-to-many relationships the fake answers (default ONE_TO_MANY); a test adds a second lookup column with it
+// (pool #LxWG4QHcpGW9cVXc: one gift pointing at the duplicate through two columns).
+function fakeDv({ email = 'dgross@example.org', dupHits = [], userId = IDS.me, ignoreOnWrite = [], beforeWrite = null, afterWrite = null, data = records(), access = ACCESS, rels = ONE_TO_MANY } = {}) {
   if (!data.sbrm_dataversewriteaccesses) data.sbrm_dataversewriteaccesses = accessRows(access);
   const calls = [];
   const notFound = () => new DataverseError('Does Not Exist', { code: '0x80040217' });
@@ -202,7 +204,7 @@ function fakeDv({ email = 'dgross@example.org', dupHits = [], userId = IDS.me, i
       const m = /^(.+)@odata\.bind$/.exec(k);
       if (m) {
         // Any table's lookup: the contact navs plus every one-to-many relationship's nav (merge children).
-        const all = [...NAVS.contact, ...Object.values(ONE_TO_MANY).flat()];
+        const all = [...NAVS.contact, ...Object.values(rels).flat()];
         const nav = all.find((n) => n.ReferencingEntityNavigationPropertyName === m[1]);
         if (!ignoreOnWrite.includes(nav.ReferencingAttribute)) rec[`_${nav.ReferencingAttribute}_value`] = v === null ? null : /\(([^)]+)\)/.exec(v)[1];
       } else if (!ignoreOnWrite.includes(k)) rec[k] = v;
@@ -214,7 +216,17 @@ function fakeDv({ email = 'dgross@example.org', dupHits = [], userId = IDS.me, i
     data,
     touch(set, id, patch) { Object.assign(data[set][id], patch); bump(set, id); },
     logFails: false,
-    create(set, body) {
+    // `noRead` (a set of table sets): the person may create there but not read. As Dataverse does (R-1576, R-1646, 12/2026):
+    // the row LANDS, and the answer that would show it is a refusal naming the row's own id. `quiet` asks for no answer.
+    noRead: new Set(),
+    create(set, body, { quiet = false } = {}) {
+      const made = dv.make(set, body);
+      if (quiet) return {};
+      if (!dv.noRead.has(set)) return made;
+      const id = Object.keys(data[set]).at(-1);
+      throw new DataverseError(`user with id ${userId} does not have ReadAccess right(s) for record with id ${id} of entity Example. Consider assigning a role.`, { code: '0x80040220' });
+    },
+    make(set, body) {
       calls.push({ method: 'POST', path: set, body });
       if (set === 'sbrm_dataversewritelogs') {
         if (dv.logFails) throw new DataverseError('Principal user is missing prvCreatesbrm_dataversewritelog privilege');
@@ -294,7 +306,7 @@ function fakeDv({ email = 'dgross@example.org', dupHits = [], userId = IDS.me, i
       }
       if ((m = /^EntityDefinitions\(LogicalName='([^']+)'\)\/Attributes/.exec(p))) return { value: ATTRS[m[1]] };
       if ((m = /^EntityDefinitions\(LogicalName='([^']+)'\)\/ManyToOneRelationships/.exec(p))) return { value: NAVS[m[1]] || [] };
-      if ((m = /^EntityDefinitions\(LogicalName='([^']+)'\)\/OneToManyRelationships/.exec(p))) return { value: ONE_TO_MANY[m[1]] || [] };
+      if ((m = /^EntityDefinitions\(LogicalName='([^']+)'\)\/OneToManyRelationships/.exec(p))) return { value: rels[m[1]] || [] };
       if ((m = /^EntityDefinitions\(LogicalName='([^']+)'\)\/ManyToManyRelationships/.exec(p))) return { value: MANY_TO_MANY[m[1]] || [] };
       if ((m = /^EntityDefinitions\(LogicalName='([^']+)'\)/.exec(p))) return ENTITIES[m[1]];
       // The declared closed-year lock (lib/closedyear.js, Dylan 12/1/26): dv.fyLock is the raw value (default: FY25
@@ -417,4 +429,4 @@ const ACCESS = {
   },
 };
 
-module.exports = { fakeDv, records, IDS, ENVS, ACCESS };
+module.exports = { fakeDv, records, IDS, ENVS, ACCESS, ONE_TO_MANY, REL };

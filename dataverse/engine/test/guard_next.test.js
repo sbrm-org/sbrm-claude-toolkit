@@ -1274,3 +1274,75 @@ test('port r1: a loop that may not run keeps an earlier protected value; eval fo
     for (const [k, v] of [['LOCALAPPDATA', was.L], ['APPDATA', was.A]]) if (v === undefined) delete process.env[k]; else process.env[k] = v;
   }
 });
+
+// Pool #LcVWq9f5Qcqcrrp5: an option or a path held in a variable. E is the engine, held in a variable; D a folder nobody can read.
+const VE = `E=${ENG}; `;
+const RUNPY = `xargs -I{} env python -c '{}'`;
+const ROWS = `node "$E" query donorapp contacts --select x`;
+const HSTORE = J('.sbrm', '-dataverse/plans/y');
+const VAR_STOP = [
+  ['a variable --print into xargs python', `${VE}F=--print; ${ROWS} "$F" | jq -r '.[].x' | ${RUNPY}`],
+  ['a --print nobody can read into xargs python', `${VE}F=$(cat f); ${ROWS} "$F" | jq -r '.[].x' | ${RUNPY}`],
+  ['part of --print in a variable', `${VE}F=$(cat f); ${ROWS} "--p$F" | jq -r '.[].x' | ${RUNPY}`],
+  ['a variable -s into bash', `${VE}S=-s; ${ROWS} --print | jq -r '.[].x' | env bash "$S"`],
+  ['an unreadable word into bash', `${VE}S=$(cat f); ${ROWS} --print | jq -r '.[].x' | bash "$S"`],
+  ['an unreadable shell option', `${VE}S=$(cat f); ${ROWS} --print | jq -r '.[].x' | bash "-$S"`],
+  ['an unreadable python option, no script after it', `${VE}S=$(cat f); ${ROWS} --print | python3 "-W$S"`],
+  ['an unreadable shell option, then a script name', `${VE}S=$(cat f); ${ROWS} --print | bash "-$S" x.sh`],
+  ['the whole thing inside bash -c', `bash -c 'P=$HOME; false && P=/tmp; cp q "$P/${HSTORE}"'`],
+  ['the whole thing inside a subshell', `(P=$HOME; false && P=/tmp; cp q "$P/${HSTORE}")`],
+  ['the whole thing run from python code', `python3 -c "import os; os.system('P=\\$HOME; false && P=/tmp; cp q \\$P/${HSTORE}')"`],
+  ['stdin by a path in a variable', `${VE}S=/dev/stdin; ${ROWS} --print | python3 "$S"`],
+  ['a skipped option: the earlier value may be the one', `${VE}S=-s; false && S=./x.sh; ${ROWS} --print | bash "$S"`],
+  ['a skipped assignment over home, then the store', `P=$HOME; false && P=/tmp; cp q "$P/${HSTORE}"`],
+  ['the same with export', `P=$HOME; false && export P=/tmp; cp q "$P/${HSTORE}"`],
+  ['the same inside a nested shell', `P=$HOME; false && P=/tmp; (cp q "$P/${HSTORE}")`],
+  ['the same inside a list of commands in quotes', `P=$HOME; false && P=/tmp; eval "cp q $P/${HSTORE}"`],
+  ['home, then maybe the engine (the pooled change let this run)', `E=$HOME; true && E=${ENG}; node "$E" get donorapp WhoAmI --print | python3`],
+  ['a store path, then maybe the engine', `E=$HOME/${HSTORE}; true && E=${ENG}; node "$E" get donorapp WhoAmI --print | python3`],
+];
+for (const [label, cmd] of VAR_STOP) test(`#LcVWq9f5Qcqcrrp5 stops: ${label}`, () => assert.notEqual(next(sh(cmd)).kind, 'allow'));
+const VAR_PASS = [
+  ['a script in a folder held in a variable', `${VE}D=$(cat f); ${ROWS} --print | python3 "$D/summarize.py"`],
+  ['an unreadable python option before a script', `${VE}W=$(cat f); ${ROWS} --print | python3 "-W$W" summarize.py`],
+  ['a script held in a variable', `${VE}S=./sum.py; ${ROWS} --print | python3 "$S"`],
+  ['a filter nobody can read, then xargs cat', `${VE}F=$(cat f); ${ROWS} --filter "$F" | grep -o '/U.*json' | xargs cat`],
+  ['a filter with a part nobody can read, then xargs cat', `${VE}F=$(cat f); ${ROWS} --filter "name eq '$F'" | grep -o '/U.*json' | xargs cat`],
+  ['a table name with a part nobody can read, then xargs cat', `${VE}T=$(cat f); node "$E" query donorapp "cont$T" --select x | grep -o '/U.*json' | xargs cat`],
+  ['bash with an unreadable script, no engine', `S=$(ls); cat list.txt | bash "$S"`],
+  ['home, else a temp folder, an ordinary file', `D=$HOME; [ -d "$D/out" ] || D=/tmp; cp q "$D/out/y.txt"`],
+  ['an ordinary folder, else a temp folder', `D=/var/tmp; false && D=/tmp; cp q "$D/y"`],
+];
+for (const [label, cmd] of VAR_PASS) test(`#LcVWq9f5Qcqcrrp5 passes: ${label}`, () => { const r = next(sh(cmd)); assert.equal(r.kind, 'allow', r.why); });
+
+// ---- 1.11.61 review round 5 ----
+const R5_PASS = [
+  ['a script in a folder nobody can read, held in a variable', `${VE}S=$(pwd)/summarize.py; ${ROWS} --print | python3 "$S"`],
+  ['the same inside a command substitution', `${VE}S=$(pwd)/summarize.py; echo "$(${ROWS} --print | python3 "$S")"`],
+  ['the same inside a subshell', `${VE}S=$(pwd)/summarize.py; (${ROWS} --print | python3 "$S")`],
+  ['the same through a second variable', `${VE}D=$(pwd); S=$D/summarize.py; ${ROWS} --print | python3 "$S"`],
+];
+for (const [label, cmd] of R5_PASS) test(`1.11.61 r5 passes: ${label}`, () => { const r = next(sh(cmd)); assert.equal(r.kind, 'allow', r.why); });
+const R5_STOP = [
+  ['set again from a command', `${VE}S=$(pwd)/x.py; S=$(cat f); ${ROWS} --print | python3 "$S"`],
+  ['read into again', `${VE}S=$(pwd)/x.py; read S < f; ${ROWS} --print | python3 "$S"`],
+  ['added to', `${VE}S=$(pwd)/x.py; S+=y; S=$(cat f); ${ROWS} --print | python3 "$S"`],
+  ['set again only maybe', `${VE}S=$(cat f); false && S=$(pwd)/x.py; ${ROWS} --print | python3 "$S"`],
+  ['a value that may still be /dev/stdin', `${VE}S=$(cat f)/stdin; ${ROWS} --print | python3 "$S"`],
+  ['a part-read shell option, then a file', `${VE}S=$(cat f); ${ROWS} --print | bash "-x$S" notes`],
+  ['a loop variable of the same name', `${VE}S=$(pwd)/x.py; for S in $(cat f); do ${ROWS} --print | python3 "$S"; done`],
+];
+for (const [label, cmd] of R5_STOP) test(`1.11.61 r5 stops: ${label}`, () => assert.notEqual(next(sh(cmd)).kind, 'allow'));
+test('1.11.61 r5: a line that asks with one value and passes with the other still asks', () => {
+  const st = ['~/.sbrm', '-dataverse/plans'].join('');
+  assert.equal(next(sh(`O=/tmp/x.txt; ls ${st} > "$O"`)).kind, 'allow');
+  assert.equal(next(sh(`O=$(cat f); false && O=/tmp/x.txt; ls ${st} > "$O"`)).kind, 'ask');
+});
+test('1.11.61 r5: a line that doubles a value, or strings many unknowns together, is answered quickly', () => {
+  const t = Date.now();
+  // it throws, and the hook blocks a call it cannot judge
+  assert.throws(() => next(sh(`X=aaaaaaaa; ${'X=$X$X; '.repeat(60)}cp q "$X"`)), /too long to judge/);
+  assert.throws(() => next(sh(`${VE}false && E=x; X=aaaaaaaa; ${'X=$X$X; '.repeat(60)}cp q "$X"`)), /too long to judge/);
+  next(sh(`${VE}S=$(cat f); ${ROWS} --print | python3 "${'${S}e'.repeat(40)}"`));
+  assert.ok(Date.now() - t < 3000, `${Date.now() - t} ms`);
+});

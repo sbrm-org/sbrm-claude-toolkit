@@ -365,3 +365,8 @@ test('the max-length read happens only when the job writes a text column', () =>
   planJob(dv, job({ mode: 'update', rows: [{ name: 'Jane Example', id: IDS.jane, body: { donotemail: true } }] }), { envs: ENVS, access: ACCESS });
   assert.ok(!dv.calls.some((c) => /AttributeMetadata/.test(c.path) && /String|Memo/.test(c.path)), 'no text-limit read');
 });
+
+test('a button\'s visibility rule can be written as a record', () => {
+  const { APP_DEFINITION_SETS } = require('../lib/access');
+  for (const t of ['appactions', 'appactionrules']) assert.ok(APP_DEFINITION_SETS.has(t), t);
+});

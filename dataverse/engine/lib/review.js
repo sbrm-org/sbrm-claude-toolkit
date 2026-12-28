@@ -44,10 +44,39 @@ function toolkitOf(v) {
 // The strict `key: value` lines a version check-in's detail leads with (lib/checkin.js, 1.11.9).
 function parseCheckin(detail) {
   const out = {};
-  const re = /^(running|installed|main|state|installed_since|session_uptime_min): (.*)$/gm;
+  const re = /^(running|installed|main|state|installed_since|session_uptime_min|computer|install path|last updated): (.*)$/gm;
   let m;
-  while ((m = re.exec(String(detail || '')))) if (!(m[1] in out)) out[m[1]] = m[2].trim();
+  while ((m = re.exec(String(detail || '')))) { const k = m[1].replace(' ', '_'); if (!(k in out)) out[k] = m[2].trim(); }
   return out;
+}
+
+// One person's check-ins, grouped by computer (pool #L2jg9f3Q96QRFmW8). A Mac's network name changes with the network, so one
+// MacBook showed as ten machines. Two check-ins are one computer when they share its id (`computer`, sent from 1.11.61), the
+// same install record (path AND the moment it was last updated, to the millisecond; for older check-ins), or its name. A name
+// never joins two that each have an id, and not the same one ("mac" is what every new Mac calls itself on some networks).
+function computers(checkins) {
+  const none = (v) => !v || v === '(none)';
+  const groups = [];
+  for (const c of checkins) {
+    const marks = [...(none(c.computer) ? [] : [`id ${c.computer}`]),
+      ...(none(c.install_path) || none(c.last_updated) ? [] : [`install ${c.install_path} ${c.last_updated}`])];
+    const name = none(c.machine) ? null : `name ${c.machine}`;
+    const g = { marks: new Set(name ? [...marks, name] : marks), rows: [c] };
+    const hasId = (x) => [...x.marks].some((m) => m.startsWith('id '));
+    for (let i = groups.length - 1; i >= 0; i -= 1) {
+      const byName = name && groups[i].marks.has(name) && !(hasId(g) && hasId(groups[i]));
+      if (!byName && !marks.some((m) => groups[i].marks.has(m))) continue;
+      for (const m of groups[i].marks) g.marks.add(m);
+      g.rows.push(...groups[i].rows);
+      groups.splice(i, 1);
+    }
+    groups.push(g);
+  }
+  return groups.map(({ rows }) => {
+    const last = rows.reduce((a, b) => (new Date(b.time) >= new Date(a.time) ? b : a));
+    const names = new Set(rows.map((r) => r.machine));
+    return { ...last, names, machine: names.size > 1 ? `${last.machine} (${names.size} names)` : last.machine };
+  });
 }
 
 // The Toolkit block (1.11.9, DESIGN.md §12d): each person's latest check-in per machine, graded against the
@@ -86,9 +115,7 @@ function gradeToolkit({ now, people, checkins, events, toolkit, main, machineDay
     const mine = checkins.filter((c) => c.email === p.email).sort((a, b) => new Date(a.time) - new Date(b.time));
     if (!mine.length) return { name: p.name, lastSeen: p.lastSeen, rank: 'none', short: 'no check-in', text: 'no check-in (not set up, or a toolkit before 1.11.9)' };
     const theirs = events.filter((e) => e.email === p.email && e.code !== 'checkin');
-    const latest = {};
-    for (const c of mine) latest[c.machine || ''] = c;
-    const machines = Object.values(latest);
+    const machines = computers(mine);
     const live = machines.filter((c) => now - new Date(c.time) <= machineDays * DAY);
     // Check-ins stopped while the person's other events keep arriving (Daian, 10/23-10/29/26): a check-in stuck at the
     // head of that machine's queue (events.flush now sets one aside), not a quiet person. Checked BEFORE the machine
@@ -111,7 +138,7 @@ function gradeToolkit({ now, people, checkins, events, toolkit, main, machineDay
     }
     // A host name with nothing at all (no check-in, no other event) in DROP_DAYS drops out while the person has another
     // machine that is live: a Mac that renamed itself (Mac.localdomain, 10/21/26) is one machine, not a stale second.
-    const activity = (c) => Math.max(new Date(c.time), ...theirs.filter((e) => e.machine === c.machine).map((e) => new Date(e.time)));
+    const activity = (c) => Math.max(new Date(c.time), ...theirs.filter((e) => c.names.has(e.machine)).map((e) => new Date(e.time)));
     const recent = live.filter((c) => now - activity(c) <= DROP_DAYS * DAY);
     const graded = (recent.length ? recent : live).map((c) => ({ c, ...grade(c) })).sort((a, b) => RANK.indexOf(a.rank) - RANK.indexOf(b.rank));
     const worst = graded[0];
@@ -307,4 +334,4 @@ function brief(s) {
   return `Dataverse toolkit, ${md(s.from)} to ${md(s.to)}: ${parts.join(', ')}. "dataverse review" for detail.`;
 }
 
-module.exports = { summarize, render, brief, foldHealth, parseCheckin, SILENT_DAYS };
+module.exports = { summarize, render, brief, foldHealth, parseCheckin, computers, SILENT_DAYS };

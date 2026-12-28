@@ -3,6 +3,52 @@
 One line per release from 1.11.5. Earlier releases are described in their pull requests and squash commits
 (`git log -- dataverse hooks`).
 
+- **1.11.61** (staged 2026-12-28: the weekly pool, and the Donor App Dev window, the one thing here that loosens the guard)
+  - **An update of a flow that is on lands when the platform's own trigger registration got in its way** (D-3770, D-3774, pool
+    #L3Rj9WQwwHVW3G5v): on 12/21, 10 of 25 definition updates of flows with a Dataverse trigger came back PARTLY WRITTEN. Power
+    Automate had registered the flow's own trigger again during the save, which moved the version, and then refused our
+    version check. When two fresh reads 10 seconds apart show that registration is ALL that moved (same name, definition, state
+    and owner; same trigger table, filters, event, scope and run-as), the same change is sent ONCE more without the version
+    check and read back, with a note on the row. A designer save, one still in progress included, a rename, a turn-off, a new
+    owner, another trigger or a read that fails still refuses. What a refused flow update says, and what the log
+    keeps as the state after it, now come from a fresh read (name, definition, on or off, owner); not read = not known.
+  - **An event or Write Log row holding a character Dataverse refuses now lands** (pool #6j9Rj7hJVr5JgFrr): a control character
+    from a program's own output made Dataverse refuse the whole row, on every retry. Such characters (all controls but tab
+    and line breaks, half an emoji, U+FFFE/FFFF) are taken out of the toolkit's own two tables' text at the send
+    (`lib/sendable.js`). Never out of a person's data, and undo
+    still reads the logged values whole. Text a person typed can no longer be read as the log's own JSON block. An event set aside whose one retry was spent on that gets one more.
+  - **Undoing a merge whose moved record pointed at the duplicate through two columns** (pool #LxWG4QHcpGW9cVXc) puts both back:
+    the record is read again before the second move (it went out on a stale version and was refused). A column moved by
+    someone since, or a record that cannot be read again, is left alone, and when the first move is refused the second
+    is not made.
+  - **A flow that uses one step name twice is refused at plan**, naming every place (pool #LphwwVvwHMxgxvc8): one of the two was
+    missing from the change summary and from the length check.
+  - **A request that ends with no answer is read again, never called failed and never sent twice** (pool #LXjJP5jhV6qFjFfH,
+    #LmH2RmgChJ5mcR34): a dropped connection is treated like a timeout everywhere a change is sent (records, flows, tables and
+    columns, settings, merges). The outcome says it landed, that it may still land, or that it is not known. A merge or an undo
+    step is looked for every 10 seconds for 2 minutes; a merge that landed that way can be undone. After three such requests in one change the rest are not sent. The kept
+    record is read again right before each merge, so an edit made meanwhile stops it.
+  - **A new record its maker may create but not read is reported as made** (pool #LpQ8gjRcgQQf36wj), with its id, not as
+    failed. A Write Log row is sent without asking for a copy back.
+  - **One key written twice in the same place is refused** (pool #LgcJqM9G9wwvf4qr), in a job file and in a flow definition given
+    as text: the first of the two used to vanish without a word.
+  - **The weekly review counts computers, not network names** (pool #L2jg9f3Q96QRFmW8): a Mac takes a new name on each network,
+    and each read as another machine. A check-in now carries a random id for the computer.
+  - **A problem with the tool is reported by Claude, without asking the person** (#6j55jww323HCJFfJ, ruled 12/28/26): no question, no
+    stop, and the report is labelled as Claude's. A change the person asked for that did not land is still said plainly.
+  - **The Donor App Dev window** (#6j25g28HpRPH9Xqr, ruled 12/28/26): a toolkit admin says Yes once (`window open`) and ordinary changes to
+    Donor App Dev run without a prompt each for 2 hours on that computer. Records, views, forms, flows that are off, tables, columns and
+    choices. Deletes, merges, roles, a record's owner, settings, menus, code, shared choices, making a column required or longer, a flow's
+    owner or connections, turning a flow on or editing a live one, large changes and every live app still ask, each time. The guard
+    decides from the signed plan; the engine judges the same line again with the person's access read live, and once more on
+    what the change is just before it is written (a flow turned on since the plan is not edited). The Write Log names the window as
+    the approval. `window close` ends it.
+  - **Someone else's unpublished edits are named in two more cases**: a view or form change now names pending table and column labels
+    it would publish, and a table change names a pending rename or description of a form or view. A record job on button rules
+    (`appactionrules`) is refused, as one on buttons is.
+  - **Guard, tightening** (pool #LcVWq9f5Qcqcrrp5): record data fed to a program that would run it is caught when the
+    program's options sit in a variable, and a folder set by a command that may not run is judged with both values.
+
 - **1.11.60** (2026-12-23): no change to the write path. `sbrmapps-operator`, `documenso` and the README name Dylan Gross instead of Tim
   Molloy as the person to ask; the packaged `documenso.zip` is made again from the current skill.
 - **1.11.59** (2026-12-23): no change to the write path. The skills `sbrmapps-platform` and `decision-gate` name Dylan Gross instead of

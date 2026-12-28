@@ -864,6 +864,131 @@ test('undo: an entry that names one moved record twice in two groups is refused;
   }
 });
 
+// Pool #LxWG4QHcpGW9cVXc (1.11.56 review r3 F3): one gift pointed at the duplicate through TWO lookup columns (its donor and
+// a soft credit). The undo moves it back once per column; the second move must not go out on the version the first changed.
+function twoColumnDv(over = {}) {
+  const { ONE_TO_MANY, REL } = require('./fake');
+  const rels = { ...ONE_TO_MANY, account: [...ONE_TO_MANY.account, REL('sbrm_account_msnfp_transaction_softcredit', 'msnfp_transaction', 'sbrm_softcreditid', 'sbrm_softcreditid_account')] };
+  const dv = fakeDv({ rels, ...over });
+  dv.data.msnfp_transactions[IDS.t1]._sbrm_softcreditid_value = IDS.acme2;
+  return dv;
+}
+
+test('undo: one gift moved through two columns goes back on both, each move on the version the one before left (pool #LxWG4QHcpGW9cVXc)', async () => {
+  const dv = twoColumnDv();
+  const mergeId = await merged(dv);
+  assert.equal(dv.data.msnfp_transactions[IDS.t1]._msnfp_customerid_value, IDS.acme);
+  assert.equal(dv.data.msnfp_transactions[IDS.t1]._sbrm_softcreditid_value, IDS.acme);
+  const u = await go(['revert', mergeId], deps(dv));
+  assert.equal(u.code, 0, u.out);
+  const r = await go(['apply', u.run.planId], deps(dv));
+  assert.equal(r.code, 0, r.out);
+  assert.equal(dv.data.msnfp_transactions[IDS.t1]._msnfp_customerid_value, IDS.acme2, 'the donor lookup is back');
+  assert.equal(dv.data.msnfp_transactions[IDS.t1]._sbrm_softcreditid_value, IDS.acme2, 'the soft credit lookup is back');
+  const row = Object.values(dv.data[LOG]).find((x) => x.sbrm_planid === u.run.planId);
+  assert.equal(row.sbrm_outcome, 'applied', row.sbrm_entry);
+  const entry = JSON.parse(/```json\n([\s\S]*?)\n```/.exec(row.sbrm_entry)[1]);
+  const t1 = entry.rows.filter((x) => x.step === 'child' && x.id === IDS.t1);
+  assert.equal(t1.length, 2, 'one row per column');
+  assert.deepEqual(t1.map((x) => x.outcome), ['written', 'written']);
+  // the second move went out on the version the first left (a fresh read), never the one taken before any write
+  const patches = dv.calls.filter((c) => c.method === 'PATCH' && c.path === `msnfp_transactions(${IDS.t1})`);
+  assert.equal(patches.length, 2);
+  assert.notEqual(patches[0].etag, patches[1].etag);
+});
+
+test('undo: a gift moved through two columns whose first column was re-pointed in between keeps the second move honest', async () => {
+  // someone re-points the soft credit after the donor move landed: the second move is not sent onto a record that changed
+  let moved = 0;
+  const dv = twoColumnDv({ afterWrite: (d, set, id) => {
+    if (set === 'msnfp_transactions' && id === IDS.t1 && (moved += 1) === 1) d.touch('msnfp_transactions', IDS.t1, { _sbrm_softcreditid_value: IDS.zeta });
+  } });
+  const mergeId = await merged(dv);
+  moved = 0;
+  const u = await go(['revert', mergeId], deps(dv));
+  assert.equal(u.code, 0, u.out);
+  await go(['apply', u.run.planId], deps(dv));
+  assert.equal(dv.data.msnfp_transactions[IDS.t1]._sbrm_softcreditid_value, IDS.zeta, 'the re-pointed column is left where the person put it');
+  const row = Object.values(dv.data[LOG]).find((x) => x.sbrm_planid === u.run.planId);
+  const entry = JSON.parse(/```json\n([\s\S]*?)\n```/.exec(row.sbrm_entry)[1]);
+  const second = entry.rows.filter((x) => x.step === 'child' && x.id === IDS.t1)[1];
+  assert.match(second.outcome, /^not attempted: .*moved since/, second.outcome);
+});
+
+test('undo: a gift edited while the approval was open is not half moved: both of its columns stay (1.11.61 review)', async () => {
+  const dv = twoColumnDv();
+  const mergeId = await merged(dv);
+  const u = await go(['revert', mergeId], deps(dv));
+  assert.equal(u.code, 0, u.out);
+  const update = dv.update.bind(dv);
+  let edited = false;
+  dv.update = (...a) => {
+    if (a[1] === IDS.t1 && !edited) { edited = true; dv.touch('msnfp_transactions', IDS.t1, { msnfp_name: 'edited by a colleague' }); }
+    return update(...a);
+  };
+  await go(['apply', u.run.planId], deps(dv));
+  const t = dv.data.msnfp_transactions[IDS.t1];
+  assert.equal(t._msnfp_customerid_value, IDS.acme, 'the first move was refused');
+  assert.equal(t._sbrm_softcreditid_value, IDS.acme, 'so the second is refused too');
+  const row = Object.values(dv.data[LOG]).find((x) => x.sbrm_planid === u.run.planId);
+  const entry = JSON.parse(/```json\n([\s\S]*?)\n```/.exec(row.sbrm_entry)[1]);
+  for (const x of entry.rows.filter((r) => r.step === 'child' && r.id === IDS.t1)) assert.doesNotMatch(x.outcome, /^written/, x.outcome);
+});
+
+test('undo: when the first of two moves on a gift is refused, the second is never sent, even on a version still good (1.11.61 review 2)', async () => {
+  const dv = twoColumnDv();
+  const mergeId = await merged(dv);
+  const u = await go(['revert', mergeId], deps(dv));
+  assert.equal(u.code, 0, u.out);
+  const update = dv.update.bind(dv);
+  let tries = 0;
+  // refused for a reason that leaves the version as it is
+  dv.update = (...a) => { if (a[1] === IDS.t1 && (tries += 1) === 1) throw new Error('a business rule refused it'); return update(...a); };
+  await go(['apply', u.run.planId], deps(dv));
+  assert.equal(tries, 1);
+  const t = dv.data.msnfp_transactions[IDS.t1];
+  assert.deepEqual([t._msnfp_customerid_value, t._sbrm_softcreditid_value], [IDS.acme, IDS.acme], 'neither column moved');
+  const row = Object.values(dv.data[LOG]).find((x) => x.sbrm_planid === u.run.planId);
+  const entry = JSON.parse(/```json\n([\s\S]*?)\n```/.exec(row.sbrm_entry)[1]);
+  assert.match(entry.rows.filter((x) => x.step === 'child' && x.id === IDS.t1)[1].outcome, /^not attempted: the move before this one on it did not go through/);
+});
+
+test('undo: a first move that reads back somewhere else stops the second (1.11.61 review 3)', async () => {
+  let writes = 0;
+  // a business rule puts the donor straight back
+  const dv = twoColumnDv({ afterWrite: (d, set, id) => { if (set === 'msnfp_transactions' && id === IDS.t1 && (writes += 1) === 1) d.touch('msnfp_transactions', IDS.t1, { _msnfp_customerid_value: IDS.acme }); } });
+  const mergeId = await merged(dv);
+  writes = 0;
+  const u = await go(['revert', mergeId], deps(dv));
+  assert.equal(u.code, 0, u.out);
+  await go(['apply', u.run.planId], deps(dv));
+  assert.equal(writes, 1, 'one write to the gift');
+  assert.equal(dv.data.msnfp_transactions[IDS.t1]._sbrm_softcreditid_value, IDS.acme, 'the second column stays with the first');
+});
+
+test('undo: a gift moved through two columns that cannot be read again, or comes back with no version, gets no second move', async () => {
+  for (const [why, change, expect] of [
+    ['unreadable', () => { throw new Error('getaddrinfo ENOTFOUND'); }, /^not attempted: it could not be read again after the move before this one \(getaddrinfo ENOTFOUND\)/],
+    ['no version tag', (r) => { const { '@odata.etag': _e, ...rest } = r; return rest; }, /^not attempted: no version tag came back for it/], // eslint-disable-line no-unused-vars
+  ]) {
+    const dv = twoColumnDv();
+    const mergeId = await merged(dv);
+    const u = await go(['revert', mergeId], deps(dv));
+    assert.equal(u.code, 0, u.out);
+    const get = dv.get.bind(dv);
+    let patched = 0;
+    const update = dv.update.bind(dv);
+    dv.update = (...a) => { const r = update(...a); if (a[1] === IDS.t1) patched += 1; return r; };
+    dv.get = (p, o) => (patched === 1 && o && o.strong && p.startsWith(`msnfp_transactions(${IDS.t1})`) ? change(get(p, o)) : get(p, o));
+    await go(['apply', u.run.planId], deps(dv));
+    assert.equal(patched, 1, `${why}: the second move was never sent`);
+    assert.equal(dv.data.msnfp_transactions[IDS.t1]._sbrm_softcreditid_value, IDS.acme, `${why}: the second column stays where it was`);
+    const row = Object.values(dv.data[LOG]).find((x) => x.sbrm_planid === u.run.planId);
+    const entry = JSON.parse(/```json\n([\s\S]*?)\n```/.exec(row.sbrm_entry)[1]);
+    assert.match(entry.rows.filter((x) => x.step === 'child' && x.id === IDS.t1)[1].outcome, expect, why);
+  }
+});
+
 test('undo: a group labelled with a JavaScript built-in name is shown, not a crash', async () => {
   for (const label of ['constructor', '__proto__', 'toString']) {
     const dv = fakeDv();
@@ -873,4 +998,179 @@ test('undo: a group labelled with a JavaScript built-in name is shown, not a cra
     assert.equal(u.code, 0, u.out);
     assert.match(u.out, new RegExp(`moves back 2 ${label.toLowerCase()}`, 'i'), label);
   }
+});
+
+// Pool #LmH2RmgChJ5mcR34 (12/28/26): a request with no answer may still have landed, so the record is read again.
+const { DataverseError: NoAnswer } = require('../lib/cli');
+const TIMED_OUT = () => new NoAnswer('non-JSON response to PATCH: TaskCanceled');
+test('undo: a first move that times out but landed counts, and the second column follows', async () => {
+  const dv = twoColumnDv();
+  const mergeId = await merged(dv);
+  const u = await go(['revert', mergeId], deps(dv));
+  const real = dv.update;
+  let sends = 0;
+  dv.update = (set, id, body, etag) => {
+    const r = real.call(dv, set, id, body, etag);
+    if (set === 'msnfp_transactions' && id === IDS.t1 && (sends += 1) === 1) throw TIMED_OUT();
+    return r;
+  };
+  const a = await go(['apply', u.run.planId], { ...deps(dv), sleep: () => {} });
+  assert.equal(sends, 2, a.out);
+  assert.equal(dv.data.msnfp_transactions[IDS.t1]._msnfp_customerid_value, IDS.acme2);
+  assert.equal(dv.data.msnfp_transactions[IDS.t1]._sbrm_softcreditid_value, IDS.acme2);
+  assert.match(a.out, /timed out on this computer, but the change landed/);
+});
+
+test('undo: a first move that times out and never lands says it may still land; one send, and the second is not made', async () => {
+  const dv = twoColumnDv();
+  const mergeId = await merged(dv);
+  const u = await go(['revert', mergeId], deps(dv));
+  const real = dv.update;
+  let sends = 0;
+  const waits = [];
+  dv.update = (set, id, body, etag) => {
+    if (set === 'msnfp_transactions' && id === IDS.t1) { sends += 1; throw TIMED_OUT(); }
+    return real.call(dv, set, id, body, etag);
+  };
+  const a = await go(['apply', u.run.planId], { ...deps(dv), sleep: (ms) => waits.push(ms) });
+  assert.equal(sends, 1, 'one write, never sent again');
+  assert.equal(waits.reduce((x, y) => x + y, 0), 120000);
+  assert.match(a.out, /timed out on this computer and the change was not there after 2 minutes\. It may still land/);
+  assert.equal(dv.data.msnfp_transactions[IDS.t1]._sbrm_softcreditid_value, IDS.acme);
+});
+
+test('a merge whose answer never came is read again: landed = written and undoable; not there = may still land; unreadable = not known', async () => {
+  const run = async (lands, blind) => {
+    const dv = fakeDv();
+    const p = await planned(dv);
+    const real = dv.merge;
+    const get = dv.get;
+    let sends = 0;
+    dv.merge = (b) => {
+      sends += 1;
+      if (lands) real.call(dv, b);
+      if (blind) dv.get = (path_, o) => { if (/^accounts\(/.test(path_)) throw new Error('offline'); return get.call(dv, path_, o); };
+      throw new NoAnswer('POST Merge failed (exit 1): connection reset', { lost: true });
+    };
+    const a = await go(['apply', p.run.planId], { ...deps(dv), sleep: () => {} });
+    assert.equal(sends, 1);
+    dv.get = get;
+    return { dv, a, id: p.run.planId };
+  };
+  const landed = await run(true, false);
+  assert.match(landed.a.out, /APPLIED: 1 merged/);
+  assert.match(landed.a.out, /no answer came back for the request, but the merge landed/);
+  assert.equal((await go(['revert', landed.id], deps(landed.dv))).code, 0);
+  assert.match((await run(false, false)).a.out, /failed: no answer came back for the request and the duplicate does not read as merged after 2 minutes\. It may still land/);
+  const blind = await run(true, true);
+  assert.match(blind.a.out, /failed: no answer came back[\s\S]*NOT KNOWN whether the merge landed/);
+  // it did land, so once it can be read its undo is offered
+  const u = await go(['revert', blind.id], deps(blind.dv));
+  assert.equal(u.code, 0, u.out);
+});
+
+test('a merge with no answer: merged into another record is not ours; landed but wrong is said; the last look decides what is known', async () => {
+  const run = async (after, { sleep = () => {} } = {}) => {
+    const dv = fakeDv();
+    const p = await planned(dv);
+    const real = dv.merge;
+    dv.merge = (b) => { after(dv, () => real.call(dv, b)); throw new NoAnswer('POST Merge failed (exit 1): connection reset', { lost: true }); };
+    return (await go(['apply', p.run.planId], { ...deps(dv), sleep })).out;
+  };
+  const other = await run((dv) => Object.assign(dv.data.accounts[IDS.acme2], { merged: true, _masterid_value: IDS.zeta }));
+  assert.match(other, /does not read as merged after 2 minutes/);
+  const wrong = await run((dv, land) => { land(); dv.data.accounts[IDS.acme2].statecode = 0; });
+  assert.match(wrong, /read-back mismatch: duplicate not marked merged/);
+  // readable at first and not at the end: not known, never "does not read as merged"
+  let looks = 0;
+  const blind = await run((dv) => {
+    const get = dv.get;
+    dv.get = (p, o) => { if (/^accounts\(.*masterid/.test(p) && (looks += 1) > 3) throw new Error('offline'); return get.call(dv, p, o); };
+  });
+  assert.match(blind, /NOT KNOWN whether the merge landed/);
+  // slow looks count: two minutes of the clock end the wait, whatever the sleeps add up to
+  const real = Date.now;
+  let skew = 0;
+  let sleeps = 0;
+  Date.now = () => real() + skew;
+  try { await run(() => {}, { sleep: () => { sleeps += 1; skew += 90000; } }); } finally { Date.now = real; }
+  assert.equal(sleeps, 2);
+});
+
+test('a merge Dataverse refused is not looked for again', async () => {
+  const dv = fakeDv();
+  const p = await planned(dv);
+  dv.merge = () => { throw new NoAnswer('refused', { code: '0x80040220' }); };
+  let sleeps = 0;
+  await go(['apply', p.run.planId], { ...deps(dv), sleep: () => { sleeps += 1; } });
+  assert.equal(sleeps, 0);
+});
+
+// ---- 1.11.61 review round 5 ----
+const TWO = () => [ACME, { keep: { id: IDS.acme, name: 'Acme Foundation' }, duplicate: { id: IDS.zeta, name: 'Zeta Corp' }, name_override: 'old trade name' }];
+test('two merges into one record: the first left out at the re-check leaves out the second, whose text was built on it', async () => {
+  const dv = fakeDv();
+  const { run } = await planned(dv, TWO());
+  dv.touch('accounts', IDS.acme, { telephone1: '805-555-9999' });
+  const r = await go(['apply', run.planId], deps(dv));
+  assert.equal(r.code, 1);
+  assert.equal(dv.data.accounts[IDS.acme].telephone1, '805-555-9999', 'the edit is not overwritten');
+  assert.notEqual(dv.data.accounts[IDS.zeta].merged, true, r.out);
+  assert.match(r.out, /a merge before it into Acme Foundation was left out, and this one was worked out from what that one leaves/);
+});
+
+test('after three merges with no answer the rest are not sent', async () => {
+  const dv = fakeDv();
+  const ids = Array.from({ length: 10 }, (_, i) => `aaaaaaaa-aaaa-aaaa-aaaa-0000000001${String(i).padStart(2, '0')}`);
+  ids.forEach((id, i) => { dv.data.accounts[id] = { ...dv.data.accounts[IDS.acme2], accountid: id, name: `Firm ${i}` }; });
+  const pairs = [0, 2, 4, 6, 8].map((i) => ({ keep: { id: ids[i], name: `Firm ${i}` }, duplicate: { id: ids[i + 1], name: `Firm ${i + 1}` }, name_override: 'the same firm' }));
+  const { run } = await planned(dv, pairs);
+  let sends = 0;
+  dv.merge = () => { sends += 1; throw new NoAnswer('POST Merge failed (exit 1): connection reset', { lost: true }); };
+  const r = await go(['apply', run.planId], { ...deps(dv), sleep: () => {} });
+  assert.equal(sends, 3, r.out);
+  assert.equal((r.out.match(/not attempted: 3 requests in this change got no answer/g) || []).length, 2, r.out);
+});
+
+test('two merges into one record: the first refused, or with no answer, stops the second', async () => {
+  for (const e of [new NoAnswer('refused', { code: '0x80040220' }), new NoAnswer('POST Merge failed (exit 1): connection reset', { lost: true })]) {
+    const dv = fakeDv();
+    const { run } = await planned(dv, TWO());
+    const real = dv.merge;
+    let sends = 0;
+    dv.merge = (b) => { sends += 1; if (sends === 1) throw e; return real.call(dv, b); };
+    const r = await go(['apply', run.planId], { ...deps(dv), sleep: () => {} });
+    assert.equal(sends, 1, r.out);
+    assert.match(r.out, /Zeta Corp into Acme Foundation +not attempted: the kept record does not hold what this merge was worked out from \(.*description/);
+  }
+});
+
+test('a kept record edited while the approval waited is not merged into', async () => {
+  const dv = fakeDv();
+  const { run } = await planned(dv);
+  const r = await go(['apply', run.planId], deps(dv, { confirm: () => { dv.touch('accounts', IDS.acme, { description: 'New words.' }); return { approved: true }; } }));
+  assert.equal(r.code, 1);
+  assert.match(r.out, /not attempted: the kept record does not hold/);
+  assert.equal(dv.data.accounts[IDS.acme].description, 'New words.');
+  // and one that cannot be read then is not merged into either
+  const dv2 = fakeDv();
+  const p2 = await planned(dv2);
+  const get = dv2.get;
+  const r2 = await go(['apply', p2.run.planId], deps(dv2, { confirm: () => { dv2.get = (p, o) => { if (p.startsWith(`accounts(${IDS.acme})`)) throw new Error('offline'); return get.call(dv2, p, o); }; return { approved: true }; } }));
+  assert.match(r2.out, /not attempted: the kept record could not be read again/);
+  assert.notEqual(dv2.data.accounts[IDS.acme2].merged, true);
+});
+
+test('undo: after three requests with no answer the rest are not sent', async () => {
+  const dv = fakeDv();
+  const mergeId = await mergedTwo(dv);
+  const u = await go(['revert', mergeId], deps(dv));
+  let sends = 0;
+  let waited = 0;
+  const real = dv.update;
+  dv.update = (set, ...a) => { if (set === 'accounts' && a[1] && 'statecode' in a[1]) return real.call(dv, set, ...a); sends += 1; throw TIMED_OUT(); };
+  const a = await go(['apply', u.run.planId], { ...deps(dv), sleep: (ms) => { waited += ms; } });
+  assert.equal(sends, 3, a.out);
+  assert.ok(waited <= 360000, `${waited} ms`);
+  assert.match(a.out, /not attempted: 3 requests in this change got no answer/);
 });

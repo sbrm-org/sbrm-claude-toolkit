@@ -321,8 +321,8 @@ function fakeSchemaDv({ email = 'dgross@example.org', data = world(), host = 'ht
       const draft = Boolean(m[2]);
       return {
         value: list.filter((x) => draft || !x.unpublishedOnly).map((x) => (forms
-          ? { formid: x.formid, name: x.name, formxml: draft && x.draft ? x.draft : x.xml }
-          : { savedqueryid: x.savedqueryid, name: x.name, fetchxml: draft && x.draft ? x.draft : x.fetchxml, layoutxml: x.layoutxml })),
+          ? { formid: x.formid, name: (draft && x.draftName) || x.name, description: (draft && x.draftDescription) || null, formxml: draft && x.draft ? x.draft : x.xml }
+          : { savedqueryid: x.savedqueryid, name: (draft && x.draftName) || x.name, description: (draft && x.draftDescription) || null, fetchxml: draft && x.draft ? x.draft : x.fetchxml, layoutxml: x.layoutxml })),
       };
     }
     if ((m = /^EntityDefinitions\(LogicalName='([^']+)'\)\/OneToManyRelationships\?\$select=/.exec(p))) {

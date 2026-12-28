@@ -566,3 +566,67 @@ test('a hidden button answered without its id and found on the second look is ne
   dv2.linkCommandRule = () => { throw new Error('refused'); };
   assert.match((await applied(plan2, dv2)).res.entry.rows[0].outcome, /^failed: refused .*was made/);
 });
+
+test('apply: a row flipped to hidden whose answer is lost to a dropped connection logs what it reads now; a plain refusal does not (pool #LXjJP5jhV6qFjFfH)', async () => {
+  const { DataverseError } = require('../lib/cli');
+  const flip = async (lost) => {
+    const dv = dvAs();
+    override(dv.data, { location: 1, hidden: false });
+    const plan = await C.planCommand(dv, valid(job({ where: ['list'] })), ctx());
+    const real = dv.setCommandHidden;
+    dv.setCommandHidden = (...a) => { if (lost) real(...a); throw new DataverseError('PATCH failed (exit 1): connection reset', { lost }); };
+    return (await applied(plan, dv)).res.entry.rows[0];
+  };
+  assert.equal((await flip(true)).after.hidden, true);
+  assert.equal((await flip(false)).after || null, null);
+});
+
+// ---- 1.11.61 review round 5 ----
+const LOST = (m = 'failed (exit 1): connection reset') => new (require('../lib/cli').DataverseError)(m, { lost: true });
+test('a hide whose answer was lost but reads hidden is written, not failed', async () => {
+  const dv = dvAs();
+  const plan = await C.planCommand(dv, valid(job({ where: ['list'] })), ctx());
+  const link = dv.linkCommandRule;
+  let n = 0;
+  dv.linkCommandRule = (...a) => { n += 1; const r = link(...a); if (n === 2) throw LOST(); return r; };
+  const { res } = await applied(plan, dv);
+  assert.equal(res.entry.rows[0].outcome, 'written', res.entry.rows[0].outcome);
+  assert.ok(res.entry.rows[0].notes.some((x) => /no answer came back for the request, but the button reads hidden/.test(x)));
+});
+
+test('a create Dataverse refused never takes a row someone else made as its own', async () => {
+  const dv = dvAs();
+  const plan = await C.planCommand(dv, valid(job({ where: ['list'] })), ctx());
+  const { DataverseError } = require('../lib/cli');
+  const create = dv.createCommandHide;
+  dv.createCommandHide = (...a) => { create(...a); throw new DataverseError('refused', { code: '0x80040220' }); }; // the row there is another person's
+  const { res } = await applied(plan, dv);
+  assert.equal(res.entry.rows[0].id, null);
+  assert.equal(res.entry.rows[0].outcome, 'failed: refused');
+});
+
+test('showing a button again: a lost answer is read again', async () => {
+  for (const how of ['lands', 'not', 'blind']) {
+    const dv = dvAs();
+    const hid = await applied(await C.planCommand(dv, valid(job({ where: ['list'] })), ctx()), dv);
+    const plan = await C.planCommandRevert(dv, entryFrom(hid.res), ctx());
+    const real = dv.setCommandHidden;
+    const get = dv.get;
+    dv.setCommandHidden = (...a) => { if (how !== 'not') real(...a); if (how === 'blind') dv.get = () => { throw new Error('offline'); }; throw LOST(); };
+    const { res } = await applied(plan, dv);
+    dv.get = get;
+    const row = res.entry.rows[0];
+    if (how === 'lands') { assert.equal(row.outcome, 'written', row.outcome); assert.equal(row.after.hidden, false); }
+    if (how === 'not') assert.match(row.outcome, /^failed: no answer came back for the request and the row still reads hidden\. It may still land/);
+    if (how === 'blind') assert.match(row.outcome, /^failed: no answer came back .*NOT KNOWN whether the button shows/);
+  }
+});
+
+test('undo of a hide that was not seen to land says it is not known, never that it hid nothing', async () => {
+  const dv = dvAs();
+  const plan = await C.planCommand(dv, valid(job({ where: ['list'] })), ctx());
+  dv.createCommandHide = () => { throw LOST(); };
+  const { res } = await applied(plan, dv);
+  assert.match(res.entry.rows[0].outcome, /^failed: no answer came back for the request.*It may still land/);
+  await refused(C.planCommandRevert(dv, entryFrom(res), ctx()), /not known whether that change landed/, 'nothing_to_undo');
+});

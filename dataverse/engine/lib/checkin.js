@@ -17,6 +17,7 @@ const os = require('os');
 const path = require('path');
 const http = require('http');
 const https = require('https');
+const crypto = require('crypto');
 const { spawnSync } = require('child_process');
 const store = require('./store');
 const { isVersion, cmpVersion } = require('./version');
@@ -267,9 +268,11 @@ async function runCheck({
     if (!st.last_sent || st.last_sent.key !== key) {
       const note = require('./note');
       const id = note.newId('V', new Date(now));
+      // This computer's own id: its network name can change with the network (pool #L2jg9f3Q96QRFmW8). Random, says nothing else.
+      st.computer = st.computer || crypto.randomBytes(6).toString('hex');
       const detail = [
         `running: ${info.version}`, `installed: ${inst.version}`, `main: ${mainV}`, `state: ${state}`,
-        `installed_since: ${installedSince}`, `main_fetched_at: ${main.fetched_at || 'never'}`, `session_uptime_min: ${uptimeMin}`,
+        `installed_since: ${installedSince}`, `main_fetched_at: ${main.fetched_at || 'never'}`, `session_uptime_min: ${uptimeMin}`, `computer: ${st.computer}`,
         '',
         `trigger: ${trigger}${app ? ` (${app} connection)` : ''}`,
         `install path: ${inst.path || '(none)'}`, `scope: ${inst.scope || '(none)'}`, `commit: ${inst.sha || '(none)'}`, `last updated: ${inst.lastUpdated || '(none)'}`,

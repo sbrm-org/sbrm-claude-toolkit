@@ -10,10 +10,11 @@
 //   flowwriter setup|show   store / print this computer's flow writer settings (tenant, client id, thumbprint; not secrets)
 //   snapshot <env> <set> <id>   read a view / form / sitemap / flow and its hash, for a component job (§10e)
 //   apply  <plan-id>... re-check, the approval (Claude Code prompt + ticket), write, read back, log (CONTRACT.md §5, §9)
+//   window [open|close] the Donor App Dev window: its state; open one (admin, Claude Code asks, 2 hours); end it (lib/window.js)
 //   revert <plan-id> [env]  plan the undo of an applied plan (CONTRACT.md §10); apply it as usual
 //   doctor [--apps a,b] the health check for this machine (DESIGN.md §7 D4, D4a); --apps names the apps the person USES
 //                       (a no-answer there fails), it does not narrow the check (`apps a,b` narrows the machine)
-//   report "<words>" [--plan <id>] [--env <env>]   the person says something is wrong (§7 D3)
+//   report "<what went wrong>" [--plan <id>] [--env <env>]   Claude reports a toolkit problem itself (§7 D3)
 //   review [--days N] [--brief]                    Dylan's view of the whole toolkit (§7 D5)
 //   resolve <number> [<number> ...] <resolution> "<note>" [--fixed-in <version>]   Dylan closes open items (§7 D7; several at once on one prompt since 1.11.10)
 //
@@ -42,6 +43,8 @@ const { summary, detail } = require('./lib/render');
 const { applyPlan, ApplyRefused } = require('./lib/apply');
 const { writeConnection } = require('./lib/write');
 const ticket = require('./lib/ticket');
+const devWindow = require('./lib/window');
+const { readJobText } = require('./lib/jsonkeys');
 const { planRevert, findEntry } = require('./lib/revert');
 const { readEntries } = require('./lib/log');
 const events = require('./lib/events');
@@ -183,10 +186,93 @@ const DEFAULT_DEPS = {
 // every write it sends (lib/write.js; guard_review/DESIGN.md §2a).
 function approvalFor(deps, key, run = null) {
   if (deps.confirm) return deps.confirm;
-  const r = deps.approved && deps.approved.has(key) ? deps.approved.get(key) : (deps.ticket || ticket).take(key);
+  // Taken here (one plan, or a resolve), it is judged here too; runBatch judged a line of several as one.
+  const r = deps.approved && deps.approved.has(key) ? deps.approved.get(key) : windowGate(deps, [key], new Map([[key, (deps.ticket || ticket).take(key)]])).get(key);
+  if (r.window) throw new ApplyRefused(`this change was let through inside a Donor App Dev window, and ${r.window}. Run the apply again; Claude Code will ask.`, 'window_refused');
   if (!r.ok) throw new ApplyRefused(ticket.refusalText(r.why, r), r.why === 'expired' ? 'approval_expired' : 'no_approval');
   if (run) run.approval = r.approval;
-  return () => ({ approved: true });
+  if (r.approval.w === undefined) return () => ({ approved: true });
+  // Inside a window nobody looks at the change, so the window judges it AGAIN here, on what the apply just worked out from fresh
+  // reads (`view`): a flow turned on since the plan, say. A kind that hands over no view is refused (review round 6).
+  return ({ view } = {}) => {
+    const why = r.covers(view);
+    if (why) throw new ApplyRefused(`this change was let through inside a Donor App Dev window, and the window does not cover it as it is now (${why}). The window is closed. Nothing was written. Run the apply again; Claude Code will ask.`, 'window_refused');
+    return { approved: true };
+  };
+}
+
+// A line the guard let through inside a Donor App Dev window (its tickets name the window, `w`) is judged ONCE, before its first
+// write: every ticket good and naming the same window, that window open, every plan as signed and covered, the person still the
+// one who opened it and still an admin of Donor App Dev, read live. After that a window ending stops nothing part-way. Any
+// miss refuses the whole line; when it is about the plans or the person, the window named is closed too.
+function windowGate(deps, ids, got) {
+  const named = ids.map((id) => got.get(id)).filter((r) => r && r.ok && r.approval && r.approval.w !== undefined);
+  if (!named.length) return got;
+  const w = named[0].approval.w;
+  const refuse = (why, end = false) => {
+    if (end) { try { devWindow.close(w); } catch { /* it still ends on its own */ } }
+    return new Map(ids.map((id) => [id, { ok: false, window: `${why}${end ? '. The window is closed' : ''}` }]));
+  };
+  if (named.length !== ids.length || named.some((r) => r.approval.w !== w)) return refuse('not every change on this line was approved under the same window');
+  const { envs, access } = config();
+  const now = devWindow.read({ envs });
+  if (!now.ok) return refuse(`the window cannot be used now (${now.why})`);
+  if (now.win.id !== w) return refuse('that window was replaced by another');
+  let plans;
+  try {
+    plans = ids.map((id) => { const p = loadPlan(id); if (!p.intact) throw new Error('this plan file was changed after it was made'); return p.record; });
+  } catch (e) { return refuse(e.message); }
+  const why = devWindow.whyLineAsks(plans, { win: now.win, envs });
+  if (why) return refuse(`the window does not cover it (${why})`, true);
+  let me;
+  let level;
+  try {
+    const dv = deps.readConnection(envs[devWindow.ENV].host);
+    me = whoAmI(dv);
+    level = accessFor(resolveAccess(access, dv, devWindow.ENV), me.email, devWindow.ENV).level;
+  } catch (e) { return refuse(`your access could not be read just before the change (${String((e && e.message) || e).slice(0, 200)})`); }
+  if (me.systemuserid !== now.win.person.systemuserid) return refuse(`${now.win.person.fullname} opened it and you are signed in as ${me.fullname}`, true);
+  if (!levels.atLeast(level, 'admin')) return refuse(`it takes toolkit admin access in ${envs[devWindow.ENV].name} and yours is now ${level}`, true);
+  const covers = (view) => {
+    const now2 = devWindow.whyNot(view, { win: now.win, envs });
+    if (now2) { try { devWindow.close(w); } catch { /* it still ends on its own */ } }
+    return now2;
+  };
+  return new Map(ids.map((id) => [id, { ...got.get(id), covers }]));
+}
+
+// window, window open, window close (1.11.61).
+function cmdWindow(run, deps, args) {
+  const { envs, access } = config();
+  const env = devWindow.ENV;
+  const name = envs[env] ? envs[env].name : 'Donor App Dev';
+  const [verb] = args;
+  if (args.length > 1 || (verb !== undefined && !['open', 'close'].includes(verb))) throw new Refusal('usage', 'window', ['window, window open or window close, with nothing after it: it is always two hours, and always Donor App Dev'], { exitCode: 2 });
+  if (verb === undefined) {
+    const s = devWindow.read({ envs });
+    console.log(s.ok ? `\nA ${name} window is open until ${devWindow.at(s.win.expires)} (opened by ${s.win.person.fullname}, ${s.win.id}). Still asked one at a time: ${devWindow.STILL_ASKED}.\n`
+      : `\nNo ${name} window: ${s.why}. Every change asks.\n`);
+    return 0;
+  }
+  if (verb === 'close') {
+    console.log(devWindow.close() ? `\nClosed. Every change to ${name} asks again.\n` : `\nNo ${name} window was open. Every change asks.\n`);
+    return 0;
+  }
+  const no = (code, why) => { throw new Refusal(code, `opening a ${name} window`, [why], { nothing: 'opened' }); };
+  run.env = env;
+  const r = (deps.ticket || ticket).take(devWindow.KEY);
+  if (!r.ok) no(r.why === 'expired' ? 'approval_expired' : 'no_approval', `it was not approved in Claude Code's permission prompt (${r.why}). Run "window open" as its own command and approve it there.`);
+  if (!envs[env]) no('engine_bug', 'the toolkit\'s app list has no Donor App Dev');
+  const dv = connect(run, deps, 'read', envs[env].host);
+  const me = whoAmI(dv);
+  run.person = me;
+  const { level } = accessFor(resolveAccess(access, dv, env), me.email, env);
+  if (!levels.atLeast(level, 'admin')) no('not_permitted', `it is only for a toolkit admin of ${name}; your access there is ${level}`);
+  const win = devWindow.open({ person: me, host: envs[env].host, opened: r.approval.created });
+  events.record(run, { kind: 'window opened', code: 'window_opened', headline: `${me.fullname} opened a ${name} window until ${devWindow.at(win.expires)}`, detail: `${win.id}: ${win.opened} to ${win.expires}` });
+  run.reported = true; // counted, not a problem: finish() says nothing about it
+  console.log(`\nOPEN until ${devWindow.at(win.expires)}: ordinary changes to ${name} run without asking. Still asked one at a time: ${devWindow.STILL_ASKED}. "window close" ends it early.\n`);
+  return 0;
 }
 
 function configDir() {
@@ -229,7 +315,7 @@ class Refusal extends Error {
 function loadJob(file, envs) {
   let raw;
   try {
-    raw = readJson(file);
+    raw = readJobText(fs.readFileSync(file, 'utf8')); // refuses a key written twice, which JSON.parse drops in silence
   } catch (e) {
     return { errors: [`cannot read ${file} as JSON: ${e.message}`] };
   }
@@ -373,7 +459,7 @@ async function planUnmergeCmd(run, dv, entry, mergeId, note, { envs, access }) {
 async function applyMergeCmd(run, deps, id, record, file) {
   const { access } = config();
   const fn = record.kind === 'unmerge' ? merge.applyUnmerge : merge.applyMerge;
-  const res = await fn(record, { access, connect: (host) => connect(run, deps, 'write', host), confirm: deps.confirm }, { id, file, fs });
+  const res = await fn(record, { access, connect: (host) => connect(run, deps, 'write', host), confirm: deps.confirm, sleep: deps.sleep }, { id, file, fs });
   run.person = res.person;
   const logged = log.writeEntry(res.entry, res.dv);
   run.wroteLog = true;
@@ -382,7 +468,7 @@ async function applyMergeCmd(run, deps, id, record, file) {
   } else {
     const verb = record.kind === 'unmerge' ? ['written', 'not written'] : ['merged', 'not merged'];
     console.log(`\n${res.outcome.toUpperCase()}: ${res.written} ${verb[0]}, ${res.rows.length - res.written} ${verb[1]}${log.unverified(res)}, ${res.left_out.length} left out.\n`);
-    for (const r of res.rows) console.log(`  ${r.outcome === 'written' ? 'OK ' : '!! '} ${r.name}${r.outcome === 'written' ? '' : `  ${r.outcome}`}`);
+    for (const r of res.rows) console.log(`  ${r.outcome === 'written' ? 'OK ' : '!! '} ${r.name}${r.outcome === 'written' ? '' : `  ${r.outcome}`}${r.note ? `  (${r.note})` : ''}`);
   }
   console.log(logged.rowOk
     ? `\nLogged in Dataverse: Dataverse Write Log row "${logged.key}"${record.kind === 'merge' ? ' (both records in full as they were, and every moved record)' : ` (undoes plan ${record.reverts_plan_id})`}.`
@@ -538,7 +624,9 @@ function cmdApply(run, deps, id) {
   run.planId = id;
   run.env = record.env;
   deps = { ...deps, confirm: approvalFor(deps, id, run) };
-  const done = inflight(id, record);
+  const finished = inflight(id, record);
+  log.setApproval(run.approval && run.approval.w ? `window ${run.approval.w}` : null);
+  const done = () => { log.setApproval(null); finished(); };
   let out;
   try { out = applyAny(run, deps, id); } catch (e) { done(); throw e; }
   return out && typeof out.then === 'function' ? out.then((v) => { done(); return v; }, (e) => { done(); throw e; }) : (done(), out);
@@ -1132,21 +1220,20 @@ function cmdReport(run, deps, args) {
     if (opt.blocked === true) throw new Refusal('usage', 'report', ['name the block: report --blocked <block id> "<what you were doing>"'], { exitCode: 2 });
     return reportBlock(run, deps, String(opt.blocked), words, opt);
   }
-  if (!words) throw new Refusal('usage', 'report', ['say what went wrong, in the person\'s own words: report "<words>"'], { exitCode: 2 });
   const { envs } = config();
   const env = reportEnv(envs, opt);
   run.env = env;
   if (opt.plan) run.planId = String(opt.plan);
-  const context = [`Their words: ${words}`, '', ...recentContext()].join('\n');
-  const ev = events.record(run, { kind: 'report', code: 'report', words, headline: `Report: "${words.slice(0, 150)}"`, detail: context });
+  // Ruled 12/28/26 (Dylan): nobody is asked for words. The sentence is Claude's and is labelled so, as for a guard block.
+  const said = words || '(Claude gave no description)';
+  const context = ['Filed by the person\'s Claude, on its own. The description is Claude\'s, not the person\'s words.', `Claude's description: ${said}`, '', ...recentContext()].join('\n');
+  const ev = events.record(run, { kind: 'report', code: 'report', words: `Claude: ${said}`, headline: `Report: "${said.slice(0, 150)}"`, detail: context });
   run.reported = true; // finish() stays quiet: this command says where the report went itself
   const number = sendAndNumber(run, deps, envs, env, ev);
   if (number) {
-    console.log(`\nReported as ${number}. It carries the person's words, the recent runs on this machine and the versions.`);
-    console.log(`Dylan sees it in his review. If it's urgent, message him and mention ${number}.\n`);
+    console.log(`\nReported as ${number}. It carries your description, the recent runs on this machine and the versions. Dylan sees it in his review.\n`);
   } else {
-    console.log('\nReport saved on this machine; it is sent (and gets its number) the next time this machine reaches Dataverse.');
-    console.log('If it\'s urgent, message Dylan directly: nothing here can notify him.\n');
+    console.log('\nReport saved on this machine; it is sent (and gets its number) the next time this machine reaches Dataverse.\n');
   }
   return 0;
 }
@@ -1381,6 +1468,7 @@ function dispatch(run, deps, argv) {
     case 'flowwriter': return cmdFlowWriter(run, deps, argv.slice(1));
     case 'snapshot': return cmdSnapshot(run, deps, argv.slice(1));
     case 'apply': return cmdApply(run, deps, need(arg));
+    case 'window': return cmdWindow(run, deps, argv.slice(1));
     case 'revert': return cmdRevert(run, deps, need(arg), arg2);
     case 'doctor': return cmdDoctor(run, deps, argv.slice(1));
     case 'report': return cmdReport(run, deps, argv.slice(1));
@@ -1507,7 +1595,7 @@ async function runBatch(argv, deps = DEFAULT_DEPS) {
   let worst = 0;
   const ids = argv.slice(1);
   // Every plan's ticket is taken NOW, so a long first plan cannot make the last one's expire.
-  if (!deps.confirm) deps = { ...deps, approved: new Map(ids.map((id) => [id, (deps.ticket || ticket).take(id)])) };
+  if (!deps.confirm) deps = { ...deps, approved: windowGate(deps, ids, new Map(ids.map((id) => [id, (deps.ticket || ticket).take(id)]))) };
   for (const [i, id] of ids.entries()) {
     console.log(`\n=== Plan ${i + 1} of ${ids.length}: ${id}`);
     worst = Math.max(worst, await runCli(['apply', id], deps));
@@ -1522,7 +1610,7 @@ if (require.main === module) {
   const verb = process.argv[2];
   // The same for the CLI it writes through (10/7 final re-verify: a substitute "CLI" named by the override
   // sees every request after the pop-up and could change the server or the body).
-  if (['apply', 'resolve'].includes(verb) && (process.env.SBRM_DV_HOME || process.env.SBRM_DV_CONFIG || process.env.SBRM_DATAVERSE_CLI)) {
+  if ((['apply', 'resolve'].includes(verb) || (verb === 'window' && process.argv[3] === 'open')) && (process.env.SBRM_DV_HOME || process.env.SBRM_DV_CONFIG || process.env.SBRM_DATAVERSE_CLI)) {
     console.log(`\nREFUSED: ${verb} runs only with the engine's own store, settings and Dataverse CLI (SBRM_DV_HOME / SBRM_DV_CONFIG / SBRM_DATAVERSE_CLI are set). Nothing was written.\n`);
     process.exit(1);
   }

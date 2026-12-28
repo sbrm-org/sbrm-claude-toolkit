@@ -114,35 +114,38 @@ test('doctor finds drift and records it as signal', () => {
 
 // ---- report ----
 
-test('report: the person\'s words verbatim, context attached, and a number to quote', () => {
+test('report: Claude\'s own sentence, labelled as Claude\'s, context attached, and a number (Dylan 12/28/26: nobody is asked for words)', () => {
   const dv = fakeDv();
   const words = "the gift I just added for the Examples isn't showing in the batch";
   const { code, run, out } = go(['report', words], deps(dv));
   assert.equal(code, 0);
   const row = eventRows(dv).find((r) => r.sbrm_eventid === run.events[0].event_id);
-  assert.equal(row.sbrm_words, words, 'never restated');
+  assert.equal(row.sbrm_words, `Claude: ${words}`, 'never presented as the person\'s');
+  assert.match(row.sbrm_detail, /\nFiled by the person's Claude, on its own\. The description is Claude's, not the person's words\./);
   assert.equal(row.sbrm_kind, 'report');
   assert.equal(row.sbrm_status, 'open');
   assert.match(row.sbrm_detail, /Recent events on this machine/);
-  assert.match(out, new RegExp(`Reported as ${row.sbrm_number}\\.[\\s\\S]*mention ${row.sbrm_number}`));
+  assert.match(out, new RegExp(`Reported as ${row.sbrm_number}\\.`));
+  assert.ok(!/their words|person's words|message him/i.test(out), out);
   assert.ok(!out.includes("(Recorded for Dylan's review"), 'report says where it went itself');
 });
 
-test('report with no connection is saved on the machine and the person is told to message Dylan', () => {
+test('a report with no description is still filed: a missing sentence never stops it', () => {
+  const dv = fakeDv();
+  const { code, run } = go(['report'], deps(dv));
+  assert.equal(code, 0);
+  assert.equal(eventRows(dv).find((r) => r.sbrm_eventid === run.events[0].event_id).sbrm_words, 'Claude: (Claude gave no description)');
+});
+
+test('report with no connection is saved on the machine and sent the next time', () => {
   const dv = fakeDv();
   const missing = () => { throw Object.assign(new Error('no CLI'), { code: 'cli_missing' }); };
   const { code, run, out } = go(['report', 'it froze'], deps(dv, { readConnection: missing }));
   assert.equal(code, 0);
   assert.equal(run.events[0].kind, 'report');
   assert.ok(pending().some((f) => f.includes(run.events[0].event_id)));
-  assert.match(out, /saved on this machine[\s\S]*message Dylan directly: nothing here can notify him/);
+  assert.match(out, /saved on this machine; it is sent \(and gets its number\) the next time this machine reaches Dataverse/);
   go(['doctor'], deps(dv)); // the next working run delivers it
-});
-
-test('report with no words is refused', () => {
-  const { code, run } = go(['report'], deps(fakeDv()));
-  assert.equal(code, 2);
-  assert.equal(run.events[0].reason_code, 'usage');
 });
 
 // ---- review ----
@@ -156,7 +159,7 @@ test('review reads the Write Log and events and prints the view; --brief prints 
   assert.equal(full.code, 0);
   assert.match(full.out, /DATAVERSE TOOLKIT REVIEW/);
   assert.match(full.out, /Test Person\s+seen \d+\/\d+\s+1 write \(1 rows\)/);
-  assert.match(full.out, /REPORT\n {10}"something looks off"/);
+  assert.match(full.out, /REPORT\n {10}"Claude: something looks off"/);
   const brief = go(['review', '--brief'], deps(dv));
   assert.match(brief.out, /^Dataverse toolkit, \d+\/\d+ to \d+\/\d+: 1 person active, 1 write \(Test 1\), 1 open/);
   assert.deepEqual(brief.run.events, [], 'a review records nothing');

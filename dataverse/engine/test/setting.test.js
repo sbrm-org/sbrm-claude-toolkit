@@ -563,6 +563,33 @@ test('F2: a timed-out write is re-read: landed = "written" with the value writte
     const { res } = await applied(plan, dv);
     const row = res.entry.rows[0];
     if (lands) { assert.match(row.outcome, /^written/); assert.equal(row.after.value, plan.after.value); }
-    else { assert.match(row.outcome, /^failed: .*timed out.*did not land/); assert.equal(row.after, null); }
+    else { assert.match(row.outcome, /^failed: .*timed out.*does not hold the value written\. It may still land/); assert.equal(row.after, null); }
   }
+});
+
+test('a setting change whose answer is lost to a dropped connection is read again; not there yet = may still land', async () => {
+  const { DataverseError } = require('../lib/cli');
+  const lost = async (lands) => {
+    const dv = dvAs();
+    const plan = await S.planSetting(dv, valid(job()), ctx());
+    const real = dv.update;
+    dv.update = (...a) => { if (lands) real(...a); throw new DataverseError('PATCH failed (exit 1): connection reset', { lost: true }); };
+    return (await applied(plan, dv)).res;
+  };
+  assert.equal((await lost(true)).outcome, 'applied');
+  assert.match((await lost(false)).entry.rows[0].outcome, /^failed: no answer came back for the request and the setting does not hold the value written\. It may still land/);
+});
+
+// ---- 1.11.61 review round 5 ----
+test('a lost setting change that cannot be read again is NOT KNOWN, and its undo says so', async () => {
+  const { DataverseError } = require('../lib/cli');
+  const dv = dvAs();
+  const plan = await S.planSetting(dv, valid(job()), ctx());
+  const get = dv.get;
+  const real = dv.update;
+  dv.update = (...a) => { real(...a); dv.get = () => { throw new Error('offline'); }; throw new DataverseError('PATCH failed (exit 1): connection reset', { lost: true }); };
+  const { res } = await applied(plan, dv);
+  dv.get = get;
+  assert.match(res.entry.rows[0].outcome, /^failed: no answer came back for the request and the setting could not be read again, so it is NOT KNOWN whether the change landed/);
+  await refused(S.planSettingRevert(dv, res.entry, ctx()), /not known whether that change landed/, 'nothing_to_undo');
 });

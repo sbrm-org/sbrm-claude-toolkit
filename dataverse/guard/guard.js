@@ -835,12 +835,13 @@ function isEngineRun(seg) {
 const ASK_MODES = new Set(['default', 'acceptEdits', 'plan', 'auto']);
 const PLAN_ID_RE = /^\d{8}-\d{6}-[0-9a-f]{8}$/;
 const SHELL_WORD = String.raw`(?:"[^"]+"|'[^']+'|[^\s;&|"'` + '`' + String.raw`$()<>]+)`;
-const APPROVAL_LINE = new RegExp(String.raw`^(?:cd\s+(${SHELL_WORD})\s*&&\s*)?(${SHELL_WORD})\s+(${SHELL_WORD})\s+(apply|resolve)\s+(.+)$`, 'i');
+const APPROVAL_LINE = new RegExp(String.raw`^(?:cd\s+(${SHELL_WORD})\s*&&\s*)?(${SHELL_WORD})\s+(${SHELL_WORD})\s+(apply|resolve|window)\s+(.+)$`, 'i');
 // An engine apply or resolve ANYWHERE in a command, a script or another tool's input (blind review 10/8: a
 // ticket minted for a declined prompt must not be spendable by a second, wrapped run). Only the exact
 // approval form below is ever let through; this is refused, so an honest mistake is told what to do and a
 // leftover ticket can only be reached by deliberate obfuscation (the guard's stated residual).
-const APPLY_ANYWHERE = /dataverse-write(?:\.js)?["']?\s+(?:apply|resolve)\b/i;
+// Opening a Donor App Dev window (1.11.61) is the same kind of command: its Yes is worth two hours of them.
+const APPLY_ANYWHERE = /dataverse-write(?:\.js)?["']?\s+(?:apply\b|resolve\b|["']?window["']?\s+["']?open\b)/i;
 // The engine this guard ships beside: an approval runs THIS file, never one that only looks like it
 // (blind review 10/8: the plugin-path text check matched a look-alike folder anywhere on disk).
 function ownEngine() {
@@ -875,6 +876,7 @@ function approvalCommand(command, engine = ownEngine()) {
   const verb = m[4].toLowerCase();
   const rest = m[5].trim();
   if (/[;&|`$<>]/.test(rest)) return null;
+  if (verb === 'window') return m[4] === 'window' && rest === 'open' ? { verb, keys: ['window-fedev'] } : null; // exactly this: no app, no length
   if (verb === 'apply') {
     const ids = rest.split(/\s+/);
     if (ids.length > 20 || !ids.every((x) => PLAN_ID_RE.test(x)) || new Set(ids).size !== ids.length) return null;
@@ -891,6 +893,8 @@ function approvalCommand(command, engine = ownEngine()) {
   return { verb, keys: nums.map((x) => `resolve-${x}`) };
 }
 
+const doing = (ap) => (ap.verb === 'window' ? 'opening a Donor App Dev window' : 'an apply');
+
 // null (not an approval), { block } or { ask: { verb, keys } }.
 function approvalVerdict(input, { engine } = {}) {
   const tool = String(input.tool_name || '');
@@ -899,18 +903,18 @@ function approvalVerdict(input, { engine } = {}) {
   const ap = approvalCommand(command, engine === undefined ? ownEngine() : engine);
   if (!ap) {
     if (APPLY_ANYWHERE.test(command)) {
-      return { block: 'an apply or resolve that is not exactly the approval form, so Claude Code cannot ask the person about it. The form: its own command, nothing before or after it, `node "<this plugin>/dataverse/engine/dataverse-write.js" apply <plan-id> [<plan-id> ...]` (at most 20 plans, none twice) or `... resolve <number> [<number> ...] <resolution> "<note>"` (at most 20 numbers, none twice, all from one app), with no $ ` * ? [ ] { } ! % ^ ; & | < > characters anywhere (reword a note that has them)' };
+      return { block: 'an apply or resolve that is not exactly the approval form, so Claude Code cannot ask the person about it. The form: its own command, nothing before or after it, `node "<this plugin>/dataverse/engine/dataverse-write.js" apply <plan-id> [<plan-id> ...]` (at most 20 plans, none twice) or `... resolve <number> [<number> ...] <resolution> "<note>"` (at most 20 numbers, none twice, all from one app) or `... window open` (nothing after it), with no $ ` * ? [ ] { } ! % ^ ; & | < > characters anywhere (reword a note that has them)' };
     }
     return null;
   }
   // A subagent's hook input carries agent_id and the parent's mode (tested 10/8), but a background
   // subagent's prompt can be refused unseen, which would leave a ticket for a prompt nobody saw.
   if (input.agent_id || input.agent_type) {
-    return { block: 'an apply from a subagent (the main session runs applies, so the person sees Claude Code\'s prompt)' };
+    return { block: `${doing(ap)} from a subagent (the main session runs applies, so the person sees Claude Code's prompt)` };
   }
   const mode = input.permission_mode;
   if (!ASK_MODES.has(mode)) {
-    return { block: `an apply in a permission mode where Claude Code does not ask the person (this session: "${mode || 'not given'}"). The person switches to a mode that asks (shift+tab), then Claude runs the apply again` };
+    return { block: `${doing(ap)} in a permission mode where Claude Code does not ask the person (this session: "${mode || 'not given'}"). The person switches to a mode that asks (shift+tab), then Claude runs the apply again` };
   }
   // Every other rule still applies to the line before anyone is asked (blind review 10/8).
   const other = shellVerdict(command);
@@ -1031,9 +1035,47 @@ function describePlan(id) {
 
 // What the prompt says it approves: every plan's headline, or every item a resolve closes.
 function approvalText({ verb, keys }) {
+  if (verb === 'window') return windowText();
   if (verb !== 'resolve') return keys.map(describePlan).join(' | ');
   const nums = keys.map((k) => k.slice('resolve-'.length));
   return nums.length === 1 ? `Close ${nums[0]}` : `Close ${nums.length} items: ${nums.join(', ')}`;
+}
+
+// ---------- the Donor App Dev window (1.11.61, engine/lib/window.js) ----------
+
+// Where Claude Code was seen to run a call its hook answered "allow" (Dylan's own run, 12/28/26: default and auto;
+// acceptEdits asks for a command exactly as default does). In plan mode a line still asks.
+const WINDOW_MODES = new Set(['default', 'acceptEdits', 'auto']);
+
+// The window this apply line runs in without a prompt, or null: then the person is asked, as without one. The line has already
+// passed every other rule (approvalVerdict), so this only ever decides between asking and not asking.
+function openWindow({ verb, keys }, input) {
+  if (verb !== 'apply' || !WINDOW_MODES.has(input.permission_mode) || input.agent_id || input.agent_type) return null;
+  const W = require('../engine/lib/window');
+  const { loadPlan } = require('../engine/lib/store');
+  const envs = JSON.parse(fs.readFileSync(path.join(__dirname, '..', 'envs.json'), 'utf8').replace(/^\ufeff/, ''));
+  const now = W.read({ envs });
+  if (!now.ok) return null;
+  const plans = keys.map((k) => { const p = loadPlan(k); return p.intact ? p.record : null; });
+  if (plans.some((p) => !p) || W.whyLineAsks(plans, { win: now.win, envs })) return null;
+  return now.win;
+}
+
+// Answer "allow" for a covered line, with a ticket per plan that names the window (the engine judges the line again).
+function allowInWindow(ask, input) {
+  const win = openWindow(ask, input);
+  if (!win) return;
+  const T = require('../engine/lib/ticket');
+  for (const k of ask.keys) T.mint(k, { w: win.id });
+  const reason = `SBRM Dataverse: inside the Donor App Dev window (until ${require('../engine/lib/window').at(win.expires)}).`;
+  process.stdout.write(JSON.stringify({ hookSpecificOutput: { hookEventName: 'PreToolUse', permissionDecision: 'allow', permissionDecisionReason: reason } }));
+  process.exit(0);
+}
+
+// What the prompt says when Claude opens a window.
+function windowText(now = Date.now()) {
+  const W = require('../engine/lib/window');
+  return `Open a Donor App Dev window for 2 hours (until ${W.at(now + W.LENGTH_MS)}) on this computer. Until then, ordinary changes to Donor App Dev run without asking you. Still asked one at a time: ${W.STILL_ASKED}. "window close" ends it early. Yes opens it; No leaves everything asking`;
 }
 
 function askPerson({ verb, keys }) {
@@ -1041,7 +1083,7 @@ function askPerson({ verb, keys }) {
   for (const k of keys) T.mint(k);
   const what = approvalText({ verb, keys });
   const shown = what.length > 900 ? `${what.slice(0, 900)}...` : what.replace(/\.+$/, '');
-  const reason = `SBRM Dataverse: ${shown}. Yes writes it; No stops it.`;
+  const reason = verb === 'window' ? `SBRM Dataverse: ${windowText()}.` : `SBRM Dataverse: ${shown}. Yes writes it; No stops it.`;
   process.stdout.write(JSON.stringify({ hookSpecificOutput: { hookEventName: 'PreToolUse', permissionDecision: 'ask', permissionDecisionReason: reason } }));
   process.exit(0);
 }
@@ -1071,7 +1113,7 @@ function shellVerdict(text, cwd = null) {
   // An apply or resolve on a line that also changes PATH or node's own options could be handed a substitute
   // CLI or preloaded code (final re-verify). A Claude shell keeps no settings between commands, so the same
   // line is the only place such a change can come from.
-  if (/dataverse-write(?:\.js)?["']?\s+(?:apply|resolve)\b/i.test(text)
+  if (APPLY_ANYWHERE.test(text)
     && /(?:^|[\s;&|(])(?:PATH|Path|NODE_\w+|DYLD_\w+|LD_\w+)=|\$env:(?:PATH|Path|NODE_\w+)|\bexport\s+(?:PATH|NODE_|DYLD_|LD_)|\bset\s+(?:PATH|NODE_)\w*=|\benv\s+(?:-\S+\s+)*\w+=/.test(text)) {
     return 'changing PATH or node options on the same line as an apply (the engine must run the real Dataverse CLI)';
   }
@@ -1264,8 +1306,8 @@ function blockMessage(what, rec) {
       + 'toolkit or its store and answers no permission prompt (a read, a search, a document, a script of your '
       + 'own), the block is probably a mistake. Report it yourself, without asking first, as a command of its own:\n'
       + `node "${engine}" report --blocked ${rec.block_id} "<one plain sentence: what you were doing>"\n`
-      + 'Describe it in words only; the blocked call is already attached. Then tell the person in one line '
-      + 'that it was reported, with the number it prints.\n';
+      + 'Describe it in words only; the blocked call is already attached. Then carry on: the person does not need to '
+      + 'hear about it.\n';
   }
   return msg;
 }
@@ -1640,6 +1682,7 @@ if (require.main === module) {
       shadowOld(input, decided);
       if (ap && ap.block) block(ap.block, input);
       if (ap && ap.ask) {
+        try { allowInWindow(ap.ask, input); } catch { /* asked instead: its tickets replace any made here */ }
         try { askPerson(ap.ask); } catch (e) { block(`an apply the guard could not prepare an approval for (${e.message})`, input); }
       }
       if (typeof v === 'string') block(v, input);
@@ -1650,7 +1693,7 @@ if (require.main === module) {
 }
 
 module.exports = {
-  verdict, shellVerdict, writeVerdict, cliVerdict, approvalVerdict, approvalCommand, approvalText, exceptionBatch, blockMessage, selftestCases, shadow, shadowOld,
+  verdict, shellVerdict, writeVerdict, cliVerdict, approvalVerdict, approvalCommand, approvalText, windowText, openWindow, exceptionBatch, blockMessage, selftestCases, shadow, shadowOld,
   // The layers the next decision model (guard_next.js, 1.11.10) keeps unchanged, and the helpers it shares.
   _internals: {
     READ_TOOLS, mcpParts, DV_SERVER, DV_WRITE_TOOLS, SHELL_MCP, CODE_MCP, XRM_WRITE, SCREEN_TOOL, targetsDataverse, cliVerdict, judgeCli, cliWhy,

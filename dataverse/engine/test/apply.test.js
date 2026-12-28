@@ -465,3 +465,76 @@ test('a create answered without its new id is logged as gone through but unread,
   assert.match(res.rows[0].outcome, /^read-back failed: the create went through but its new id did not come back/);
   assert.match(logRows(dv)[0].sbrm_entry, /1 of them went through but could not be verified/);
 });
+
+// Pool #LpQ8gjRcgQQf36wj (12/28/26): a role that may create but not read made Dataverse refuse the ANSWER, not the create.
+// Four log rows that had landed were reported as not logged, and a new record would have invited a second one.
+test('a log row the person may write but not read is logged, not parked', () => {
+  const dv = fakeDv();
+  dv.noRead.add(LOG);
+  const plan = makePlan({ mode: 'update', rows: [{ name: 'Jane Example', id: IDS.jane, body: { address1_city: 'Santa Barbara' } }] }, dv);
+  const res = run(plan, dv);
+  assert.equal(res.outcome, 'applied');
+  assert.equal(logRows(dv).length, 1);
+  assert.equal(res.logged.rowOk, true, JSON.stringify(res.logged));
+});
+
+test('a new record the person may create but not read is never called failed, and its id is kept', () => {
+  const dv = fakeDv();
+  const plan = makePlan({ mode: 'create', rows: [{ name: 'New Person', body: { firstname: 'New', lastname: 'Person' } }] }, dv);
+  dv.noRead.add('contacts');
+  const before = Object.keys(dv.data.contacts).length;
+  const res = run(plan, dv);
+  assert.equal(Object.keys(dv.data.contacts).length, before + 1, 'it did land');
+  assert.match(res.rows[0].outcome, /^read-back failed: Dataverse would not show record [0-9a-f-]{36}, most likely the new one/);
+  assert.equal(res.rows[0].id, Object.keys(dv.data.contacts).at(-1));
+  assert.equal(res.outcome, 'applied with problems');
+});
+
+test('a create refused because a record it LINKS to cannot be read is still a failure', () => {
+  const { writtenUnseen } = require('../lib/cli');
+  const linked = 'abababab-0000-0000-0000-000000000001';
+  const e = new DataverseError(`user with id ${IDS.me} does not have ReadAccess right(s) for record with id ${linked} of entity Account.`, { code: '0x80040220' });
+  assert.equal(writtenUnseen(e, { 'x@odata.bind': `/accounts(${linked.toUpperCase()})` }), null);
+  assert.equal(writtenUnseen(e, { firstname: 'New' }), linked);
+  assert.equal(writtenUnseen(new Error('Principal user is missing prvCreatecontact privilege'), {}), null);
+});
+
+test('a record write whose answer is lost to a dropped connection is read again, as a timeout is (pool #LXjJP5jhV6qFjFfH)', () => {
+  const go = (lands) => {
+    const dv = fakeDv();
+    const id = makePlan({ mode: 'update', rows: [{ name: 'Jane Example', id: IDS.jane, body: { address1_city: 'Goleta' } }] }, dv);
+    const real = dv.update;
+    dv.update = (...a) => { if (lands) real(...a); throw new DataverseError('PATCH failed (exit 1): connection reset', { lost: true }); };
+    return run(id, dv, { sleep: () => {} }).rows[0];
+  };
+  const landed = go(true);
+  assert.equal(landed.outcome, 'written');
+  assert.match(landed.note, /no answer came back for the request, but the change landed/);
+  assert.match(go(false).outcome, /^failed: no answer came back for the request and the change was not on the record after 2 minutes/);
+});
+
+// ---- 1.11.61 review round 5 ----
+test('after three rows with no answer the rest are not sent, and say so', () => {
+  const dv = fakeDv();
+  const rows = ['A', 'B', 'C', 'D', 'E'].map((x) => ({ name: x, body: { lastname: x } }));
+  const id = makePlan({ mode: 'create', rows }, dv);
+  let sends = 0;
+  const create = dv.create.bind(dv);
+  dv.create = (set, body) => { if (set === LOG) return create(set, body); sends += 1; throw new DataverseError('POST failed (exit 1): connection reset', { lost: true }); };
+  const res = run(id, dv, { sleep: () => {} });
+  assert.equal(sends, 3);
+  assert.match(res.rows[2].outcome, /^failed: no answer came back/);
+  for (const i of [3, 4]) assert.match(res.rows[i].outcome, /^not attempted: 3 requests in this change got no answer, so this row was not sent/);
+});
+
+test('rows that landed after a lost answer do not count toward the stop, and unanswered ones are counted in the summary', () => {
+  const dv = fakeDv();
+  const rows = [IDS.jane, IDS.bob].map((x, i) => ({ name: i ? 'Bob Sample' : 'Jane Example', id: x, body: { address1_city: 'Santa Maria' } }));
+  const id = makePlan({ mode: 'update', rows }, dv);
+  const real = dv.update;
+  dv.update = (...a) => { if (a[1] === IDS.jane) real(...a); throw new DataverseError('PATCH failed (exit 1): connection reset', { lost: true }); };
+  const res = run(id, dv, { sleep: () => {} });
+  assert.equal(res.rows[0].outcome, 'written');
+  assert.match(res.rows[1].outcome, /may still land/);
+  assert.match(require('../lib/log').unverified(res), /1 of them got no answer and may have landed/);
+});

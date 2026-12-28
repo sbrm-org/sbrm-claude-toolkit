@@ -32,11 +32,13 @@ const { resolveAccess, serviceAccounts, flowWriters, isDevCopy, flowWriterRoles,
 const { ApplyRefused } = require('./apply');
 const { canonical, planTooOld, STALE_TEXT, spendPlanFile } = require('./store');
 const { entryText } = require('./log');
-const { DataverseError, isTimeout } = require('./cli');
+const { DataverseError, isTimeout, unanswered, lostText, notKnown, notKnownText, writtenUnseen } = require('./cli');
+const { repeatedKeys, repeatedText } = require('./jsonkeys');
 const { GUID } = require('./contract');
 const { atLeast } = require('./levels');
 const severity = require('./severity');
 const { unprovenPhrase } = require('./proven');
+const { readLabelDrafts } = require('./schema');
 
 const CONTRACT = 'sbrm-dv-job/1';
 const MAX_ENTRY = 1000000; // characters of the logged entry; sbrm_entry holds 1,048,576 (DESIGN.md §10e)
@@ -366,17 +368,30 @@ function flowDef(cd) {
 
 // Every action however deeply nested, with where it sits (the earlier Python component tool _walk, plus the parent path,
 // so an action MOVED into a scope counts as changed: a move changes when it runs).
-function walkActions(actions, parent = '', out = new Map()) {
-  if (!obj(actions)) return out;
+function eachAction(actions, parent, fn) {
+  if (!obj(actions)) return;
   for (const [name, a] of Object.entries(actions)) {
     if (!obj(a)) continue;
-    out.set(name, { parent, a });
-    walkActions(a.actions, `${parent}${name}/`, out);
-    if (obj(a.else)) walkActions(a.else.actions, `${parent}${name}/else/`, out);
-    if (obj(a.cases)) for (const [cn, c] of Object.entries(a.cases)) if (obj(c)) walkActions(c.actions, `${parent}${name}/${cn}/`, out);
-    if (obj(a.default)) walkActions(a.default.actions, `${parent}${name}/default/`, out);
+    fn(name, parent, a);
+    eachAction(a.actions, `${parent}${name}/`, fn);
+    if (obj(a.else)) eachAction(a.else.actions, `${parent}${name}/else/`, fn);
+    if (obj(a.cases)) for (const [cn, c] of Object.entries(a.cases)) if (obj(c)) eachAction(c.actions, `${parent}${name}/${cn}/`, fn);
+    if (obj(a.default)) eachAction(a.default.actions, `${parent}${name}/default/`, fn);
   }
+}
+function walkActions(actions, parent = '', out = new Map()) {
+  eachAction(actions, parent, (name, at, a) => out.set(name, { parent: at, a }));
   return out;
+}
+
+// Pool #LphwwVvwHMxgxvc8: a step name used twice (one in each branch of a Condition) would show as ONE step in the plan,
+// since walkActions keys steps by name. Power Automate needs each step name once in a flow, so it is refused at plan,
+// naming every place it sits.
+function duplicateSteps(actions) {
+  const at = new Map();
+  eachAction(actions, '', (name, parent) => at.set(name, [...(at.get(name) || []), parent]));
+  return [...at].filter(([, places]) => places.length > 1).map(([name, places]) =>
+    `step name "${name}" is used ${places.length} times (${places.map((p) => (p ? `inside ${p.slice(0, -1)}` : 'at the top level')).join('; ')}); each step needs its own name in a flow, so rename all but one`);
 }
 
 // What an action DOES, without its children, its order (runAfter, compared apart) or its note.
@@ -743,6 +758,20 @@ function markupPower(set, before, after) {
     }
   }
   return { why, lines };
+}
+
+// What a view or form change takes away or moves that needs no more access than any other edit, but that nobody should miss: a
+// script, web resource or page taken off, who sees a form, its buttons. For the Donor App Dev window only (lib/window.js asks).
+function markupSensitive(set, before, after) {
+  const [a, b] = [before || {}, after || {}];
+  if (set === 'savedqueries') return listDiff(viewHooks(a.layoutxml), viewHooks(b.layoutxml)).removed.map((h) => `takes a script off (${h})`);
+  if (set !== 'systemforms') return [];
+  const kept = new Set(formHooks(b.formxml).map((h) => h.sig));
+  const out = formHooks(a.formxml).filter((h) => !kept.has(h.sig)).map((h) => `takes off or changes a script or page (${h.label})`);
+  const parts = (xml, re) => (blank(xml) ? '[]' : canonical(allEls(parseXml(xml)).filter((e) => re.test(e.n))));
+  if (parts(a.formxml, /^displayconditions$/i) !== parts(b.formxml, /^displayconditions$/i)) out.push('changes who sees the form');
+  if (parts(a.formxml, /^ribbon/i) !== parts(b.formxml, /^ribbon/i)) out.push('changes the form\'s buttons');
+  return out;
 }
 
 // ---------- section diffs (pure) ----------
@@ -1421,6 +1450,7 @@ function checkFlowDefinition(cd, err) {
   for (const [n, t] of Object.entries(d.triggers || {})) if (obj(t) && String(t.description || '').length > 256) err(`trigger ${n}: its note is ${t.description.length} characters; the platform limit is 256`);
   const long = [...walkActions(d.actions).entries()].filter(([, x]) => String(x.a.description || '').length > 256).map(([k]) => k);
   if (long.length) err(`step note(s) over 256 characters (the platform limit): ${names(long, 6)}`);
+  for (const x of duplicateSteps(d.actions)) err(`"definition.clientdata": ${x}`);
   for (const x of longExpressions(d)) err(x);
   const secrets = flowSecrets(cd);
   if (secrets.length) err(secretRefusal(secrets));
@@ -1527,7 +1557,12 @@ function validateComponentJob(raw, { envs }) {
           else rename = v.trim();
         } else if (f === spec.json) {
           let cd = v;
-          if (typeof v === 'string') { try { cd = JSON.parse(v); } catch { err('"definition.clientdata" is not valid JSON'); continue; } }
+          if (typeof v === 'string') {
+            try { cd = JSON.parse(v); } catch { err('"definition.clientdata" is not valid JSON'); continue; }
+            // JSON.parse keeps the last of two equal keys and drops the first (pool #LgcJqM9G9wwvf4qr)
+            const twice = repeatedKeys(v);
+            if (twice.length) { err(repeatedText('"definition.clientdata"', twice)); continue; }
+          }
           checkFlowDefinition(cd, err);
           def[f] = JSON.stringify(cd);
         } else if (f === spec.b64) {
@@ -1628,11 +1663,11 @@ function isNotFound(e) {
 
 // The component as it stands: { definition, name, statecode, statuscode, owner, table, managed, category, etag },
 // or null when Dataverse says it does not exist. Any other read error is thrown, never read as "gone".
-function readComponent(dv, set, id) {
+function readComponent(dv, set, id, { strong = false } = {}) {
   const spec = SETS[set];
   let row;
   try {
-    row = dv.get(`${set}(${id})?$select=${spec.select}`, { formatted: true });
+    row = dv.get(`${set}(${id})?$select=${spec.select}`, { formatted: true, ...(strong ? { strong: true } : {}) });
   } catch (e) {
     if (isNotFound(e)) return null;
     throw e;
@@ -1703,12 +1738,18 @@ function draftsFor(dv, set, { table = null, id = null }) {
 // publishes a whole table, the OTHER components on that table (their edits go live with ours: a warning).
 // PublishXml on a table publishes everything pending on it, its FORMS and its VIEWS alike (blind review round
 // 2, 10/7: publishing for a view used to look only at the table's other views), so both are read.
-function draftState(dv, set, mode, id, table) {
+// Its table and column LABELS too (1.11.61, review round 6), in schema.js's own words; `labels: false` leaves out those two larger
+// reads where the same command read them a moment ago.
+const LABELS_UNREAD = 'its table or column labels (they could not be checked)';
+function draftState(dv, set, mode, id, table, { labels = true } = {}) {
   if (set === 'workflows') return { target: [], others: [] };
   const target = id && ['update', 'delete'].includes(mode) ? draftsFor(dv, set, { id }) : [];
   const others = SETS[set].table && table && !tableless(set, table) && ['update', 'create'].includes(mode)
     ? ['systemforms', 'savedqueries'].flatMap((s) => draftsFor(dv, s, { table }).filter((d) => d.id !== id).map((d) => ({ ...d, name: `the ${SETS[s].noun} '${d.name}'` })))
     : [];
+  if (labels && set !== 'workflows' && SETS[set].table && table && !tableless(set, table) && ['update', 'create'].includes(mode)) {
+    others.push(...(readLabelDrafts(dv, table) || [LABELS_UNREAD]).map((name) => ({ id: null, name })));
+  }
   return { target, others };
 }
 
@@ -2039,7 +2080,9 @@ function severityFor(f, warnRows) {
   if (f.set === 'webresourceset' && f.mode === 'create' && f.loaded_by && f.loaded_by.length) {
     irreversible.push(`publishes new code in ${what}, which runs at once for everyone who opens ${names(f.loaded_by)}; whatever it does stays done`);
   }
-  if ((f.other_drafts || []).length) irreversible.push(`publishing ${f.table} also publishes unpublished edits to: ${names(f.other_drafts)}`);
+  const drafts = (f.other_drafts || []).filter((n) => n !== LABELS_UNREAD);
+  if (drafts.length) irreversible.push(`publishing ${f.table} also publishes unpublished edits to: ${names(drafts)}`);
+  if ((f.other_drafts || []).includes(LABELS_UNREAD)) irreversible.push(`publishing ${f.table} may also publish unpublished edits to ${LABELS_UNREAD}`);
   // Sent as the flow writer (11/23/26): undo travels the same route (planComponentRevert carries act_as), so there is
   // no "undo writes as you" line any more; the flow is stamped by the app, which the summary says.
   return severity.assess({ count: 1, noun: 'components', lasting, irreversible, unproven: f.unproven || null }, { warnRows });
@@ -2113,6 +2156,7 @@ function describe(dv, { mode, set, name, table, id, live, written, unproven, car
     target_drafts: drafts.target.map((d) => d.name), other_drafts: drafts.others.map((d) => d.name),
     toolkit: toolkitTables(set, table, written || (live ? live.definition : {})),
     power: [...new Set(power)],
+    state: live ? live.statecode : null, sensitive: mode === 'update' || mode === 'create' ? markupSensitive(set, live ? live.definition : null, written) : [],
     unproven: unproven || null,
   };
   return { facts, diff, flow };
@@ -2136,29 +2180,94 @@ function liveTriggerRefusal(facts, name) {
 // this machine's clock (1.11.27 review F8). null = the subscription could not be read (F7: then it is NOT KNOWN).
 function subscriptionStamp(dv, id) {
   try {
-    const cb = dv.get(filterPath('callbackregistrations', 'callbackregistrationid,name,modifiedon,filteringattributes,message,scope,runas', `name eq '${q(id)}'`)).value || [];
-    return canonical(cb.map((c) => [c.callbackregistrationid, c.modifiedon, c.filteringattributes, c.message, c.scope, c.runas].map((x) => (x === undefined ? null : x))).sort());
+    const cb = dv.get(filterPath('callbackregistrations', 'callbackregistrationid,name,modifiedon,entityname,filteringattributes,filterexpression,message,scope,runas', `name eq '${q(id)}'`), { strong: true }).value;
+    if (!Array.isArray(cb)) return null; // an answer with no list is not "no registrations"
+    return canonical(cb.map((c) => [c.callbackregistrationid, c.modifiedon, c.entityname, c.filteringattributes, c.filterexpression, c.message, c.scope, c.runas].map((x) => (x === undefined ? null : x))).sort());
   } catch {
     return null;
   }
 }
 
-// R-1309 (11/16/26): after a flow write's exact tag was refused, is the flow exactly as apply read it? The same tag, the
-// same definition hash, state and owner, and the same trigger subscription (both reads readable). Any read failure,
-// or any difference, is "moved": then no retry.
-function unmovedSince(dv, set, id, live, etag, beforeHash, subBefore) {
+// What a subscription stamp says the trigger IS (table, column and row filter, event, scope, run-as), without which registration carries it or
+// when it was made: two stamps with the same terms are the same trigger, registered again.
+function subscriptionTerms(stamp) {
+  return canonical(JSON.parse(stamp).map((c) => c.slice(2)).sort());
+}
+
+// After a flow write's exact tag was refused: may the same write go once more without it? null = no. Otherwise, what
+// moved (REFUSED_BECAUSE words it):
+//   'nothing'       R-1309 (11/16/26): the same tag, definition hash, state and owner, and the same trigger subscription.
+//   'registration'  pool #L3Rj9WQwwHVW3G5v (10 of 25 updates on 12/21/26; ruled by Dylan 12/28/26): Power Automate
+//                   registered the flow's own trigger again during our save, which moved the version before its own
+//                   check. The name, definition, state and owner are as read and the trigger is the same one; only its
+//                   registration, and so the tag, is new.
+// A designer save moves the definition, a turn-off the state, a hand-over the owner, a rename the name (which the
+// definition hash leaves out). Any of those, another trigger, or a read that fails is "no".
+// Someone else's save looks the same while it is IN PROGRESS: the platform registers the trigger first and saves the
+// definition after (1.11.61 review). So for 'registration' the flow is read, left alone for RESEND_SETTLE_MS and read
+// again: the tag must be there, be a new one (the refused tag back = a stale read), and nothing may move in between. What
+// is left is the moment between the last read and the write, and a save that takes longer than the wait.
+const RESEND_SETTLE_MS = 10000;
+function resendable(dv, set, id, live, etag, beforeHash, subBefore, sleep) {
   try {
-    if (!live || !etag || subBefore === null) return false;
-    const sub = subscriptionStamp(dv, id);
-    if (sub === null || sub !== subBefore) return false;
-    const now = readComponent(dv, set, id);
-    if (!now || now.etag !== etag || now.statecode !== live.statecode) return false;
-    if ((now.owner && now.owner.id) !== (live.owner && live.owner.id)) return false;
-    return hashDef(set, now.id, now.definition) === beforeHash;
+    if (!live || !etag || subBefore === null) return null;
+    const look = () => {
+      const sub = subscriptionStamp(dv, id);
+      if (sub === null) return null;
+      const again = sub !== subBefore;
+      if (again && subscriptionTerms(sub) !== subscriptionTerms(subBefore)) return null;
+      const now = readComponent(dv, set, id, { strong: true });
+      if (!now || !now.etag || (now.etag === etag) === again) return null;
+      if (now.name !== live.name || now.statecode !== live.statecode) return null;
+      if ((now.owner && now.owner.id) !== (live.owner && live.owner.id)) return null;
+      if (hashDef(set, now.id, now.definition) !== beforeHash) return null;
+      // JSON.parse reads two whole numbers past 2^53 as one, so with one that long the text itself must be the same
+      if (/\d{16}/.test(now.definition.clientdata) && now.definition.clientdata !== live.definition.clientdata) return null;
+      return { again, sub, etag: now.etag };
+    };
+    const first = look();
+    if (!first) return null;
+    if (!first.again) return 'nothing';
+    sleep(RESEND_SETTLE_MS);
+    const second = look();
+    return second && second.sub === first.sub && second.etag === first.etag ? 'registration' : null;
   } catch {
-    return false;
+    return null;
   }
 }
+
+// After a refused flow write: what the live trigger and the flow look like now, in words that claim only what a fresh
+// read shows (1.11.61 review: "the saved definition did not change" was said without reading it).
+//   known   both subscription reads worked; moved = the registration is another one; terms = the trigger itself differs
+//   now     the flow as read (what the log keeps as the after-state), null = it could not be read
+//   same    its name and definition are the ones read before the write (null = not read); false also covers a write that
+//           landed after all
+//   saved   the sentence for `same`; also = what else is seen to have moved (on or off, the owner), or ''
+function afterRefusal(dv, set, id, live, beforeHash, subBefore) {
+  const sub = subscriptionStamp(dv, id);
+  let now = null;
+  let same = null;
+  try {
+    now = readComponent(dv, set, id, { strong: true });
+    // an answer without the state, the name, the definition or the owner it had is half an answer: not read
+    if (now && (now.statecode === null || now.name === null || !now.definition.clientdata || (live.owner && !now.owner))) now = null;
+    if (now) same = now.name === live.name && hashDef(set, now.id, now.definition) === beforeHash;
+  } catch { now = null; same = null; }
+  const known = subBefore !== null && sub !== null;
+  const also = !now ? '' : `${now.statecode === live.statecode ? '' : ` It is now ${now.statecode === 1 ? 'on' : 'off'}.`}${(now.owner && now.owner.id) === (live.owner && live.owner.id) ? '' : ` Its owner is now ${now.owner ? now.owner.name : 'nobody'}.`}`;
+  return {
+    known, moved: known && sub !== subBefore, terms: known && subscriptionTerms(sub) !== subscriptionTerms(subBefore), now, same, also,
+    // turned on or off meanwhile: that alone moves the registration, so nothing is said to be partly written
+    turned: now && now.statecode !== live.statecode ? (now.statecode === 1 ? 'on' : 'off') : null,
+    saved: same === true ? 'the saved definition did not change'
+      : same === false ? 'the saved name or definition is not the one read before the write (someone else saved it, or this write landed after all)'
+        : 'the flow could not be read, so it is NOT KNOWN whether the saved name or definition changed',
+  };
+}
+const REFUSED_BECAUSE = {
+  nothing: 'Dataverse refused the version check although nothing had moved',
+  registration: "Dataverse refused the version check because Power Automate re-registered the flow's own trigger during the save",
+};
 
 // What PublishXml names after a write: that sitemap, that web resource, or the view's or form's table; a flow is not
 // published. Plan and apply both build it from here (apply from the id it wrote).
@@ -2783,6 +2892,15 @@ function readBack(dv, plan, rid, sleep) {
 // { rid, note } when the change is there, else { outcome }: not there (may still land) or not readable (not known).
 const TIMEOUT_POLL_MS = 10000;
 const TIMEOUT_RECHECK_MS = 120000;
+// A saved view, form, sitemap or web resource sits in its UNPUBLISHED layer: that one where there is one, else the live one.
+function latestLayer(dv, set, rid, now) {
+  if (set === 'workflows') return now;
+  const spec = SETS[set];
+  const sel = `${spec.id},${spec.name},${spec.fields.join(',')}`;
+  const un = (dv.get(`${set}/Microsoft.Dynamics.CRM.RetrieveUnpublishedMultiple()?$select=${sel}&$filter=${encodeURIComponent(`${spec.id} eq ${rid}`)}`).value || [])[0];
+  if (!un) return now;
+  return { ...now, name: un[spec.name] === undefined ? now.name : un[spec.name], definition: Object.fromEntries(spec.fields.map((f) => [f, blank(un[f]) ? null : un[f]])) };
+}
 function landedNow(dv, plan, rid, table) {
   const set = plan.component.set;
   const spec = SETS[set];
@@ -2800,7 +2918,14 @@ function landedNow(dv, plan, rid, table) {
       const same = row && row.webresourcetype === x.webresourcetype
         && canonical(readBackField(set, 'content', row.content, fid)) === canonical(readBackField(set, 'content', plan.after_definition.content, fid));
       if (!same) throw new Error(`a web resource named '${plan.component.name}' exists, but it does not hold what this apply sent (someone else's); it was not taken for this change or published`);
+      return fid;
     }
+    // Every other kind the same way (1.11.61 review round 5): a part someone else made under this name meanwhile is never taken.
+    const live = readComponent(dv, set, fid);
+    const got = live && latestLayer(dv, set, fid, live);
+    const ours = got && spec.fields.filter((f) => !blank(plan.after_definition[f]))
+      .every((f) => canonical(readBackField(set, f, got.definition[f], fid)) === canonical(readBackField(set, f, plan.after_definition[f], fid)));
+    if (!ours) throw new Error(`a ${plan.component.noun} named '${plan.component.name}' exists, but it does not hold what this apply sent, so it was not taken for this change or published`);
     return fid;
   }
   if (plan.mode === 'delete') return readComponent(dv, set, rid) ? null : rid;
@@ -2809,11 +2934,7 @@ function landedNow(dv, plan, rid, table) {
   if (plan.mode === 'on') return now.statecode === 1 ? rid : null;
   if (plan.mode === 'off') return now.statecode === 0 ? rid : null;
   if (plan.mode === 'own') return now.owner && now.owner.id === plan.owner_to.id ? rid : null;
-  if (set !== 'workflows') {
-    const sel = `${spec.id},${spec.name},${spec.fields.join(',')}`;
-    const un = (dv.get(`${set}/Microsoft.Dynamics.CRM.RetrieveUnpublishedMultiple()?$select=${sel}&$filter=${encodeURIComponent(`${spec.id} eq ${rid}`)}`).value || [])[0];
-    if (un) now = { ...now, name: un[spec.name] === undefined ? now.name : un[spec.name], definition: Object.fromEntries(spec.fields.map((f) => [f, blank(un[f]) ? null : un[f]])) };
-  }
+  now = latestLayer(dv, set, rid, now);
   const same = plan.sent_fields.every((f) => canonical(readBackField(set, f, now.definition[f], rid)) === canonical(readBackField(set, f, plan.after_definition[f], rid)));
   const named = !plan.rename || String(now.name || '') === plan.rename.to;
   return same && named ? rid : null;
@@ -2821,24 +2942,25 @@ function landedNow(dv, plan, rid, table) {
 
 function landedAfterTimeout(dv, plan, rid, table, e, sleep, clock) {
   const why = String(e.message).slice(0, 300);
+  const how = lostText(e);
   const noun = plan.component.noun;
   let last = null; // { rid } | { err }
   const start = clock();
   let final = false;
   for (let waited = 0; ; waited += TIMEOUT_POLL_MS) {
     try { last = { rid: landedNow(dv, plan, rid, table) }; } catch (x) { last = { err: x }; }
-    if (last.rid) return { rid: last.rid, note: 'the request timed out on this computer, but the change landed (re-read after the timeout)' };
+    if (last.rid) return { rid: last.rid, note: `${how}, but the change landed (re-read after it)` };
     if (final || waited >= TIMEOUT_RECHECK_MS) break;
     sleep(TIMEOUT_POLL_MS);
     if (clock() - start >= TIMEOUT_RECHECK_MS) final = true;
   }
   if (last.err) {
-    return { outcome: `failed: the request timed out on this computer and '${plan.component.name}' could not be re-read (${String(last.err.message).slice(0, 160)}), so whether the change landed is not known: read it before planning again (${why})` };
+    return { outcome: `failed: ${how} and '${plan.component.name}' could not be re-read (${String(last.err.message).slice(0, 160)}), so whether the change landed is not known: read it before planning again (${why})` };
   }
   if (plan.mode === 'create') {
-    return { outcome: `failed: the request timed out on this computer and no ${noun} named '${plan.component.name}' had appeared after 2 minutes. It may still land: look for it before planning again (${why})` };
+    return { outcome: `failed: ${how} and no ${noun} named '${plan.component.name}' had appeared after 2 minutes. It may still land: look for it before planning again (${why})` };
   }
-  return { outcome: `failed: the request timed out on this computer and the change was not on '${plan.component.name}' after 2 minutes. It may still land: read it before planning again (${why})` };
+  return { outcome: `failed: ${how} and the change was not on '${plan.component.name}' after 2 minutes. It may still land: read it before planning again (${why})` };
 }
 
 // Whose name a flow sent as the flow writer actually carries (11/23/26), read back on the PERSON's own connection
@@ -2999,14 +3121,14 @@ async function applyComponent(plan, deps, { id, file, fs }) {
     ...plan, component: { ...plan.component, name: d.facts.name }, severity: sevNow, facts: d.facts, diff: d.diff, flow: d.flow,
     need: need.level, need_why: need.why, access: acc.level, act_as: actAs,
   };
-  const answer = confirm({ summaryText: componentSummary(view), detailText: componentDetail(view, { id }), title: `SBRM: approve this app change in the ${plan.app}?` });
+  const answer = confirm({ summaryText: componentSummary(view), detailText: componentDetail(view, { id }), title: `SBRM: approve this app change in the ${plan.app}?`, view });
   const base = entryFor(view, { time: now.toISOString(), planId: id, person: me, outcome: 'cancelled', rows: [] });
   if (!answer.approved) return { entry: { ...base, outcome: 'cancelled', note: answer.note || null, rows: [] }, outcome: 'cancelled', person: me, dv, written: 0, rows: [], left_out: [] };
 
   // Drafts again, AFTER the approval and just before the write (round 3): the pop-up can stay open for
   // minutes, and an edit saved in the maker portal meanwhile would be overwritten (the target's) or published
   // along with this change (the table's) without the person having seen it.
-  const again = draftState(dv, set, plan.mode, live ? live.id : null, d.facts.table);
+  const again = draftState(dv, set, plan.mode, live ? live.id : null, d.facts.table, { labels: false });
   if (again.target.length) throw new ApplyRefused(`${draftRefusal(live.name)} (saved while the approval was waiting). Nothing was written.`, 'snapshot_moved');
   const newDrafts = again.others.map((x) => x.name).filter((n) => !d.facts.other_drafts.includes(n));
   if (newDrafts.length) {
@@ -3086,6 +3208,7 @@ async function applyComponent(plan, deps, { id, file, fs }) {
   let wrote = false;
   const flowUpdate = set === 'workflows' && plan.mode === 'update';
   const subBefore = flowUpdate ? subscriptionStamp(dv, rid) : null;
+  let seen = null; // after a refused flow update: what a fresh read shows (afterRefusal)
   let timedOut = null; // the outcome of a timed-out write that never showed up (1.11.30)
   let solutionSent = false; // a new solution's POST went out (1.11.41 review F3)
   let reconciled = false; // a timed-out write that was found by re-reading (1.11.30)
@@ -3098,7 +3221,7 @@ async function applyComponent(plan, deps, { id, file, fs }) {
           // A POST that timed out on this computer is judged by the read below, never sent twice.
           const solBody = newSolutionBody(plan.solution, plan.reason);
           solutionSent = true;
-          try { dv.metadata('POST', 'solutions', solBody, []); } catch (es) { if (!isTimeout(es)) throw es; }
+          try { dv.metadata('POST', 'solutions', solBody, []); } catch (es) { if (!unanswered(es)) throw es; }
           const made = dv.get(filterPath('solutions', 'solutionid,ismanaged,_publisherid_value,friendlyname,description', `uniquename eq '${q(plan.solution.uniquename)}'`), { strong: true }).value || [];
           if (made.length !== 1 || made[0].ismanaged || String(made[0]._publisherid_value || '').toLowerCase() !== plan.solution.publisher) {
             throw new Error(`the solution ${plan.solution.uniquename} did not read back as an unmanaged SBRM solution after it was made; the ${plan.component.noun} was not created. Look at the solution in the maker portal before planning again`);
@@ -3111,7 +3234,12 @@ async function applyComponent(plan, deps, { id, file, fs }) {
           row.new_solution = plan.solution.uniquename;
           row.notes.push(`created the solution ${solutionText(plan.solution)}`);
         }
-        const res = dv.create(set, body, { solution: plan.solution.uniquename });
+        let res;
+        try { res = dv.create(set, body, { solution: plan.solution.uniquename }); } catch (e) {
+          const unseen = writtenUnseen(e, body); // made, and this person may not read it (lib/cli.js)
+          if (unseen) { wrote = true; row.id = unseen; }
+          throw e;
+        }
         rid = String(res[SETS[set].id] || '').toLowerCase();
         // Answered, so the part exists: what is left is the read-back's, never "failed" (1.11.55 C1 review F3).
         if (!rid) { wrote = true; throw new Error('its new id did not come back, so find it by its name'); }
@@ -3131,23 +3259,24 @@ async function applyComponent(plan, deps, { id, file, fs }) {
         } catch (e1) {
           // R-1309 (11/16/26): Dataverse refused the exact tag on a flow update though nothing had moved (version,
           // definition and modifiedon all unchanged; F-1032 on 10/22 the same). Only when a fresh read proves nothing
-          // moved, the subscription included, is the same body written ONCE more with If-Match *. A real save meanwhile
-          // moves the tag or the definition and stays a refusal.
-          if (!(flowUpdate && e1 && e1.code === '0x80060882' && unmovedSince(dv, set, rid, live, etag, plan.before_hash, subBefore))) throw e1;
+          // moved, or nothing but the registration of the flow's own trigger (#L3Rj9WQwwHVW3G5v), is the same body
+          // written ONCE more with If-Match *. A real save meanwhile moves the definition and stays a refusal.
+          const moved = flowUpdate && e1 && e1.code === '0x80060882' ? resendable(dv, set, rid, live, etag, plan.before_hash, subBefore, sleep) : null;
+          if (!moved) throw e1;
           // The note goes on only once the retry's outcome is known (review F2, 11/16): never "written" ahead of a
           // retry that is then refused or times out.
           try {
             await dv.update(set, rid, body, '*', via);
           } catch (e2) {
-            if (e2 && typeof e2 === 'object' && !isTimeout(e2)) e2.retryRefused = true;
-            else row.notes.push('Dataverse refused the version check although nothing had moved, so the same change was sent once more without it; that second request timed out on this computer (the outcome says whether it landed).');
+            if (e2 && typeof e2 === 'object' && !unanswered(e2)) e2.retryRefused = moved;
+            else row.notes.push(`${REFUSED_BECAUSE[moved]}, so the same change was sent once more without it; that second request ${isTimeout(e2) ? 'timed out on this computer' : 'got no answer'} (the outcome says whether it landed; if it lands later, it lands over any save made since).`);
             throw e2;
           }
-          row.notes.push('Dataverse refused the version check although nothing had moved (same version, same definition, same state and owner, re-read just now), so the same change was written once more without it.');
+          row.notes.push(`${REFUSED_BECAUSE[moved]} (${moved === 'nothing' ? 'same version, same definition' : 'same definition, same trigger'}, same state and owner, re-read just now), so the same change was written once more without it.`);
         }
       }
     } catch (e) {
-      if (!isTimeout(e)) throw e;
+      if (!unanswered(e)) throw e;
       const l = landedAfterTimeout(dv, plan, rid, d.facts.table, e, sleep, clock);
       if (l.rid) {
         rid = l.rid;
@@ -3171,26 +3300,45 @@ async function applyComponent(plan, deps, { id, file, fs }) {
       // A flow UPDATE: the trigger subscription is compared as on the version-conflict path below (round 4 F10): the
       // platform may re-register a trigger and then refuse. Whether it does before a connection refusal is unmeasured.
       if (flowUpdate) {
-        const subAfter = subscriptionStamp(dv, rid);
-        if (subBefore === null || subAfter === null) row.outcome = `${row.outcome.replace('Nothing changed. ', 'Nothing was saved to its definition. ')} The trigger subscription could not be read, so it is NOT KNOWN whether the live trigger changed: check it in the designer.`;
-        else if (subAfter !== subBefore) row.outcome = `failed: PARTLY WRITTEN: Power Automate refused the write, but the live trigger changed (the platform re-registered it first). Turn the flow off, re-plan the update on the off flow, then turn it on. Power Automate said: ${paWords(e)}`;
+        seen = afterRefusal(dv, set, rid, live, plan.before_hash, subBefore);
+        if (e.retryRefused) row.notes.push(`${REFUSED_BECAUSE[e.retryRefused]}, so the same change was sent once more without it; that was refused too.`);
+        // "Nothing changed" stays only when a fresh read shows it; otherwise what was read is said instead (round 3).
+        if (!seen.known || seen.moved || seen.same !== true || seen.also) {
+          if (seen.moved && !seen.turned) row.outcome = `failed: PARTLY WRITTEN: Power Automate refused the write, but the live trigger ${e.retryRefused && !seen.terms ? 'was registered again' : 'changed'}${seen.terms ? '' : ' (the platform re-registered it first)'}. ${seen.same === true ? 'Turn the flow off, re-plan the update on the off flow, then turn it on' : 'Read the flow in the designer before re-planning'}. Power Automate said: ${paWords(e)}`;
+          else row.outcome = row.outcome.replace('Nothing changed. ', '');
+          if (!seen.known) row.outcome += ' The trigger subscription could not be read, so it is NOT KNOWN whether the live trigger changed: check it in the designer.';
+          row.outcome += ` After the refusal, ${seen.saved}.${seen.also}`;
+        }
       }
     }
     else if (!wrote && e && e.retryRefused) {
       // R-1309: the retry without the version check was refused too. Never "the component changed" (it had not).
-      const subAfter = subscriptionStamp(dv, rid);
-      if (subBefore === null || subAfter === null) {
-        row.outcome = `failed: Dataverse refused the version check although nothing had moved, then refused the write again without it (${e.message}), and the flow's trigger subscription could not be read, so it is NOT KNOWN whether the live trigger changed. Check the trigger in the designer before re-planning`;
-      } else if (subAfter !== subBefore) {
-        row.outcome = `failed: PARTLY WRITTEN: Dataverse refused the version check although nothing had moved, then refused the write again without it (${e.message}), and the live trigger changed meanwhile. Turn the flow off, re-plan the update on the off flow, then turn it on`;
-      } else row.outcome = `failed: Dataverse refused the version check although nothing had moved, and refused the write again without it (${e.message}); nothing was written to it`;
+      // An error with no code is no answer from Dataverse (a dropped connection), so it is not called a refusal.
+      seen = afterRefusal(dv, set, rid, live, plan.before_hash, subBefore);
+      const twice = `${REFUSED_BECAUSE[e.retryRefused]}, then ${e.code ? 'refused the write again' : 'the write failed again'} without it (${e.message})`;
+      const readIt = 'Read the flow in the designer before re-planning';
+      if (!seen.known) {
+        row.outcome = `failed: ${twice}, and the flow's trigger subscription could not be read, so it is NOT KNOWN whether the live trigger changed; ${seen.saved}. ${readIt}.${seen.also}`;
+      } else if (seen.moved) {
+        row.outcome = `failed: ${seen.turned && (seen.same === true || e.code) ? '' : e.code || seen.same === true ? 'PARTLY WRITTEN: ' : 'NOT KNOWN whether this change landed: '}${twice}; the live trigger ${seen.terms ? 'changed' : 'was registered again'}, ${seen.saved}. ${seen.same === true && !seen.turned ? 'Turn the flow off, re-plan the update on the off flow, then turn it on' : readIt}.${seen.also}`;
+      } else if (seen.same !== true) {
+        row.outcome = `failed: ${twice}; the live trigger did not change, and ${seen.saved}. ${readIt}.${seen.also}`;
+      } else row.outcome = `failed: ${twice}; ${e.code ? 'nothing was written to it' : 'a fresh read shows its name and definition as they were'}.${seen.also}`;
     } else if (!wrote && e && e.code === '0x80060882' && flowUpdate) {
-      const subAfter = subscriptionStamp(dv, rid);
-      if (subBefore === null || subAfter === null) {
-        row.outcome = 'failed: the flow write was refused (version conflict), and its trigger subscription could not be read, so it is NOT KNOWN whether the live trigger changed. Check the trigger in the designer before re-planning';
-      } else if (subAfter !== subBefore) {
-        row.outcome = 'failed: PARTLY WRITTEN: the live trigger changed, the saved definition did not (the platform re-registered the trigger, then refused the definition write). Turn the flow off, re-plan the update on the off flow, then turn it on';
-      } else row.outcome = 'failed: the component changed between the check and the write; nothing was written to it';
+      seen = afterRefusal(dv, set, rid, live, plan.before_hash, subBefore);
+      if (!seen.known) {
+        row.outcome = `failed: the flow write was refused (version conflict), and its trigger subscription could not be read, so it is NOT KNOWN whether the live trigger changed; ${seen.saved}. Check the trigger in the designer before re-planning.${seen.also}`;
+      } else if (seen.turned) {
+        row.outcome = `failed: the flow was turned ${seen.turned} between the check and the write; ${seen.saved}. Plan the update again on the flow as it is now.${seen.also}`;
+      } else if (seen.moved && seen.same === true) {
+        row.outcome = `failed: PARTLY WRITTEN: the live trigger changed, the saved definition did not (${seen.terms ? 'this write or someone else changed it' : 'the platform re-registered the trigger, then refused the definition write'}). Turn the flow off, re-plan the update on the off flow, then turn it on.${seen.also}`;
+      } else if (seen.moved) {
+        row.outcome = `failed: PARTLY WRITTEN: the live trigger changed, and ${seen.saved}. Read the flow in the designer before re-planning.${seen.also}`;
+      } else if (seen.same === null) {
+        row.outcome = `failed: the flow write was refused (version conflict) and nothing was written to it; the live trigger did not change, and ${seen.saved}`;
+      } else if (seen.same === true && !seen.also && (seen.now.etag === etag || !seen.now.etag)) {
+        row.outcome = 'failed: Dataverse refused the version check, though a fresh read shows nothing changed; nothing was written to it. Plan the update again';
+      } else row.outcome = `failed: the component changed between the check and the write; nothing was written to it.${seen.also}`;
     } else if (!wrote && e && e.code === '0x80060882') row.outcome = 'failed: the component changed between the check and the write; nothing was written to it';
     // The write went through and only what came after it failed (1.11.30 review F5): never "failed", as for records.
     else if (wrote) {
@@ -3208,7 +3356,8 @@ async function applyComponent(plan, deps, { id, file, fs }) {
     else row.outcome = `failed: ${e.message}`;
     if (!wrote && row.new_solution) row.notes.push(`the solution '${plan.solution.name}' (${plan.solution.uniquename}) was created and stays (empty); plan again into it, or remove it in the maker portal`);
     else if (!wrote && solutionSent) row.notes.push(`the solution '${plan.solution.name}' (${plan.solution.uniquename}) was sent and may exist; look for it in the maker portal before planning again`);
-    try { row.after = wrote ? stateOf(readComponent(dv, set, rid)) : stateOf(live); } catch { row.after = null; }
+    // After a refused flow write: the flow as just read; not read = not known, never "as before".
+    try { row.after = wrote ? stateOf(readComponent(dv, set, rid)) : stateOf(seen ? seen.now : live); } catch { row.after = null; }
   }
   const planLeft = spendPlanFile(file, fs);
   // Words apply adds are bounded (C2 review 11/30 round 5 F1: a 12,000-character error kept whole in a note pushed an
@@ -3254,15 +3403,17 @@ async function applyComponent(plan, deps, { id, file, fs }) {
       row.publish_failed = true;
     } else if (pub) {
       try { dv.publish(pub); } catch (e) {
-        row.notes.push(`saved but NOT published: ${e.message}. Nobody sees the change until it is published.`);
-        row.publish_failed = true;
+        row.notes.push(unanswered(e)
+          ? `saved; no answer came back for the publish, so it is NOT KNOWN whether it is published (${e.message}). Look at it in the app; if the change is not there, publish it in the maker portal.`
+          : `saved but NOT published: ${e.message}. Nobody sees the change until it is published.`);
+        row.publish_failed = unanswered(e) ? 'publish not confirmed' : 'not published';
       }
     }
     const rb = readBack(dv, { ...plan, publish: pub, after_definition: written || plan.after_definition, live_before: stateOf(live) }, rid, sleep);
     row.after = rb.after;
     row.notes.push(...rb.notes);
     const asBad = actAs ? landedAs(dv, plan.mode, rid, actAs, me, row) : [];
-    const problems = [...rb.bad, ...asBad, ...(row.publish_failed ? ['not published'] : [])];
+    const problems = [...rb.bad, ...asBad, ...(row.publish_failed ? [row.publish_failed === true ? 'not published' : row.publish_failed] : [])];
     row.outcome = problems.length ? `read-back mismatch: ${problems.join('; ')}` : 'written';
   }
 }
@@ -3279,6 +3430,7 @@ async function planComponentRevert(dv, entry, ctx) {
   const row = (entry.rows || [])[0];
   // Sent and answered, but never read back: refused, and never called "did not land" (1.11.55, as kind appuser).
   if (row && /^read-back failed/.test(String(row.outcome))) throw new PlanRefused([`that change went through but could not be read back when it was made, so nothing is undone from it (${row.outcome}). Read the app part, then change it back with a new job.`], 'nothing_to_undo');
+  if (row && notKnown(row.outcome)) throw new PlanRefused([notKnownText(row.outcome, 'the app part')], 'nothing_to_undo');
   if (!row || !row.after && entry.action !== 'delete' ||!/^(written|read-back mismatch)/.test(String(row.outcome))) {
     throw new PlanRefused([`that change did not land (${row ? row.outcome : 'no row'}); there is nothing to undo`], 'nothing_to_undo');
   }

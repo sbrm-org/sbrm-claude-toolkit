@@ -17,7 +17,7 @@ const fs = require('fs');
 const { whoAmI, accessFor, same, display } = require('./resolve');
 const { resolveAccess, TOOLKIT_SETS, LOG_TABLES, APP_DEFINITION_SETS } = require('./access');
 const { BIND_VALUE } = require('./contract');
-const { DataverseError, isTimeout } = require('./cli');
+const { DataverseError, unanswered, lostText, writtenUnseen, LOST_STOP, LOST_STOP_TEXT } = require('./cli');
 const { loadPlan, planTooOld, STALE_TEXT, spendPlanFile } = require('./store');
 const { summary, detail, headline } = require('./render');
 const { writeEntry } = require('./log');
@@ -129,7 +129,11 @@ function readBack(dv, plan, row, rid, opts) {
 function writeRow(dv, plan, row, etag) {
   let rid = row.id;
   if (plan.mode === 'create') {
-    const res = dv.create(plan.table, row.body);
+    let res;
+    try { res = dv.create(plan.table, row.body); } catch (e) {
+      const unseen = writtenUnseen(e, row.body);
+      throw unseen ? Object.assign(e, { rid: unseen, unseen: true }) : e;
+    }
     rid = res[plan.labels.primary_id];
     // Answered, so the record exists: never logged as "failed", which invites a second one (1.11.55).
     if (!rid) throw Object.assign(new Error('the new record id did not come back'), { noId: true });
@@ -159,19 +163,20 @@ function defaultSleep(ms) {
 // first successful re-read shows, a mismatch included (Codex review 10/23, round 2).
 function landedAfterTimeout(dv, plan, row, e, sleep, clock) {
   const why = String(e.message).slice(0, 300);
+  const how = lostText(e);
   const rid = row.id || e.rid;
   const sent = !!e.rid;
   if (!rid) {
     // A create whose id never came back: nothing to re-read, and a second create would make a duplicate.
-    return { outcome: `failed: the request timed out on this computer, so the record may have been created: check before running it again (${why})` };
+    return { outcome: `failed: ${how}, so the record may have been created: check before running it again (${why})` };
   }
   let last = null; // the last re-read: { r } or { err }
   const start = clock();
   let final = false; // the read after the wait that crossed the deadline: the last one
   for (let waited = 0; ; waited += TIMEOUT_POLL_MS) {
     try { last = { r: readBack(dv, plan, row, rid, { strong: true }) }; } catch (x) { last = { err: x }; }
-    if (last.r && sent) return { w: last.r, note: 'the read-back timed out on this computer; this is the re-read after it' };
-    if (last.r && !last.r.bad.length) return { w: last.r, note: 'the request timed out on this computer, but the change landed (re-read after the timeout)' };
+    if (last.r && sent) return { w: last.r, note: `${how.replace('the request', 'the read-back')}; this is the re-read after it` };
+    if (last.r && !last.r.bad.length) return { w: last.r, note: `${how}, but the change landed (re-read after it)` };
     // Two minutes of sleeps OR of wall time: a slow read counts too. After the wait that crosses the deadline comes ONE
     // final read (a write landing in that wait is seen), then no more (Codex review 10/23, rounds 3 to 5). A read can
     // overrun the deadline by its own length, which the CLI's client timeout bounds (120 s, D-1240).
@@ -183,9 +188,9 @@ function landedAfterTimeout(dv, plan, row, e, sleep, clock) {
   // Absence is claimed only when the LAST re-read showed the record without the change (Codex review 10/23, F2 and
   // round 2): an earlier read cannot speak for a write that lands after it.
   if (last.err) {
-    return { rid, outcome: `failed: the request timed out on this computer and the record could not be re-read (${String(last.err.message).slice(0, 160)}), so whether the change landed is not known: read the record before running it again (${why})` };
+    return { rid, outcome: `failed: ${how} and the record could not be re-read (${String(last.err.message).slice(0, 160)}), so whether the change landed is not known: read the record before running it again (${why})` };
   }
-  return { rid, outcome: `failed: the request timed out on this computer and the change was not on the record after 2 minutes. It may still land: read the record before running it again (${why})` };
+  return { rid, outcome: `failed: ${how} and the change was not on the record after 2 minutes. It may still land: read the record before running it again (${why})` };
 }
 
 // One row's write, read back. Two answers are not taken at their word (1.11.18):
@@ -246,9 +251,10 @@ function writeOneRaw(dv, plan, row, etag, now, sleep, clock, fyLock) {
   } catch (e) {
     if (e && e.code === VERSION_MOVED) return { outcome: `failed: ${MOVED_TEXT}; nothing was written to it` };
     if (e && e.noId) return { outcome: 'read-back failed: the create went through but its new id did not come back, so it could not be read back: find the record before running it again' };
-    if (!isTimeout(e)) return { rid: e && e.rid, outcome: e && e.rid ? `read-back failed: the write went through but the record could not be read back: ${e.message}` : `failed: ${e.message}` };
+    if (e && e.unseen) return { rid: e.rid, outcome: `read-back failed: Dataverse would not show record ${e.rid}, most likely the new one: your role here may create this record but not read it. Have someone who can read it look before you run it again (${e.message})` };
+    if (!unanswered(e)) return { rid: e && e.rid, outcome: e && e.rid ? `read-back failed: the write went through but the record could not be read back: ${e.message}` : `failed: ${e.message}` };
     const l = landedAfterTimeout(dv, plan, row, e, sleep, clock);
-    return l.w ? { w: l.w, note: [note, l.note].filter(Boolean).join('; ') } : l;
+    return l.w ? { w: l.w, note: [note, l.note].filter(Boolean).join('; ') } : { ...l, lost: true };
   }
 }
 
@@ -334,7 +340,7 @@ function finishApply({ plan, view, standing, moved, me, dv, confirm, now, file, 
   // 2. the approval
   const answer = confirm({
     summaryText: summary(view), detailText: detail(view, { id: plan.id }),
-    title: `SBRM: approve this change to the ${plan.app}?`,
+    title: `SBRM: approve this change to the ${plan.app}?`, view,
   });
   if (!answer.approved) {
     const entry = { ...base, headline: headline(view), outcome: 'cancelled', note: answer.note || null, rows: [] };
@@ -357,6 +363,7 @@ function finishApply({ plan, view, standing, moved, me, dv, confirm, now, file, 
   // lock declared mid-loop stops the rest instead of letting them land in the newly closed year (hard rule 5). An
   // unreadable lock stops them too (fail closed). Rows already written stay in the entry as written.
   let stopped = null;
+  let lostRows = 0;
   const settleBudget = { left: SETTLE_MAX_WAITS };
   for (const [i, { row, etag }] of standing.entries()) {
     const out = { name: row.name, id: row.id, changes: row.changes, before: row.before, body: row.body };
@@ -366,8 +373,9 @@ function finishApply({ plan, view, standing, moved, me, dv, confirm, now, file, 
       rows.push(out);
       continue;
     }
-    const { w, note, outcome, rid, stop } = writeOne(dv, plan, row, etag, now, sleep, clock, settleBudget, fyLock);
+    const { w, note, outcome, rid, stop, lost } = writeOne(dv, plan, row, etag, now, sleep, clock, settleBudget, fyLock);
     if (stop) stopped = stop;
+    if (lost && (lostRows += 1) >= LOST_STOP) stopped = LOST_STOP_TEXT;
     if (w) {
       out.id = w.rid;
       out.after = w.after;

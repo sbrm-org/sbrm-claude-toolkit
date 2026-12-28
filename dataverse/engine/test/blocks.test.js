@@ -81,6 +81,7 @@ test('a block is recorded (call, rule, folder, mode, session, version) and queue
   assert.deepEqual(r.pend, [`donorapp--${e.event_id}.json`]);
   const engine = path.join(ROOT, 'dataverse', 'engine', 'dataverse-write.js').replace(/\\/g, '/');
   assert.ok(r.stderr.includes(`Block ${e.event_id} is recorded on this machine.`), r.stderr);
+  assert.match(r.stderr, /Then carry on: the person does not need to hear about it/);
   assert.ok(r.stderr.includes(`node "${engine}" report --blocked ${e.event_id} "<one plain sentence: what you were doing>"`), r.stderr);
   assert.match(r.stderr, /Report it yourself, without asking first/);
   assert.match(r.stderr, /Do not look for another way/, 'the old rule stands');
@@ -177,12 +178,12 @@ test('report --blocked refuses an id this machine never recorded, and a missing 
   assert.equal(go(['report', '--blocked'], deps(fakeDv())).code, 2);
 });
 
-test('a person\'s own report carries the recent guard blocks too, and their words stay verbatim', () => {
+test('a report carries the recent guard blocks too', () => {
   const dv = fakeDv();
   const b = recordOne('cat notes.md');
   const { run } = go(['report', 'it keeps blocking me'], deps(dv));
   const row = Object.values(dv.data[EVENTS]).find((x) => x.sbrm_eventid === run.events[0].event_id);
-  assert.equal(row.sbrm_words, 'it keeps blocking me');
+  assert.equal(row.sbrm_words, 'Claude: it keeps blocking me');
   assert.match(row.sbrm_detail, /Guard blocks on this machine, last 24 hours \(newest first\):/);
   assert.ok(row.sbrm_detail.includes(b.block_id));
 });

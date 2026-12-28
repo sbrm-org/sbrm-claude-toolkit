@@ -512,3 +512,50 @@ test('an app change that landed with a note prints the note (a duplicate rule st
   assert.equal(cli.appRowLine({ name: 'A rule', outcome: 'written' }), '  OK  A rule');
   assert.equal(cli.appRowLine({ name: 'A rule', outcome: 'failed: x' }), '  !!  A rule  failed: x');
 });
+
+test('one key written twice in the same place is found in the text, before JSON.parse drops the first (#LgcJqM9G9wwvf4qr)', () => {
+  const { repeatedKeys, readJobText } = require('../lib/jsonkeys');
+  // the same word in two places, inside a text value, or as a value is not a repeat
+  assert.deepEqual(repeatedKeys('{"a":{"x":1},"b":{"x":1},"c":"x","d":["x","x","{\\"x\\":1,\\"x\\":2}"],"e":{}}'), []);
+  assert.deepEqual(repeatedKeys('{"a":{"x":1,"\\u0078":2}}'), ['a / x']);
+  assert.deepEqual(repeatedKeys('[{"k":1},{"k":1,"k":2}]'), ['k']);
+  assert.deepEqual(repeatedKeys('{"a":[{"b":{}}],"c":{"d":[1,2],"d":3}}'), ['c / d']);
+  assert.throws(() => readJobText('{"definition":{"actions":{"A":1,"A":2}}}'), /definition \/ actions \/ A" is written twice/);
+  assert.deepEqual(readJobText('\ufeff{"kind":"rows"}'), { kind: 'rows' });
+});
+
+test('a job file with one key written twice is refused at plan', async () => {
+  const f = path.join(HOME, 'twice.json');
+  fs.writeFileSync(f, '{"contract":"sbrm-dv-job/1","kind":"rows","kind":"rows"}');
+  const r = await go(['plan', f], deps(fakeDv()));
+  assert.notEqual(r.code, 0);
+  assert.match(r.run.output.join("\n"), /"kind" is written twice/);
+});
+
+test('a request that ends with no answer is marked lost; a program that could not start is not', () => {
+  const { request, unanswered, DataverseError: E } = require('../lib/cli');
+  const failing = (binary) => { try { request({ binary }, 'https://example.org', 'contacts'); } catch (e) { return e; } return null; };
+  assert.equal(unanswered(failing(process.execPath)), true, 'node cannot run "api": exit 1, nothing on stdout');
+  assert.equal(unanswered(failing(path.join(HOME, 'no-such-program'))), false);
+  assert.equal(unanswered(new E('refused', { code: '0x80040220' })), false);
+  assert.equal(unanswered(new E('non-JSON response: TaskCanceled')), true);
+});
+
+test('an answer that is not JSON is marked lost, and a value equal to its key is no repeat', () => {
+  const { request, unanswered } = require('../lib/cli');
+  const { repeatedKeys } = require('../lib/jsonkeys');
+  // `node api request ...` runs this file: a program that answers in words and exits 0
+  const dir = fs.mkdtempSync(path.join(HOME, 'words-'));
+  fs.writeFileSync(path.join(dir, 'api'), "console.log('the service said something else');\n");
+  const was = process.cwd();
+  process.chdir(dir);
+  try {
+    assert.throws(() => request({ binary: process.execPath }, 'https://example.org', 'contacts'), (e) => unanswered(e) && /non-JSON/.test(e.message));
+  } finally { process.chdir(was); }
+  assert.deepEqual(repeatedKeys('{"a":"a","b":"a"}'), []);
+});
+
+test('a job file with a byte-order mark, as Windows editors save it, still parses', () => {
+  const { readJobText } = require('../lib/jsonkeys');
+  assert.deepEqual(readJobText(`${String.fromCharCode(0xfeff)}{"kind":"rows"}`), { kind: 'rows' });
+});

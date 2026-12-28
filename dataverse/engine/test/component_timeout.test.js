@@ -88,7 +88,7 @@ test('update: nothing saved = failed, may still land, never published, never re-
   assert.equal(dv.calls.filter((c) => c.method === 'PATCH').length, 0);
   assert.equal(sleeps.filter((s) => s === 10000).length, 12, 'two minutes of 10 s waits, then the final read');
   assert.equal(row.after, null, 'an unknown after-state is not logged as the before-state');
-  await assert.rejects(C.planComponentRevert(dv, { ...res.entry, env: 'donorapp', plan_id: 'p1', person: { fullname: 'T' } }, ctx), /did not land/);
+  await assert.rejects(C.planComponentRevert(dv, { ...res.entry, env: 'donorapp', plan_id: 'p1', person: { fullname: 'T' } }, ctx), /not known whether that change landed/);
 });
 
 test('update: the re-reads fail = not known', async () => {
@@ -186,4 +186,44 @@ test('any other error is still reported as it was (no re-read)', async () => {
   assert.match(row.outcome, /^failed: Principal user is missing/);
   assert.equal(sleeps.length, 0);
   dv.update = real;
+});
+
+// ---- 1.11.61 review round 5 ----
+test('create: a same-named part that does not hold what was sent is not taken as ours, or published', async () => {
+  const dv = dvAs();
+  const raw = { ...base, mode: 'create', solution: 'SBRMAdHocChanges', component: { set: 'savedqueries', name: 'Recent Donors' }, definition: { returnedtypecode: 'contact', querytype: 0, fetchxml: FETCH, layoutxml: LAYOUT }, intent: { verb: 'create', component: 'view', name: 'Recent Donors' } };
+  const p = await C.planComponent(dv, valid(raw), ctx);
+  const create = dv.create;
+  dv.create = (set, body, o) => { if (set === 'savedqueries') { create.call(dv, set, { ...body, layoutxml: SWAPPED }, o); throw new (require('../lib/cli').DataverseError)('connection reset', { lost: true }); } return create.call(dv, set, body, o); };
+  const { row } = await applied(p, dv);
+  assert.match(row.outcome, /^failed: no answer came back .*does not hold what this apply sent/);
+  assert.equal(publishes(dv), 0);
+});
+
+test('a publish with no answer is not known, never "NOT published"', async () => {
+  const dv = dvAs();
+  const p = await C.planComponent(dv, viewJob(dv), ctx);
+  dv.publish = () => { throw new (require('../lib/cli').DataverseError)('connection reset', { lost: true }); };
+  const { row } = await applied(p, dv);
+  assert.match(row.outcome, /publish not confirmed/);
+  assert.ok(row.notes.some((x) => /saved; no answer came back for the publish, so it is NOT KNOWN whether it is published/.test(x)), row.notes.join(' | '));
+});
+
+test('undo of a change that may still land says it is not known, never that it did not land', async () => {
+  const dv = dvAs();
+  const p = await C.planComponent(dv, viewJob(dv), ctx);
+  dv.timeoutOnWrite = 'before';
+  const { res } = await applied(p, dv);
+  await assert.rejects(C.planComponentRevert(dv, res.entry, ctx), (e) => /not known whether that change landed/.test(e.message) && !/did not land/.test(e.message));
+});
+
+test('a create whose new part this person may not read is a read-back failure that names it, never "failed"', async () => {
+  const dv = dvAs();
+  const raw = { ...base, mode: 'create', solution: 'SBRMAdHocChanges', component: { set: 'savedqueries', name: 'Recent Donors' }, definition: { returnedtypecode: 'contact', querytype: 0, fetchxml: FETCH, layoutxml: LAYOUT }, intent: { verb: 'create', component: 'view', name: 'Recent Donors' } };
+  const p = await C.planComponent(dv, valid(raw), ctx);
+  const id = 'abcdef01-0000-4000-8000-000000000001';
+  dv.create = () => { throw new (require('../lib/cli').DataverseError)(`Principal does not have ReadAccess right(s) for record with id ${id} of entity savedquery`, { code: '0x80040220' }); };
+  const { row } = await applied(p, dv);
+  assert.match(row.outcome, /^read-back failed/);
+  assert.equal(row.id, id);
 });
