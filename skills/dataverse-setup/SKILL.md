@@ -149,10 +149,9 @@ Known starting points on 10/6/26, so you recognise them:
 
 ## If something goes wrong
 
-Run `doctor`; it records every failing run for Dylan's review on its own. If the person is stuck,
-`report "<their words, exactly>"` sends their description with the details attached, and prints a
-number (like D-1003) they can mention to Dylan on Teams. Nothing here can notify him; a message from
-them is still how he hears about it today.
+Run `doctor`; it records every failing run for Dylan's review on its own. For anything else that looks like a toolkit
+problem, file `report "<what you were doing and what happened>"` yourself: never ask the person to describe it (Dylan,
+12/28/26). Nothing here can notify him; if they need it today, they message him.
 
 ## Never
 

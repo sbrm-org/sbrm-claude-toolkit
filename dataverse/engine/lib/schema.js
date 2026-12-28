@@ -26,7 +26,7 @@ const { GUID } = require('./contract');
 const { resolveAccess } = require('./access');
 const { ApplyRefused } = require('./apply');
 const { planTooOld, STALE_TEXT, spendPlanFile } = require('./store');
-const { DataverseError, isTimeout } = require('./cli');
+const { DataverseError, unanswered, lostText } = require('./cli');
 const { atLeast } = require('./levels');
 const severity = require('./severity');
 const { unprovenPhrase, parseEntry } = require('./proven');
@@ -746,8 +746,8 @@ function readRelFull(dv, schema) {
 
 // Forms and views of a table with UNPUBLISHED edits: PublishXml on a table publishes every pending
 // customization on it, someone else's included (10/7 blind review). RetrieveUnpublishedMultiple answers
-// every form/view in its draft state (read live 10/7 in Donor App Dev), so a draft is one whose XML differs
-// from the published copy, or that has no published copy. null = could not be read.
+// every form/view in its draft state (read live 10/7 in Donor App Dev), so a draft is one whose XML, name
+// or description (1.11.61) differs from the published copy, or that has no published copy. null = could not be read.
 function readDrafts(dv, t) {
   const kinds = [
     { set: 'systemforms', id: 'formid', by: 'objecttypecode', xml: ['formxml'] },
@@ -756,12 +756,12 @@ function readDrafts(dv, t) {
   try {
     const names = [];
     for (const k of kinds) {
-      const tail = `?$filter=${enc(`${k.by} eq '${q(t)}'`)}&$select=${[k.id, 'name', ...k.xml].join(',')}`;
+      const tail = `?$filter=${enc(`${k.by} eq '${q(t)}'`)}&$select=${[k.id, 'name', 'description', ...k.xml].join(',')}`;
       const draft = dv.get(`${k.set}/Microsoft.Dynamics.CRM.RetrieveUnpublishedMultiple()${tail}`).value || [];
       const live = new Map((dv.get(`${k.set}${tail}`).value || []).map((r) => [r[k.id], r]));
       for (const d of draft) {
         const p = live.get(d[k.id]);
-        if (!p || k.xml.some((x) => (d[x] || '') !== (p[x] || ''))) names.push(`${k.set === 'systemforms' ? 'form' : 'view'} ${d.name}`);
+        if (!p || ['name', 'description', ...k.xml].some((x) => (d[x] || '') !== (p[x] || ''))) names.push(`${k.set === 'systemforms' ? 'form' : 'view'} ${d.name}`);
       }
     }
     return names.sort();
@@ -2178,29 +2178,34 @@ function strongDv(dv) {
   return o;
 }
 
+// 'ready', 'absent' (the last look was answered "does not exist") or 'unread' (the last look could not read).
 async function waitForTable(dv, t, sleep) {
   const sdv = strongDv(dv);
   for (let waited = 0; ; waited += PROVISION_POLL_MS) {
+    let last;
     try {
       sdv.get(`EntityDefinitions(LogicalName='${q(t)}')?$select=LogicalName`);
-      return true;
-    } catch { /* not ready yet */ }
-    if (waited >= PROVISION_CEILING_MS) return false;
+      return 'ready';
+    } catch (e) { last = isNotFound(e) ? 'absent' : 'unread'; }
+    if (waited >= PROVISION_CEILING_MS) return last;
     await sleep(PROVISION_POLL_MS);
   }
 }
 
-// After a client-side timeout: has the request landed? Re-read (strong) every 10 s for up to 2 minutes.
+// After a client-side timeout: has the request landed? Re-read (strong) every 10 s for up to 2 minutes. 'landed', 'absent',
+// or 'unread' when the last look could not read (never called absence: 1.11.61 review round 5).
 async function landedAfterTimeout(dv, plan, s, sleep) {
   const sdv = strongDv(dv);
   for (let waited = 0; ; waited += PROVISION_POLL_MS) {
     let r;
-    try { r = checkStep(sdv, plan, s); } catch { r = { ok: false }; }
-    if (r.ok) return true;
-    if (waited >= TIMEOUT_RECHECK_MS) return false;
+    try { r = checkStep(sdv, plan, s); } catch { r = { ok: false, unread: true }; }
+    if (r.ok) return 'landed';
+    if (waited >= TIMEOUT_RECHECK_MS) return r.unread || /^could not confirm/.test(String(r.why)) ? 'unread' : 'absent';
     await sleep(PROVISION_POLL_MS);
   }
 }
+
+const UNSEEN = 'it could not be read again, so it is NOT KNOWN whether it landed';
 
 // The not-ready answer, and how often a step on a table this apply created is tried again (10 s apart, about a minute).
 const UNREADY = /An unexpected error occurred/i;
@@ -2254,13 +2259,14 @@ async function runStep(dv, plan, s, sleep) {
     } catch (e) {
       // a live finding 10/7: the CLI gives up at 100 s while Dataverse finishes the create. A timeout is
       // "unknown", not "failed": look for the table before calling it either.
-      if (!isTimeout(e)) throw e;
-      if (!(await waitForTable(dv, s.logical.table, sleep))) {
-        throw new Error(`the create timed out on this computer and the table has not appeared in 5 minutes. It may still land: make a new plan before trying again (a new plan lists only what is missing). (${String(e.message).slice(0, 160)})`);
+      if (!unanswered(e)) throw e;
+      const seen = await waitForTable(dv, s.logical.table, sleep);
+      if (seen !== 'ready') {
+        throw new Error(`${lostText(e)} and ${seen === 'unread' ? UNSEEN : 'the table has not appeared in 5 minutes. It may still land'}: make a new plan before trying again (a new plan lists only what is missing). (${String(e.message).slice(0, 160)})`);
       }
-      return { note: 'the create timed out on this computer, but the table landed' };
+      return { note: `${lostText(e)}, but the table landed` };
     }
-    if (!(await waitForTable(dv, s.logical.table, sleep))) {
+    if ((await waitForTable(dv, s.logical.table, sleep)) !== 'ready') {
       throw new Error('the table was created but was not ready for columns after 5 minutes. Plan and approve the same job again in a few minutes (a new plan lists only what is missing).');
     }
     return { note };
@@ -2272,7 +2278,7 @@ async function runStep(dv, plan, s, sleep) {
     // unexpected error occurred." (live 10/23/26, plan 20261023-163957-2ef0f3aa: its first column). Only on such a
     // table and only that error: wait, re-read, and send again ONLY when the re-read confirms it is absent (review
     // 1.11.23: a re-read that fails, or finds it there but different, is not absence, so it is never sent twice).
-    if (!isTimeout(e) && createdHere(plan, s) && UNREADY.test(String(e && e.message))) {
+    if (!unanswered(e) && createdHere(plan, s) && UNREADY.test(String(e && e.message))) {
       const gone = 'Dataverse was not ready for it yet; it landed on a retry (it had gone through)';
       for (let i = 0; i < UNREADY_RETRIES; i += 1) {
         await sleep(PROVISION_POLL_MS);
@@ -2285,9 +2291,10 @@ async function runStep(dv, plan, s, sleep) {
           dv.metadata(s.method, s.path, s.body, s.headers);
           return { note: `Dataverse was not ready for it yet; it landed on a retry (${i + 1} of ${UNREADY_RETRIES})` };
         } catch (e2) {
-          if (isTimeout(e2)) {
-            if (await landedAfterTimeout(dv, plan, s, sleep)) return { note: 'Dataverse was not ready for it yet; the retry timed out on this computer, but it landed' };
-            throw new Error(`a retry timed out on this computer and has not shown up in 2 minutes. It may still land: make a new plan before trying again (a new plan lists only what is missing). (${String(e2.message).slice(0, 160)})`);
+          if (unanswered(e2)) {
+            const seen = await landedAfterTimeout(dv, plan, s, sleep);
+            if (seen === 'landed') return { note: `Dataverse was not ready for it yet; on the retry ${lostText(e2)}, but it landed` };
+            throw new Error(`on a retry ${lostText(e2)} and ${seen === 'unread' ? UNSEEN : 'it has not shown up in 2 minutes. It may still land'}: make a new plan before trying again (a new plan lists only what is missing). (${String(e2.message).slice(0, 160)})`);
           }
           if (!UNREADY.test(String(e2 && e2.message))) throw e2;
         }
@@ -2302,9 +2309,10 @@ async function runStep(dv, plan, s, sleep) {
       throw e;
     }
     // A delete or a slow create that times out is "unknown", not "failed": re-read before calling it.
-    if (!isTimeout(e)) throw e;
-    if (await landedAfterTimeout(dv, plan, s, sleep)) return { note: 'the request timed out on this computer, but it landed' };
-    throw new Error(`the request timed out on this computer and has not shown up in 2 minutes. It may still land: make a new plan before trying again (a new plan lists only what is missing). (${String(e.message).slice(0, 160)})`);
+    if (!unanswered(e)) throw e;
+    const seen = await landedAfterTimeout(dv, plan, s, sleep);
+    if (seen === 'landed') return { note: `${lostText(e)}, but it landed` };
+    throw new Error(`${lostText(e)} and ${seen === 'unread' ? UNSEEN : 'it has not shown up in 2 minutes. It may still land'}: make a new plan before trying again (a new plan lists only what is missing). (${String(e.message).slice(0, 160)})`);
   }
   return {};
 }
@@ -2527,7 +2535,7 @@ async function applySchema(plan, deps, { id, file, fs }) {
     steps: plan.steps.map((s, i) => (facts.has(s) ? { ...s, line: facts.get(s).line, display: facts.get(s).name }
       : { ...s, line: rendered[i].line, changes: rendered[i].changes !== undefined ? rendered[i].changes : s.changes })),
   };
-  const answer = confirm({ summaryText: schemaSummary(view), detailText: schemaDetail(view, { id }), title: `SBRM: approve this app change in the ${plan.app}?` });
+  const answer = confirm({ summaryText: schemaSummary(view), detailText: schemaDetail(view, { id }), title: `SBRM: approve this app change in the ${plan.app}?`, view: { ...view, admin_only: need.level !== 'develop' } });
   const base = entryBase(plan, { time: now.toISOString(), id, me });
   if (!answer.approved) return { entry: { ...base, outcome: 'cancelled', note: answer.note || null, rows: [] }, outcome: 'cancelled', person: me, dv };
   // After the approval, the option steps are re-read and re-ruled before anything is sent (review 11/30 F1: the
@@ -2581,7 +2589,7 @@ async function applySchema(plan, deps, { id, file, fs }) {
         dv.publish({ entities: pub.entities, optionsets: pub.optionsets });
         publish = { ...pub, outcome: 'published' };
       } catch (e) {
-        publish = { ...pub, outcome: capText(`failed: ${e.message}`, OUTCOME_MAX) };
+        publish = { ...pub, outcome: capText(unanswered(e) ? `NOT KNOWN whether it was published: ${lostText(e)} (${e.message}). Look in the app; if the change does not show, publish in the maker portal` : `failed: ${e.message}`, OUTCOME_MAX) };
       }
     }
   }
@@ -2795,8 +2803,9 @@ async function planSchemaRevert(dv, entry, { envs, access, warnRows, env = null 
     if (s.object === 'option') { if (s.logical.global) optionsets.add(s.logical.target.global); else touched.add(s.logical.target.table); }
   }
   const counts = Object.fromEntries(KINDS.map((k) => [k, steps.filter((s) => s.object === SINGULAR[k]).length]));
-  // No "not tried in dev" line on an undo: it puts back a state the app already ran on.
-  const sev = severity.assess({ count: steps.length, noun: 'objects', lasting: [], irreversible: [], unproven: null }, { warnRows: warnRows || severity.DEFAULT_WARN_ROWS });
+  // No "not tried in dev" line on an undo: it puts back a state the app already ran on. Someone's unpublished edits on its tables are
+  // named here as in a forward plan, or the apply, which looks for them, would call the undo more serious every time (1.11.61).
+  const sev = severity.assess({ count: steps.length, noun: 'objects', lasting: [], irreversible: draftLines(dv, [...touched].sort()), unproven: null }, { warnRows: warnRows || severity.DEFAULT_WARN_ROWS });
   return {
     contract: CONTRACT, kind: 'schema', env: entry.env, host: envInfo.host, app: envInfo.name, mode: 'schema',
     source: `revert ${entry.plan_id}`, reason: `Undo plan ${entry.plan_id} (its Dataverse Write Log entry).`,
@@ -2816,5 +2825,5 @@ module.exports = {
   schemaHeadline, label, logical, textCol, memo, wholeNumber, decimal, money, yesNo, autonumber, alternateKey, dateOnly, dateTime,
   choice, multiChoice, globalChoice, optionValues, table, lookup, lookupRelName, manyToMany, columnBody, canonical, putBody,
   ORDER, OPTION_BASE, TOOLKIT_TABLES, PROVISION_POLL_MS, PROVISION_CEILING_MS, READBACK_RETRY_MS, OUTCOME_MAX, NOTE_MAX, entryProbe, attrTypeName, isNotFound, RUN_LIMIT_MS, renderInto, stepRuleProblems,
-  MANAGED_OPTION_ADDS, managedAddAllowed,
+  MANAGED_OPTION_ADDS, managedAddAllowed, readLabelDrafts,
 };

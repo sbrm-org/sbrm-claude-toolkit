@@ -216,7 +216,17 @@ function fakeDv({ email = 'dgross@example.org', dupHits = [], userId = IDS.me, i
     data,
     touch(set, id, patch) { Object.assign(data[set][id], patch); bump(set, id); },
     logFails: false,
-    create(set, body) {
+    // `noRead` (a set of table sets): the person may create there but not read. As Dataverse does (R-1576, R-1646, 12/2026):
+    // the row LANDS, and the answer that would show it is a refusal naming the row's own id. `quiet` asks for no answer.
+    noRead: new Set(),
+    create(set, body, { quiet = false } = {}) {
+      const made = dv.make(set, body);
+      if (quiet) return {};
+      if (!dv.noRead.has(set)) return made;
+      const id = Object.keys(data[set]).at(-1);
+      throw new DataverseError(`user with id ${userId} does not have ReadAccess right(s) for record with id ${id} of entity Example. Consider assigning a role.`, { code: '0x80040220' });
+    },
+    make(set, body) {
       calls.push({ method: 'POST', path: set, body });
       if (set === 'sbrm_dataversewritelogs') {
         if (dv.logFails) throw new DataverseError('Principal user is missing prvCreatesbrm_dataversewritelog privilege');

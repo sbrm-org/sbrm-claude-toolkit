@@ -15,7 +15,7 @@ const fs = require('fs');
 const path = require('path');
 const crypto = require('crypto');
 const store = require('./store');
-const { DataverseError } = require('./cli');
+const { DataverseError, notKnown } = require('./cli');
 const { sendable, clean } = require('./sendable');
 
 const LOG_SET = 'sbrm_dataversewritelogs';
@@ -42,7 +42,9 @@ function unverified(entry) {
   const count = (re) => (entry.rows || []).filter((r) => re.test(r.outcome || '')).length;
   const unread = count(/^read-back failed:/);
   const partWay = count(/^part-way:/); // a security role made without all its privileges (1.11.56, pool #LXP7ffX3mfc69gvv)
-  const said = [unread && `${unread} of them went through but could not be verified`, partWay && `${partWay} of them landed only part-way`].filter(Boolean);
+  const maybe = (entry.rows || []).filter((r) => notKnown(r.outcome)).length;
+  const said = [unread && `${unread} of them went through but could not be verified`, partWay && `${partWay} of them landed only part-way`,
+    maybe && `${maybe} of them got no answer and may have landed`].filter(Boolean);
   return said.length ? ` (${said.join('; ')})` : '';
 }
 
@@ -303,7 +305,7 @@ function isDuplicateKey(e) {
 // such a character out as an escape (`spelled`), so it loses nothing.
 function createRow(dv, row) {
   try {
-    dv.create(LOG_SET, sendable(row));
+    dv.create(LOG_SET, sendable(row), { quiet: true });
     return true;
   } catch (e) {
     if (isDuplicateKey(e)) return true;
@@ -352,7 +354,13 @@ function flushPending(dv, env) {
   return n;
 }
 
-function writeEntry(entry, dv) {
+// What approved the apply that is running, when it was not a prompt of its own: "window W-..." (1.11.61). Set and cleared
+// around one plan's apply (dataverse-write.js cmdApply), so it can never reach the next plan of the line.
+let approvedBy = null;
+function setApproval(text) { approvedBy = text || null; }
+
+function writeEntry(given, dv) {
+  const entry = approvedBy && given.approval === 'prompt' ? { ...given, approval: approvedBy } : given;
   const text = entryText(entry);
   const local = fileFor(store.dir('log'), entry.person.email);
   if (!appendVerified(local, text)) throw new Error(`the local log did not read back: ${local}`);
@@ -392,4 +400,4 @@ function readEntries(file) {
   return out;
 }
 
-module.exports = { fullEntryAt, tooLargeToUndo, unverified, fitForRow, fitRows, rowsFor, ENTRY_MAX, MAX_PARTS, sha256, writeEntry, entryText, entryKey, rowFor, readEntries, flushPending, fileFor, LOG_SET, LOG_ID };
+module.exports = { fullEntryAt, tooLargeToUndo, unverified, fitForRow, fitRows, rowsFor, ENTRY_MAX, MAX_PARTS, sha256, setApproval, writeEntry, entryText, entryKey, rowFor, readEntries, flushPending, fileFor, LOG_SET, LOG_ID };

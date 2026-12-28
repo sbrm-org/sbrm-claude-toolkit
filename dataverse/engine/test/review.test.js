@@ -292,3 +292,58 @@ test('a Write Log part row is not counted as a write', () => {
   const alex = summarize(w).people.find((p) => p.email === 'arivera@example.org');
   assert.deepEqual([alex.writes, alex.rows], [2, 41]);
 });
+
+// Pool #L2jg9f3Q96QRFmW8 (12/28/26): a Mac's network name changes with the network, and each name read as another machine.
+test('toolkit: one computer under many names is one line, graded on its latest check-in', () => {
+  const names = ['Alexs-MacBook-Pro.local', 'Mac.lan', 'Mac.localdomain', 'mac', 'alexs-mbp.home', 'Mac-2.lan'];
+  const same = { install_path: '/Users/alex/.claude/plugins/cache/x/1.11.9', last_updated: '2026-10-13T15:00:00.123Z' };
+  const rows = names.map((m, i) => ({ ...ci('arivera@example.org', 'Alex Rivera', `2026-10-1${3 + (i > 2 ? 1 : 0)}T0${i + 1}:00:00`, m, '1.11.8', '1.11.8', '1.11.9', 'stale'), ...same }));
+  // after the update the record's time is new; the name already seen carries the link, and the id does from now on
+  rows.push({ ...ci('arivera@example.org', 'Alex Rivera', '2026-10-14T07:30:00', 'Mac-2.lan', '1.11.9', '1.11.9', '1.11.9', 'current'), install_path: '/Users/alex/new', last_updated: 'later', computer: 'c1' });
+  rows.push({ ...ci('arivera@example.org', 'Alex Rivera', '2026-10-14T08:00:00', 'Mac-3.lan', '1.11.9', '1.11.9', '1.11.9', 'current'), install_path: '/Users/alex/again', last_updated: 'even later', computer: 'c1' });
+  const out = render(summarize(toolkitWeek(rows)));
+  assert.match(out, /Alex Rivera +current 1\.11\.9 +Mac-3\.lan \(7 names\), checked/);
+  assert.ok(!/stale|not pulling|Mac\.lan/.test(out), out);
+});
+
+test('toolkit: two computers stay two, with the same install path, or with no install record at all', () => {
+  const a = ci('dgross@example.org', 'Dylan Gross', '2026-10-14T08:00:00', 'DESKTOP', '1.11.8', '1.11.9', '1.11.9', 'restart-needed');
+  const b = ci('dgross@example.org', 'Dylan Gross', '2026-10-14T08:10:00', 'LAPTOP', '1.11.9', '1.11.9', '1.11.9', 'current');
+  const path_ = { install_path: 'C:\\Users\\d\\x' };
+  for (const [x, y] of [[{ ...path_, last_updated: 't1' }, { ...path_, last_updated: 't2' }], [path_, path_], [{ last_updated: 't1' }, { last_updated: 't1' }],
+    [{ install_path: '(none)', last_updated: '(none)' }, { install_path: '(none)', last_updated: '(none)' }], [{ computer: 'c1' }, { computer: 'c2' }]]) {
+    assert.match(render(summarize(toolkitWeek([{ ...a, ...x }, { ...b, ...y }]))), /DESKTOP: restart needed[^\n]*LAPTOP: current/, JSON.stringify([x, y]));
+  }
+});
+
+test('parseCheckin reads the install record and the computer id', () => {
+  const p = require('../lib/review').parseCheckin('running: 1.11.61\ncomputer: ab12\n\ninstall path: /Users/x\nscope: user\nlast updated: 2026-12-20T01:02:03.004Z');
+  assert.deepEqual([p.running, p.computer, p.install_path, p.last_updated], ['1.11.61', 'ab12', '/Users/x', '2026-12-20T01:02:03.004Z']);
+});
+
+test('toolkit: a computer already joined is known by every name it had, and an event under an older name counts for it', () => {
+  const row = (time, m, id, v = '1.11.9', s = 'current') => ({ ...ci('arivera@example.org', 'Alex Rivera', time, m, v, v, '1.11.9', s), ...(id ? { computer: id } : {}) });
+  // n1 and n2 are one computer by id; the last row carries the older name and no id
+  const one = render(summarize(toolkitWeek([row('2026-10-13T08:00:00', 'n1', 'c1'), row('2026-10-13T09:00:00', 'n2', 'c1'), row('2026-10-14T08:00:00', 'n1', null)])));
+  assert.match(one, /current 1\.11\.9 +n1 \(2 names\), checked/);
+  assert.ok(!/n2/.test(one), one);
+  // quiet for 7 days under its latest name, used under the older one: still listed
+  const kept = render(summarize(toolkitWeek([
+    row('2026-10-04T09:00:00', 'old-name', 'c1', '1.11.8', 'stale'), row('2026-10-05T09:00:00', 'new-name', 'c1', '1.11.8', 'stale'),
+    row('2026-10-13T16:00:00', 'other-mac', 'c2'),
+  ], { events: [ev('arivera@example.org', 'Alex Rivera', '2026-10-12T10:00:00', { machine: 'old-name' })] })));
+  assert.match(kept, /new-name \(2 names\)/);
+});
+
+// ---- 1.11.61 review round 5 ----
+test('toolkit: two ids are two computers whatever name they share; a missing name joins nothing', () => {
+  const { computers } = require('../lib/review');
+  const c = (machine, computer, time) => ({ machine, computer, time });
+  assert.equal(computers([c('mac', 'c1', '2026-12-01'), c('mac', 'c2', '2026-12-02')]).length, 2);
+  // an older check-in with no id joins one of them, never both together
+  assert.equal(computers([c('mac', 'c1', '2026-12-01'), c('mac', 'c2', '2026-12-02'), c('mac', null, '2026-11-01')]).length, 2);
+  assert.equal(computers([c('mac', null, '2026-11-01'), c('mac', 'c1', '2026-12-01'), c('mac', 'c2', '2026-12-02')]).length, 2);
+  assert.equal(computers([c(null, 'c1', '2026-12-01'), c(null, 'c2', '2026-12-02')]).length, 2);
+  assert.equal(computers([c('', null, '2026-12-01'), c(undefined, null, '2026-12-02')]).length, 2);
+  assert.equal(computers([c(null, null, '2026-12-01'), c(null, null, '2026-12-02')]).length, 2);
+});

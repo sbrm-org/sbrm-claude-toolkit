@@ -229,3 +229,17 @@ test('a plan file edited to make a solution under another publisher, or with a b
     assert.notDeepEqual(C.planShapeProblems(tampered), [], JSON.stringify(tampered.solution));
   }
 });
+
+test('a solution POST whose answer is lost but DID land is found and used; a refused one stops with its own reason', async () => {
+  const run = async (lands, err) => {
+    const dv = dvAs('admin');
+    const plan = await C.planComponent(dv, valid(job()), ctx());
+    const inner = dv.metadata;
+    dv.metadata = (method, p, ...rest) => { if (p !== 'solutions') return inner(method, p, ...rest); if (lands) inner(method, p, ...rest); throw err; };
+    return (await applied(plan, dv)).res;
+  };
+  const landed = await run(true, new DataverseError('POST failed (exit 1): connection reset', { lost: true }));
+  assert.equal(landed.outcome, 'applied', JSON.stringify(landed.rows[0]));
+  const refused = await run(false, new DataverseError('no privilege to make solutions', { code: '0x80040220' }));
+  assert.match(refused.rows[0].outcome, /no privilege to make solutions/);
+});

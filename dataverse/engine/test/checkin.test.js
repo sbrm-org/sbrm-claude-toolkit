@@ -281,3 +281,18 @@ test('11. nothing in a check throws: a broken installed file, a throwing fetch a
   assert.equal(r.state, 'unknown');
   assert.equal(checkins().at(-1).headline, 'Toolkit 1.11.8 running; install record missing');
 });
+
+test('a check-in carries one id for this computer, the same on every later check-in (pool #L2jg9f3Q96QRFmW8)', async () => {
+  freshStore();
+  const layout = plugins({ running: '1.11.8', installed: '1.11.8' });
+  const { o } = opts({ layout, o: { fetchMain: async () => ({ version: '1.11.8' }) } });
+  await checkin.runCheck(o);
+  await checkin.runCheck({ ...o, trigger: 'hourly', now: T0 + 61 * MIN, fetchMain: async () => ({ version: '1.11.9' }) });
+  const ids = checkins().map((e) => require('../lib/review').parseCheckin(e.detail).computer);
+  assert.equal(ids.length, 2);
+  assert.match(ids[0], /^[0-9a-f]{12}$/);
+  assert.equal(ids[0], ids[1]);
+  freshStore();
+  await checkin.runCheck(o);
+  assert.notEqual(require('../lib/review').parseCheckin(checkins()[0].detail).computer, ids[0], 'another computer gets its own');
+});

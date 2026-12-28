@@ -38,7 +38,8 @@ with a merge grant), develop for `schema` and `component`, admin for `setting`, 
 - Optional: `verify` (columns to read back; every written column is read back anyway), `amount_field`
   (+ `intent.amount_total`), per create row `dup_filter` (one OData filter; a match leaves the row out).
 - **Records are never deleted, only made inactive** (ruled 10/8): an `update` with `"statecode": 1` and the
-  table's inactive `"statuscode"` (read its status options first). The plan headline says "Mark N ...
+  table's inactive `"statuscode"` (read its status options first; the engine does not check that the two belong together,
+  and Dataverse refuses the row if they do not, so nothing wrong is written). The plan headline says "Mark N ...
   inactive"; undo makes them active again. A `delete` mode is refused at `check`.
 
 ## Merges: `kind: "merge"` (donor app accounts and contacts)
@@ -552,3 +553,9 @@ first (`read_query` on `duplicaterule` joined to `duplicaterulecondition` on `re
 table, column, view, form or flow stays until an admin deletes it), **Not tried in Donor App Dev first**
 (a change to something live in the Donor App without `proven_in`). Mention each in a few words before
 the apply; Claude Code's prompt shows them again. If the change grows between plan and apply, apply refuses.
+
+Inside an open Donor App Dev window (`window open`, a toolkit admin's one Yes, 2 hours, 1.11.61) an apply to Donor App Dev runs without a
+prompt only when the plan prints none of those lines except **Lasting**, takes no admin access, and the whole apply line stays within the
+large-change limit. Kinds: `rows` (create, update), `component` (create, update, a flow Off; never a flow that is on, except to turn it
+off) and `schema` without an admin step. Any other plan asks, and one that asks makes its whole line ask. The Write Log's approval then
+reads `window W-...` instead of `prompt`.

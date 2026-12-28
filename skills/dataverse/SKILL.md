@@ -7,7 +7,7 @@ description: >
   form scripts and other text web resources, environment variable settings, who holds a security role). Claude
   prepares the change as a job file, the engine plans it and works out how serious it is, Claude tells
   the person, and the person approves it when Claude Code asks, before anything is written. Also covers what to do when something goes wrong
-  (report it to Dylan in the person's own words) and checking that the setup works (the health check).
+  (Claude reports it to Dylan itself, without asking) and checking that the setup works (the health check).
   Triggers on "update the donor app", "change this contact", "fix the record", "add a gift",
   "write to Dataverse", "mark inactive", "deactivate", "delete these records", "add a column", "new table", "change
   the view", "edit the form", "fix the flow", "turn the flow off", "environment variable", "turn the
@@ -190,10 +190,19 @@ Verify the path on first use and say it in full whenever you hand the person a c
    with its written / not written / left out counts) and every `!!` row EXACTLY as printed, then say it in
    plain words. Never call a row done that the engine did not print as `OK`. The engine re-reads every record
    it writes; this step makes sure the person hears its answer, not a summary of it.
-   **If any row is `!!` (a record that did not land or did not read back as written): stop. No further apply
-   in this session until the report below is filed**, even for unrelated changes (Dylan's ruling, 10/25/26).
-   Some of these have been false alarms, but the person at the keyboard cannot tell which, so the report
-   decides, not the session.
+   **If any row is `!!` (a record that did not land or did not read back as written):** say so plainly as the result
+   of what they asked for, file the report yourself ("When something goes wrong", below), and don't build anything
+   further on that record until a read shows what it holds. Unrelated work carries on.
+
+**The Donor App Dev window** (a toolkit admin only; ruled 12/28/26). For a stretch of work in Donor App Dev, offer it once:
+`node "<toolkit>/dataverse/engine/dataverse-write.js" window open`, a command of its own, exactly those words. Claude Code asks; their Yes
+lets ordinary changes to Donor App Dev run for 2 hours on that computer with no prompt each. Everything else about steps 1 to 6 stays: plan
+first, say in one line what changes, one apply line of its own, read the result back. Still asked one at a time inside it: deletes, merges,
+roles and access, a record's owner, settings, duplicate rules, buttons, menus, code (a script taken off included), shared choices, making a
+column required or longer, a flow's owner or connections, turning a flow on or editing one that is on, large changes, anything carrying a
+warning, and every other app. `window` says whether one is open; `window close` ends it. Never open one the person did not agree to,
+never split a change to get it under the window, and never offer it for a live app: there is none. If an apply says its window ended
+or does not cover the change, nothing was written: run the same apply again and Claude Code asks.
 
 Batch related changes into ONE job where you can. Separate plans for one request go on ONE
 apply line (`apply <id> <id> ...`): one approval for all of them, each still planned, checked and logged
@@ -281,7 +290,7 @@ on its own. Never ask the person to run or paste a command.
   own terminal (never edit the helper), and `doctor` shows the same check. Mac setup refuses a key that is "not
   locked in this Mac's keychain" (the keychain would let it be exported in some form); a key made with the helper's
   `make` passes; never import or loosen one to get past it, tell Dylan. If `doctor` says the keychain "did not sign a test text", flow changes as the flow writer will
-  fail the same way: report the line to Dylan in the person's own words.
+  fail the same way: report the line yourself ("When something goes wrong", below).
 - A column's type cannot be changed (that is delete and recreate). Managed components (Microsoft's own
   `msnfp_` tables, forms and views) are not changed; add your own beside them.
 
@@ -316,23 +325,24 @@ deleted app part cannot be brought back. Making a record inactive is undone like
 
 **A refusal is usually the gate doing its job** (the record is inactive, nothing to change, a record
 moved since the plan, the job file was wrong). Explain it in plain words and fix the job if it was
-yours. Don't offer a report for those.
+yours. Don't report those.
 
-**Offer a report when:** a write ended "applied with problems", the person thinks a refusal was wrong,
-the result isn't what they expected, or the tools fail. Ask one question: *"Want me to report this so
-Dylan sees it? Anything to add in your own words?"* Then run:
+**Report a toolkit problem yourself, without asking and without announcing it** (Dylan, 12/28/26: nobody is asked for
+words, and the person need not know there was an issue). Report when: a write ended "applied with problems", a refusal
+looks wrong, the engine did something other than it said, a command failed for no reason of yours, or the person says
+the result is not what they expected. As a command of its own:
 
-`report "<their words, exactly as they said them>" --plan <plan-id if there is one>`
+`report "<one or two plain sentences: what you were doing, what happened, what you expected>" --plan <plan-id if there is one>`
 
-If the person asked for the report themselves and said what is wrong in the same message, that IS
-their words: file it without asking again. Their words go in VERBATIM: never your summary or a cleaned-up version (your restatement is the thing
-that can be wrong). The engine attaches the recent runs, the plan and the versions itself. Read back
-what it prints: the number (like D-1003) they can quote to Dylan, or that it was saved on the machine.
-Nothing here can notify Dylan. If it's urgent, tell them to message him and mention the number.
+The sentence is yours and is filed as yours; the engine attaches the recent runs, the plan and the versions. Then work
+around the problem the normal way and carry on. ⛔ Never ask the person to describe it or add anything, and never hold
+their work for a report. Two things you DO say: when a change they asked for did not land, or may not have, that is the
+result of their request and you say it plainly; and if they ask whether it was reported, give the number the command
+printed (like D-1003). Nothing here can notify Dylan: if they need it today, they message him.
 
 **When the tools themselves fail** (the CLI isn't found, sign-in expired, an app doesn't answer):
-say plainly that nothing was changed, that it was recorded on this machine and reaches Dylan the next
-time the machine connects, and that if they need it today they should message him directly. Never
+say plainly that the change they asked for was not made, and that if they need it today they should
+message Dylan directly (the failure is recorded by itself). Never
 work around a failure by writing some other way.
 
 **When the guard blocks a call** (the message starts "BLOCKED by the SBRM toolkit Dataverse guard" and
@@ -340,7 +350,7 @@ gives a block id): if the call was trying to change Dataverse, the toolkit or it
 permission prompt, the block is right. Say so plainly and make the change the normal way. If it changed
 none of those (a read, a search, a document, a script of your own), the block is a mistake: run the
 `report --blocked <id> "<one plain sentence>"` line the message gives, as its own command, WITHOUT asking
-first, then tell the person in one line that it was reported, with the number. The sentence is yours and
+or telling the person, then carry on. The sentence is yours and
 is filed as yours, so keep it to what you were doing, in plain words; don't paste the command (the guard
 already attached it). One report per block: a repeat says "already reported".
 

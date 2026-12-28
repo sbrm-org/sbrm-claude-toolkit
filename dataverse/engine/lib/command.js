@@ -23,7 +23,7 @@ const { resolveAccess } = require('./access');
 const { ApplyRefused } = require('./apply');
 const { planTooOld, STALE_TEXT, spendPlanFile } = require('./store');
 const { GUID } = require('./contract');
-const { isTimeout, DataverseError } = require('./cli');
+const { unanswered, lostText, notKnown, notKnownText, DataverseError } = require('./cli');
 const { atLeast } = require('./levels');
 const severity = require('./severity');
 
@@ -387,7 +387,7 @@ function applyHide(plan, dv, me, acc, { id, file, fs, confirm, now }) {
         const live = readRow(dv, s.row.id);
         const p = rowProblem(live, plan, s);
         if (p) throw new Error(`the row to hide changed: ${p}`);
-        try { dv.setCommandHidden(s.row.id, true, live['@odata.etag']); } catch (ef) { if (isTimeout(ef)) flipSent = true; throw ef; }
+        try { dv.setCommandHidden(s.row.id, true, live['@odata.etag']); } catch (ef) { if (unanswered(ef)) flipSent = true; throw ef; }
         flipSent = true;
       }
       landed = true;
@@ -402,25 +402,40 @@ function applyHide(plan, dv, me, acc, { id, file, fs, confirm, now }) {
       row.outcome = bad.length ? `read-back mismatch: ${bad.join('; ')}` : 'written';
     } catch (e) {
       // A create can commit and still lose its answer (a timeout; review F21): the row is looked for by what it is, and
-      // taken as this apply's only when exactly one is there now (the plan read none).
-      if (!row.id && s.action === 'create') {
+      // taken as this apply's only when exactly one is there now (the plan read none). One Dataverse REFUSED made no row, so
+      // a row there is someone else's (1.11.61 review round 5).
+      const lost = !landed && !idLost && unanswered(e);
+      let blind = false;
+      if (!row.id && s.action === 'create' && (lost || idLost)) {
         try {
           const found = overrides(dv, plan.table.name, s.button, s.where, plan.model_app.id);
           if (found.length === 1) row.id = low(found[0].appactionid);
-        } catch { /* left unknown */ }
+        } catch { blind = true; }
       }
       const made = row.id && s.action === 'create';
       const madeText = made ? ` (the new row ${row.id} was made${s.template.rules.length ? `, ${linked} of ${s.template.rules.length} rules linked` : ''}; revert shows the button again)` : '';
-      row.outcome = landed || idLost
-        ? `read-back failed: the write went through but could not be read back: ${e.message}${madeText}. Read it before doing anything else`
-        : `failed: ${e.message}${madeText}`;
       // Whatever the row reads now goes in the log, so revert can show it again: a row this apply made, or a flip that
-      // answered OK (its read-back failed) or timed out. A flip refused before it landed leaves no after, so revert never
+      // answered OK (its read-back failed) or got no answer. A flip refused before it landed leaves no after, so revert never
       // shows a row someone else hid.
+      let good = false; // the row holds everything this step asked for
       if (row.id && (made || flipSent)) {
-        try { const back = readRow(dv, row.id); row.after = { id: row.id, hidden: back.hidden === true, uniquename: back.uniquename || null, rules: (back.appaction_appactionrule_classicrules || []).map((r) => low(r.appactionruleid)).sort() }; } catch { row.after = { id: row.id, hidden: null, uniquename: null, rules: null }; }
+        try {
+          const back = readRow(dv, row.id);
+          const rules = (back.appaction_appactionrule_classicrules || []).map((r) => low(r.appactionruleid)).sort();
+          row.after = { id: row.id, hidden: back.hidden === true, uniquename: back.uniquename || null, rules };
+          good = back.hidden === true && !rowProblem(back, plan, s) && (s.action !== 'create' || JSON.stringify(rules) === JSON.stringify(s.template.rules));
+        } catch { blind = true; row.after = { id: row.id, hidden: null, uniquename: null, rules: null }; }
       }
-      stopped = stepText(s);
+      if (lost && good) {
+        row.outcome = 'written';
+        row.notes.push(`${lostText(e)}, but the button reads hidden (re-read after it).`);
+      } else {
+        row.outcome = landed || idLost
+          ? `read-back failed: the write went through but could not be read back: ${e.message}${madeText}. Read it before doing anything else`
+          : lost ? `failed: ${lostText(e)}${blind ? ' and the button row could not be read again, so it is NOT KNOWN whether the change landed' : row.after && row.after.hidden === true ? ' and the button is hidden only part-way' : ' and the button does not read hidden. It may still land'}${madeText}: look at the button before planning it again (${e.message})`
+            : `failed: ${e.message}${madeText}`;
+        stopped = stepText(s);
+      }
     }
     row.changes = [{ label: 'Command bar', old_text: `${stepText(s)}: shown`, new_text: row.outcome === 'written' ? 'hidden' : row.outcome }];
     if (row.outcome === 'written') row.notes.push('The row reads hidden. Open the app and look; no publish is needed, but a page that already had the list open can show the old bar for a few minutes.');
@@ -489,6 +504,13 @@ function applyShow(plan, dv, me, acc, { id, file, fs, confirm, now }) {
       row.outcome = back.hidden === false ? 'written' : 'read-back mismatch: the row still reads hidden';
     } catch (e) {
       row.outcome = sent ? `read-back failed: the write went through but could not be read back: ${e.message}. Read it before doing anything else` : `failed: ${e.message}`;
+      if (!sent && unanswered(e)) { // it may have landed: the row says (1.11.61 review round 5)
+        let back = null;
+        try { back = readRow(dv, s.row.id); } catch { /* not known */ }
+        if (back) row.after = { id: s.row.id, hidden: back.hidden === true, uniquename: back.uniquename || null };
+        if (back && back.hidden === false) { row.outcome = 'written'; row.notes.push(`${lostText(e)}, but the button shows again (re-read after it).`); }
+        else row.outcome = `failed: ${lostText(e)} and ${back ? 'the row still reads hidden. It may still land' : 'the row could not be read again, so it is NOT KNOWN whether the button shows'}: look at the button before trying again (${e.message})`;
+      }
     }
     row.changes = [{ label: 'Command bar', old_text: `${stepText(s)}: hidden`, new_text: row.outcome === 'written' ? 'shown' : row.outcome }];
   });
@@ -516,6 +538,8 @@ async function planCommandRevert(dv, entry, ctx) {
   const hidden = (entry.rows || []).filter((r) => obj(r) && obj(r.after) && GUID.test(String(r.after.id)) && r.after.hidden !== false && /^(written|read-back mismatch|read-back failed|failed)/.test(String(r.outcome)));
   const unread = (entry.rows || []).find((r) => obj(r) && !obj(r.after) && /^read-back failed/.test(String(r.outcome)));
   if (!hidden.length && unread) throw new PlanRefused([`that change went through but could not be read back, so the log does not say which button row it made and nothing is undone from it (${unread.outcome}).`], 'nothing_to_undo');
+  const unsure = (entry.rows || []).find((r) => obj(r) && notKnown(r.outcome));
+  if (!hidden.length && unsure) throw new PlanRefused([notKnownText(unsure.outcome, 'the button')], 'nothing_to_undo');
   if (!hidden.length) throw new PlanRefused(['that change hid nothing (no row it made or changed is left hidden); there is nothing to undo'], 'nothing_to_undo');
   if (hidden.some((r) => !has(BUTTONS, r.button) || !has(PLACES, r.where))) throw new PlanRefused(['that log entry names a button or place this kind does not know'], 'invalid_job');
   const envInfo = envs[entry.env];

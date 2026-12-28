@@ -52,6 +52,8 @@ const SIGNAL = {
   blocked: false, // a guard block (1.11.6): counted by rule in the review; a report about one is false_block
   mcp_retried: false, // a read connection read the sign-in list only on a retry (1.11.54, pool #6j9Rj68Jxw27X5cr): evidence, counted
   approval_unused: false, // Claude Code asked and the change never ran (declined or left): counted (1.11.6)
+  window_opened: false, // someone opened a Donor App Dev window (1.11.61): counted
+  window_refused: false, // a change let through in a window that no longer covers it: nothing written, it asks when run again
   checkin: false, // a version check-in (1.11.9, DESIGN.md §12): graded in the review's Toolkit block, never counted
 };
 

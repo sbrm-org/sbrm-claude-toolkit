@@ -32,11 +32,13 @@ const { resolveAccess, serviceAccounts, flowWriters, isDevCopy, flowWriterRoles,
 const { ApplyRefused } = require('./apply');
 const { canonical, planTooOld, STALE_TEXT, spendPlanFile } = require('./store');
 const { entryText } = require('./log');
-const { DataverseError, isTimeout } = require('./cli');
+const { DataverseError, isTimeout, unanswered, lostText, notKnown, notKnownText, writtenUnseen } = require('./cli');
+const { repeatedKeys, repeatedText } = require('./jsonkeys');
 const { GUID } = require('./contract');
 const { atLeast } = require('./levels');
 const severity = require('./severity');
 const { unprovenPhrase } = require('./proven');
+const { readLabelDrafts } = require('./schema');
 
 const CONTRACT = 'sbrm-dv-job/1';
 const MAX_ENTRY = 1000000; // characters of the logged entry; sbrm_entry holds 1,048,576 (DESIGN.md §10e)
@@ -756,6 +758,20 @@ function markupPower(set, before, after) {
     }
   }
   return { why, lines };
+}
+
+// What a view or form change takes away or moves that needs no more access than any other edit, but that nobody should miss: a
+// script, web resource or page taken off, who sees a form, its buttons. For the Donor App Dev window only (lib/window.js asks).
+function markupSensitive(set, before, after) {
+  const [a, b] = [before || {}, after || {}];
+  if (set === 'savedqueries') return listDiff(viewHooks(a.layoutxml), viewHooks(b.layoutxml)).removed.map((h) => `takes a script off (${h})`);
+  if (set !== 'systemforms') return [];
+  const kept = new Set(formHooks(b.formxml).map((h) => h.sig));
+  const out = formHooks(a.formxml).filter((h) => !kept.has(h.sig)).map((h) => `takes off or changes a script or page (${h.label})`);
+  const parts = (xml, re) => (blank(xml) ? '[]' : canonical(allEls(parseXml(xml)).filter((e) => re.test(e.n))));
+  if (parts(a.formxml, /^displayconditions$/i) !== parts(b.formxml, /^displayconditions$/i)) out.push('changes who sees the form');
+  if (parts(a.formxml, /^ribbon/i) !== parts(b.formxml, /^ribbon/i)) out.push('changes the form\'s buttons');
+  return out;
 }
 
 // ---------- section diffs (pure) ----------
@@ -1541,7 +1557,12 @@ function validateComponentJob(raw, { envs }) {
           else rename = v.trim();
         } else if (f === spec.json) {
           let cd = v;
-          if (typeof v === 'string') { try { cd = JSON.parse(v); } catch { err('"definition.clientdata" is not valid JSON'); continue; } }
+          if (typeof v === 'string') {
+            try { cd = JSON.parse(v); } catch { err('"definition.clientdata" is not valid JSON'); continue; }
+            // JSON.parse keeps the last of two equal keys and drops the first (pool #LgcJqM9G9wwvf4qr)
+            const twice = repeatedKeys(v);
+            if (twice.length) { err(repeatedText('"definition.clientdata"', twice)); continue; }
+          }
           checkFlowDefinition(cd, err);
           def[f] = JSON.stringify(cd);
         } else if (f === spec.b64) {
@@ -1717,12 +1738,18 @@ function draftsFor(dv, set, { table = null, id = null }) {
 // publishes a whole table, the OTHER components on that table (their edits go live with ours: a warning).
 // PublishXml on a table publishes everything pending on it, its FORMS and its VIEWS alike (blind review round
 // 2, 10/7: publishing for a view used to look only at the table's other views), so both are read.
-function draftState(dv, set, mode, id, table) {
+// Its table and column LABELS too (1.11.61, review round 6), in schema.js's own words; `labels: false` leaves out those two larger
+// reads where the same command read them a moment ago.
+const LABELS_UNREAD = 'its table or column labels (they could not be checked)';
+function draftState(dv, set, mode, id, table, { labels = true } = {}) {
   if (set === 'workflows') return { target: [], others: [] };
   const target = id && ['update', 'delete'].includes(mode) ? draftsFor(dv, set, { id }) : [];
   const others = SETS[set].table && table && !tableless(set, table) && ['update', 'create'].includes(mode)
     ? ['systemforms', 'savedqueries'].flatMap((s) => draftsFor(dv, s, { table }).filter((d) => d.id !== id).map((d) => ({ ...d, name: `the ${SETS[s].noun} '${d.name}'` })))
     : [];
+  if (labels && set !== 'workflows' && SETS[set].table && table && !tableless(set, table) && ['update', 'create'].includes(mode)) {
+    others.push(...(readLabelDrafts(dv, table) || [LABELS_UNREAD]).map((name) => ({ id: null, name })));
+  }
   return { target, others };
 }
 
@@ -2053,7 +2080,9 @@ function severityFor(f, warnRows) {
   if (f.set === 'webresourceset' && f.mode === 'create' && f.loaded_by && f.loaded_by.length) {
     irreversible.push(`publishes new code in ${what}, which runs at once for everyone who opens ${names(f.loaded_by)}; whatever it does stays done`);
   }
-  if ((f.other_drafts || []).length) irreversible.push(`publishing ${f.table} also publishes unpublished edits to: ${names(f.other_drafts)}`);
+  const drafts = (f.other_drafts || []).filter((n) => n !== LABELS_UNREAD);
+  if (drafts.length) irreversible.push(`publishing ${f.table} also publishes unpublished edits to: ${names(drafts)}`);
+  if ((f.other_drafts || []).includes(LABELS_UNREAD)) irreversible.push(`publishing ${f.table} may also publish unpublished edits to ${LABELS_UNREAD}`);
   // Sent as the flow writer (11/23/26): undo travels the same route (planComponentRevert carries act_as), so there is
   // no "undo writes as you" line any more; the flow is stamped by the app, which the summary says.
   return severity.assess({ count: 1, noun: 'components', lasting, irreversible, unproven: f.unproven || null }, { warnRows });
@@ -2127,6 +2156,7 @@ function describe(dv, { mode, set, name, table, id, live, written, unproven, car
     target_drafts: drafts.target.map((d) => d.name), other_drafts: drafts.others.map((d) => d.name),
     toolkit: toolkitTables(set, table, written || (live ? live.definition : {})),
     power: [...new Set(power)],
+    state: live ? live.statecode : null, sensitive: mode === 'update' || mode === 'create' ? markupSensitive(set, live ? live.definition : null, written) : [],
     unproven: unproven || null,
   };
   return { facts, diff, flow };
@@ -2862,6 +2892,15 @@ function readBack(dv, plan, rid, sleep) {
 // { rid, note } when the change is there, else { outcome }: not there (may still land) or not readable (not known).
 const TIMEOUT_POLL_MS = 10000;
 const TIMEOUT_RECHECK_MS = 120000;
+// A saved view, form, sitemap or web resource sits in its UNPUBLISHED layer: that one where there is one, else the live one.
+function latestLayer(dv, set, rid, now) {
+  if (set === 'workflows') return now;
+  const spec = SETS[set];
+  const sel = `${spec.id},${spec.name},${spec.fields.join(',')}`;
+  const un = (dv.get(`${set}/Microsoft.Dynamics.CRM.RetrieveUnpublishedMultiple()?$select=${sel}&$filter=${encodeURIComponent(`${spec.id} eq ${rid}`)}`).value || [])[0];
+  if (!un) return now;
+  return { ...now, name: un[spec.name] === undefined ? now.name : un[spec.name], definition: Object.fromEntries(spec.fields.map((f) => [f, blank(un[f]) ? null : un[f]])) };
+}
 function landedNow(dv, plan, rid, table) {
   const set = plan.component.set;
   const spec = SETS[set];
@@ -2879,7 +2918,14 @@ function landedNow(dv, plan, rid, table) {
       const same = row && row.webresourcetype === x.webresourcetype
         && canonical(readBackField(set, 'content', row.content, fid)) === canonical(readBackField(set, 'content', plan.after_definition.content, fid));
       if (!same) throw new Error(`a web resource named '${plan.component.name}' exists, but it does not hold what this apply sent (someone else's); it was not taken for this change or published`);
+      return fid;
     }
+    // Every other kind the same way (1.11.61 review round 5): a part someone else made under this name meanwhile is never taken.
+    const live = readComponent(dv, set, fid);
+    const got = live && latestLayer(dv, set, fid, live);
+    const ours = got && spec.fields.filter((f) => !blank(plan.after_definition[f]))
+      .every((f) => canonical(readBackField(set, f, got.definition[f], fid)) === canonical(readBackField(set, f, plan.after_definition[f], fid)));
+    if (!ours) throw new Error(`a ${plan.component.noun} named '${plan.component.name}' exists, but it does not hold what this apply sent, so it was not taken for this change or published`);
     return fid;
   }
   if (plan.mode === 'delete') return readComponent(dv, set, rid) ? null : rid;
@@ -2888,11 +2934,7 @@ function landedNow(dv, plan, rid, table) {
   if (plan.mode === 'on') return now.statecode === 1 ? rid : null;
   if (plan.mode === 'off') return now.statecode === 0 ? rid : null;
   if (plan.mode === 'own') return now.owner && now.owner.id === plan.owner_to.id ? rid : null;
-  if (set !== 'workflows') {
-    const sel = `${spec.id},${spec.name},${spec.fields.join(',')}`;
-    const un = (dv.get(`${set}/Microsoft.Dynamics.CRM.RetrieveUnpublishedMultiple()?$select=${sel}&$filter=${encodeURIComponent(`${spec.id} eq ${rid}`)}`).value || [])[0];
-    if (un) now = { ...now, name: un[spec.name] === undefined ? now.name : un[spec.name], definition: Object.fromEntries(spec.fields.map((f) => [f, blank(un[f]) ? null : un[f]])) };
-  }
+  now = latestLayer(dv, set, rid, now);
   const same = plan.sent_fields.every((f) => canonical(readBackField(set, f, now.definition[f], rid)) === canonical(readBackField(set, f, plan.after_definition[f], rid)));
   const named = !plan.rename || String(now.name || '') === plan.rename.to;
   return same && named ? rid : null;
@@ -2900,24 +2942,25 @@ function landedNow(dv, plan, rid, table) {
 
 function landedAfterTimeout(dv, plan, rid, table, e, sleep, clock) {
   const why = String(e.message).slice(0, 300);
+  const how = lostText(e);
   const noun = plan.component.noun;
   let last = null; // { rid } | { err }
   const start = clock();
   let final = false;
   for (let waited = 0; ; waited += TIMEOUT_POLL_MS) {
     try { last = { rid: landedNow(dv, plan, rid, table) }; } catch (x) { last = { err: x }; }
-    if (last.rid) return { rid: last.rid, note: 'the request timed out on this computer, but the change landed (re-read after the timeout)' };
+    if (last.rid) return { rid: last.rid, note: `${how}, but the change landed (re-read after it)` };
     if (final || waited >= TIMEOUT_RECHECK_MS) break;
     sleep(TIMEOUT_POLL_MS);
     if (clock() - start >= TIMEOUT_RECHECK_MS) final = true;
   }
   if (last.err) {
-    return { outcome: `failed: the request timed out on this computer and '${plan.component.name}' could not be re-read (${String(last.err.message).slice(0, 160)}), so whether the change landed is not known: read it before planning again (${why})` };
+    return { outcome: `failed: ${how} and '${plan.component.name}' could not be re-read (${String(last.err.message).slice(0, 160)}), so whether the change landed is not known: read it before planning again (${why})` };
   }
   if (plan.mode === 'create') {
-    return { outcome: `failed: the request timed out on this computer and no ${noun} named '${plan.component.name}' had appeared after 2 minutes. It may still land: look for it before planning again (${why})` };
+    return { outcome: `failed: ${how} and no ${noun} named '${plan.component.name}' had appeared after 2 minutes. It may still land: look for it before planning again (${why})` };
   }
-  return { outcome: `failed: the request timed out on this computer and the change was not on '${plan.component.name}' after 2 minutes. It may still land: read it before planning again (${why})` };
+  return { outcome: `failed: ${how} and the change was not on '${plan.component.name}' after 2 minutes. It may still land: read it before planning again (${why})` };
 }
 
 // Whose name a flow sent as the flow writer actually carries (11/23/26), read back on the PERSON's own connection
@@ -3078,14 +3121,14 @@ async function applyComponent(plan, deps, { id, file, fs }) {
     ...plan, component: { ...plan.component, name: d.facts.name }, severity: sevNow, facts: d.facts, diff: d.diff, flow: d.flow,
     need: need.level, need_why: need.why, access: acc.level, act_as: actAs,
   };
-  const answer = confirm({ summaryText: componentSummary(view), detailText: componentDetail(view, { id }), title: `SBRM: approve this app change in the ${plan.app}?` });
+  const answer = confirm({ summaryText: componentSummary(view), detailText: componentDetail(view, { id }), title: `SBRM: approve this app change in the ${plan.app}?`, view });
   const base = entryFor(view, { time: now.toISOString(), planId: id, person: me, outcome: 'cancelled', rows: [] });
   if (!answer.approved) return { entry: { ...base, outcome: 'cancelled', note: answer.note || null, rows: [] }, outcome: 'cancelled', person: me, dv, written: 0, rows: [], left_out: [] };
 
   // Drafts again, AFTER the approval and just before the write (round 3): the pop-up can stay open for
   // minutes, and an edit saved in the maker portal meanwhile would be overwritten (the target's) or published
   // along with this change (the table's) without the person having seen it.
-  const again = draftState(dv, set, plan.mode, live ? live.id : null, d.facts.table);
+  const again = draftState(dv, set, plan.mode, live ? live.id : null, d.facts.table, { labels: false });
   if (again.target.length) throw new ApplyRefused(`${draftRefusal(live.name)} (saved while the approval was waiting). Nothing was written.`, 'snapshot_moved');
   const newDrafts = again.others.map((x) => x.name).filter((n) => !d.facts.other_drafts.includes(n));
   if (newDrafts.length) {
@@ -3178,7 +3221,7 @@ async function applyComponent(plan, deps, { id, file, fs }) {
           // A POST that timed out on this computer is judged by the read below, never sent twice.
           const solBody = newSolutionBody(plan.solution, plan.reason);
           solutionSent = true;
-          try { dv.metadata('POST', 'solutions', solBody, []); } catch (es) { if (!isTimeout(es)) throw es; }
+          try { dv.metadata('POST', 'solutions', solBody, []); } catch (es) { if (!unanswered(es)) throw es; }
           const made = dv.get(filterPath('solutions', 'solutionid,ismanaged,_publisherid_value,friendlyname,description', `uniquename eq '${q(plan.solution.uniquename)}'`), { strong: true }).value || [];
           if (made.length !== 1 || made[0].ismanaged || String(made[0]._publisherid_value || '').toLowerCase() !== plan.solution.publisher) {
             throw new Error(`the solution ${plan.solution.uniquename} did not read back as an unmanaged SBRM solution after it was made; the ${plan.component.noun} was not created. Look at the solution in the maker portal before planning again`);
@@ -3191,7 +3234,12 @@ async function applyComponent(plan, deps, { id, file, fs }) {
           row.new_solution = plan.solution.uniquename;
           row.notes.push(`created the solution ${solutionText(plan.solution)}`);
         }
-        const res = dv.create(set, body, { solution: plan.solution.uniquename });
+        let res;
+        try { res = dv.create(set, body, { solution: plan.solution.uniquename }); } catch (e) {
+          const unseen = writtenUnseen(e, body); // made, and this person may not read it (lib/cli.js)
+          if (unseen) { wrote = true; row.id = unseen; }
+          throw e;
+        }
         rid = String(res[SETS[set].id] || '').toLowerCase();
         // Answered, so the part exists: what is left is the read-back's, never "failed" (1.11.55 C1 review F3).
         if (!rid) { wrote = true; throw new Error('its new id did not come back, so find it by its name'); }
@@ -3220,15 +3268,15 @@ async function applyComponent(plan, deps, { id, file, fs }) {
           try {
             await dv.update(set, rid, body, '*', via);
           } catch (e2) {
-            if (e2 && typeof e2 === 'object' && !isTimeout(e2)) e2.retryRefused = moved;
-            else row.notes.push(`${REFUSED_BECAUSE[moved]}, so the same change was sent once more without it; that second request timed out on this computer (the outcome says whether it landed; if it lands later, it lands over any save made since).`);
+            if (e2 && typeof e2 === 'object' && !unanswered(e2)) e2.retryRefused = moved;
+            else row.notes.push(`${REFUSED_BECAUSE[moved]}, so the same change was sent once more without it; that second request ${isTimeout(e2) ? 'timed out on this computer' : 'got no answer'} (the outcome says whether it landed; if it lands later, it lands over any save made since).`);
             throw e2;
           }
           row.notes.push(`${REFUSED_BECAUSE[moved]} (${moved === 'nothing' ? 'same version, same definition' : 'same definition, same trigger'}, same state and owner, re-read just now), so the same change was written once more without it.`);
         }
       }
     } catch (e) {
-      if (!isTimeout(e)) throw e;
+      if (!unanswered(e)) throw e;
       const l = landedAfterTimeout(dv, plan, rid, d.facts.table, e, sleep, clock);
       if (l.rid) {
         rid = l.rid;
@@ -3355,15 +3403,17 @@ async function applyComponent(plan, deps, { id, file, fs }) {
       row.publish_failed = true;
     } else if (pub) {
       try { dv.publish(pub); } catch (e) {
-        row.notes.push(`saved but NOT published: ${e.message}. Nobody sees the change until it is published.`);
-        row.publish_failed = true;
+        row.notes.push(unanswered(e)
+          ? `saved; no answer came back for the publish, so it is NOT KNOWN whether it is published (${e.message}). Look at it in the app; if the change is not there, publish it in the maker portal.`
+          : `saved but NOT published: ${e.message}. Nobody sees the change until it is published.`);
+        row.publish_failed = unanswered(e) ? 'publish not confirmed' : 'not published';
       }
     }
     const rb = readBack(dv, { ...plan, publish: pub, after_definition: written || plan.after_definition, live_before: stateOf(live) }, rid, sleep);
     row.after = rb.after;
     row.notes.push(...rb.notes);
     const asBad = actAs ? landedAs(dv, plan.mode, rid, actAs, me, row) : [];
-    const problems = [...rb.bad, ...asBad, ...(row.publish_failed ? ['not published'] : [])];
+    const problems = [...rb.bad, ...asBad, ...(row.publish_failed ? [row.publish_failed === true ? 'not published' : row.publish_failed] : [])];
     row.outcome = problems.length ? `read-back mismatch: ${problems.join('; ')}` : 'written';
   }
 }
@@ -3380,6 +3430,7 @@ async function planComponentRevert(dv, entry, ctx) {
   const row = (entry.rows || [])[0];
   // Sent and answered, but never read back: refused, and never called "did not land" (1.11.55, as kind appuser).
   if (row && /^read-back failed/.test(String(row.outcome))) throw new PlanRefused([`that change went through but could not be read back when it was made, so nothing is undone from it (${row.outcome}). Read the app part, then change it back with a new job.`], 'nothing_to_undo');
+  if (row && notKnown(row.outcome)) throw new PlanRefused([notKnownText(row.outcome, 'the app part')], 'nothing_to_undo');
   if (!row || !row.after && entry.action !== 'delete' ||!/^(written|read-back mismatch)/.test(String(row.outcome))) {
     throw new PlanRefused([`that change did not land (${row ? row.outcome : 'no row'}); there is nothing to undo`], 'nothing_to_undo');
   }

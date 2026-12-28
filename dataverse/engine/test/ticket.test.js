@@ -49,6 +49,17 @@ test('an expired refusal names when the ticket was made and when it was checked'
   assert.ok(!text.includes(t.sig) && !text.includes(t.nonce), 'no signature or nonce in the text');
 });
 
+// 1.11.61: the file looked at and the file claimed could be two different ones; the claimed one is judged.
+test('a ticket swapped between the look and the claim is judged as what it is', () => {
+  T.mint(ID);
+  const real = fs.renameSync;
+  fs.renameSync = (from, to) => {
+    if (String(from).endsWith(`${ID}.json`)) fs.writeFileSync(from, JSON.stringify({ key: ID, created: new Date().toISOString(), nonce: 'x', sig: 'f'.repeat(64) }));
+    return real(from, to);
+  };
+  try { assert.equal(T.take(ID).why, 'not signed by this machine'); } finally { fs.renameSync = real; }
+});
+
 test('a hand-made or edited ticket fails the signature', () => {
   const t = T.mint(ID);
   fs.writeFileSync(path.join(dirOf(), `${ID}.json`), JSON.stringify({ ...t, created: new Date(Date.now() + 1000).toISOString() }));

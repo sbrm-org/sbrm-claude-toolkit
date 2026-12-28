@@ -80,3 +80,17 @@ test('the engine passes the approval it took into the write connection it opens'
   assert.ok(/deps\.writeConnection\(host, undefined, \{ approval: \(\) => run\.approval, flowWriter: deps\.flowWriter \|\| null \}\)/.test(src), 'connect() hands the run\'s approval to the write connection');
   assert.ok(/run\.approval = r\.approval/.test(src), 'approvalFor() keeps the approval it took');
 });
+
+test('a new row is asked back unless the write says quiet (a Write Log row does)', () => {
+  // `node api request ...` runs this file: it answers with the headers it was given
+  const dir = fs.mkdtempSync(path.join(HOME, 'headers-'));
+  fs.writeFileSync(path.join(dir, 'api'), "console.log(JSON.stringify({ headers: process.argv.filter((a, i, all) => all[i - 1] === '--header') }));\n");
+  const was = process.cwd();
+  process.chdir(dir);
+  try {
+    const dv = W.writeConnection('https://example.invalid', { binary: process.execPath, version: 'test' });
+    const send = (o) => dv.create('sbrm_dataversewritelogs', { sbrm_name: 'x' }, o).headers;
+    assert.deepEqual(send(), ['Prefer: return=representation']);
+    assert.deepEqual(send({ quiet: true }), []);
+  } finally { process.chdir(was); }
+});

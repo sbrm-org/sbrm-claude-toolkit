@@ -1972,3 +1972,55 @@ test('flow definition: an expression over the limit in an output is named too', 
   assert.deepEqual(at({ outputs: { Result: { type: 'string', value: x(8192) } } }), []);
   assert.match(at({ outputs: { Result: { type: 'string', value: x(8193) } } }).join(), /^output Result: the expression in value is 8193 characters/);
 });
+
+// Pool #LgcJqM9G9wwvf4qr (12/28/26): JSON.parse keeps the last of two equal keys, so the first step vanished without a word.
+test('a definition given as text with one step written twice side by side is refused, naming it', () => {
+  const dv = dvAs('admin');
+  const cd = JSON.stringify(flowCd());
+  const twice = cd.replace('"Compose_total":', '"Compose_total":{"runAfter":{},"type":"Compose","inputs":"first"},"Compose_total":');
+  assert.notEqual(twice, cd);
+  const job = flowJob(dv, actionsCd(), { changed: ['actions'] });
+  const res = C.validateComponentJob({ ...job, definition: { ...job.definition, clientdata: twice } }, { envs: ENVS });
+  assert.match(res.errors.join(' | '), /Compose_total" is written twice in the same place/);
+});
+
+// Pool #LXjJP5jhV6qFjFfH (12/28/26): a first write whose answer was lost logged the state from BEFORE it as the state after.
+test('a flow update whose answer is lost to a dropped connection is read again, never logged as unchanged', async () => {
+  const run = async (lands) => {
+    const dv = dvAs('admin');
+    const plan = await C.planComponent(dv, valid(flowJob(dv, actionsCd(), { changed: ['actions'] })), ctx());
+    const real = dv.update;
+    let sends = 0;
+    dv.update = (...a) => { sends += 1; if (lands) real(...a); throw new DataverseError('PATCH failed (exit 1): connection reset', { lost: true }); };
+    const row = (await applied(plan, dv)).res.rows[0];
+    assert.equal(sends, 1);
+    return row;
+  };
+  const landed = await run(true);
+  assert.equal(landed.outcome, 'written');
+  assert.match(landed.notes.join(' '), /no answer came back for the request, but the change landed/);
+  const not = await run(false);
+  assert.match(not.outcome, /^failed: no answer came back for the request and the change was not on .* after 2 minutes\. It may still land/);
+  assert.equal(not.after, null, 'not known, so never the state from before');
+});
+
+test('L3Rj9: a second write whose answer is lost is re-read for two minutes like one that timed out', async () => {
+  const LOST = new DataverseError('PATCH failed (exit 1): connection reset', { lost: true });
+  const clock = () => { let t = 0; return () => (t += 60000); };
+  const gone = await reRegistered(() => {}, {
+    over: { clock: clock() },
+    onRetry: (dv, go, c) => { dv.calls.push({ method: 'PATCH', path: `${c.set}(${c.id})`, body: c.body, etag: c.etag }); throw LOST; },
+  });
+  assert.equal(gone.patches.length, 2);
+  assert.match(gone.row.outcome, /^failed: no answer came back for the request and the change was not on .* after 2 minutes\. It may still land/);
+  assert.ok(gone.row.notes.some((n) => /that second request got no answer/.test(n)), JSON.stringify(gone.row.notes));
+  const found = await reRegistered(() => {}, { over: { clock: clock() }, onRetry: (dv, go) => { go(); throw LOST; } });
+  assert.equal(found.row.outcome, 'written', JSON.stringify(found.row));
+});
+
+// ---- 1.11.61 review round 5 ----
+test('repeated keys: two equal values are not a repeated key, and a byte-order mark is dropped', () => {
+  const { repeatedKeys, readJobText } = require('../lib/jsonkeys');
+  assert.deepEqual(repeatedKeys('{"a":"x","b":"x"}'), []);
+  assert.deepEqual(readJobText('\ufeff{"a":1}'), { a: 1 });
+});

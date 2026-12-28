@@ -347,6 +347,12 @@ function fakeComponentDv({ email = 'dev@example.org', userId = IDS.me, fullname 
         if (!d.attrs[m[1]]) throw new DataverseError(`Could not find an entity with name ${m[1]}`);
         return { value: d.attrs[m[1]].map((LogicalName) => ({ LogicalName })) };
       }
+      // A table's labels as published (false) or as after a publish (true): `labelDrafts`, by "table" or "table.column" (1.11.61).
+      if ((m = /^RetrieveEntity\(EntityFilters=[^,]+,LogicalName='([^']+)',MetadataId=[0-]+,RetrieveAsIfPublished=(true|false)\)$/.exec(p))) {
+        if (dv.labelsUnreadable) throw new DataverseError('RetrieveEntity failed');
+        const lbl = (key, base) => ({ UserLocalizedLabel: { Label: (m[2] === 'true' && (d.labelDrafts || {})[key]) || base } });
+        return { EntityMetadata: { LogicalName: m[1], DisplayName: lbl(m[1], m[1]), Attributes: (d.attrs[m[1]] || []).map((c) => ({ LogicalName: c, DisplayName: lbl(`${m[1]}.${c}`, c) })) } };
+      }
       // RetrieveUnpublishedMultiple: every component's latest layer (the draft where there is one), as live.
       if ((m = /^(savedqueries|systemforms|sitemaps|webresourceset)\/Microsoft\.Dynamics\.CRM\.RetrieveUnpublishedMultiple\(\)\?\$select=([^&]+)&\$filter=(.*)$/.exec(p))) {
         const set = m[1];

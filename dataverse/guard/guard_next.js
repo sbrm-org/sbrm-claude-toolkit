@@ -53,7 +53,7 @@ const MSG = {
   http: 'a raw writing HTTP call at Dataverse',
   loading: 'changing a file Claude Code loads hooks or settings from, by a shell command (the shell cannot be checked before it runs; use the Write or Edit tool, which checks the change) [rule: loading-settings]',
   profile: 'changing a shell start-up file so every later command runs with a changed PATH, home folder, node options or engine settings [rule: profile]',
-  apply: 'an apply or resolve that is not exactly the approval form, so Claude Code cannot ask the person about it. The form: its own command, nothing before or after it, `node "<this plugin>/dataverse/engine/dataverse-write.js" apply <plan-id> [<plan-id> ...]` (at most 20 plans, none twice) or `... resolve <number> [<number> ...] <resolution> "<note>"` (at most 20 numbers, none twice, all from one app), with no $ ` * ? [ ] { } ! % ^ ; & | < > characters anywhere (reword a note that has them)',
+  apply: 'an apply or resolve that is not exactly the approval form, so Claude Code cannot ask the person about it. The form: its own command, nothing before or after it, `node "<this plugin>/dataverse/engine/dataverse-write.js" apply <plan-id> [<plan-id> ...]` (at most 20 plans, none twice) or `... resolve <number> [<number> ...] <resolution> "<note>"` (at most 20 numbers, none twice, all from one app) or `... window open` (nothing after it), with no $ ` * ? [ ] { } ! % ^ ; & | < > characters anywhere (reword a note that has them)',
 };
 const tag = (msg, rule, matched) => (matched ? `${msg} [rule: ${rule}; matched: "${String(matched).replace(/"/g, "'").slice(0, 80)}"]` : msg);
 
@@ -79,6 +79,34 @@ const pluginAncestor = (p) => pluginRoots().some((r) => above(p, r));
 const storeAncestor = (p) => STORES.some((s) => above(p, s) || p === s);
 const sweepsHome = (p) => p !== null && (p === '/' || isRoot(p) || p === HOME_N || above(p, HOME_N));
 
+// The line's variables. `shapes`: for one whose value cannot be known but whose text is partly readable (`S=$(pwd)/x.py`),
+// its pieces, a string or null (any text) each. Setting a name drops its shape, so a missed case only reads as "any text"
+// (1.11.61 review round 5). Asked by mayBe alone.
+class Vars extends Map {
+  constructor(from) {
+    super(from || []);
+    this.shapes = new Map(from && from.shapes ? from.shapes : []);
+  }
+
+  set(k, v) {
+    if (this.shapes) this.shapes.delete(k);
+    return super.set(k, v);
+  }
+}
+// The pieces of a word, with what is known filled in.
+function shapeOf(w, ctx) {
+  const out = [];
+  for (const p of w.parts) {
+    const v = wordValue({ parts: [p] }, ctx);
+    const inner = v !== null ? [v] : (p.t === 'var' && !p.op && ctx.vars.shapes.get(varKey(p.name, ctx.shell))) || [null];
+    for (const x of inner) if (x !== null || out[out.length - 1] !== null || !out.length) out.push(x);
+    if (out.length > 64) return [null];
+  }
+  return out;
+}
+
+// No real value is this long; a line that doubles one is stopped (the caller blocks what it cannot judge).
+const VALUE_MAX = 1000000;
 // A word's text with its variables filled in, or null when any part cannot be known.
 function wordValue(w, ctx) {
   if (!w || !w.parts) return null;
@@ -90,6 +118,7 @@ function wordValue(w, ctx) {
       if (p.op) return null;
       const v = varValue(p.name, ctx);
       if (v === null) return null;
+      if (s.length + v.length > VALUE_MAX) throw new Error('a value on this line is too long to judge');
       s += v;
     } else return null;
   }
@@ -1476,7 +1505,24 @@ const WIN_VALUE_OPTS = /^-(?:ep|ex[a-z]*|w|windowstyle|version|inputformat|outpu
 const takesValue = (L, lang, win) => (win ? WIN_VALUE_OPTS.test(L)
   : (STDIN_VALUE_OPTS.has(L) && !(lang === 'py' && L === '-O')) || (L === '-C' && (lang === 'js' || lang === 'rb')) || (L === '-I' && (lang === 'pl' || lang === 'rb'))
   || (L === '-W' && lang === 'py') || (L === '-X' && (lang === 'py' || lang === 'rb')));
-function runsStdin(c) {
+// Could this word be exactly `text` once the parts the guard cannot read are filled in?
+const mayBe = (w, ctx, text) => {
+  if (!w || !w.parts) return true;
+  const pieces = shapeOf(w, ctx);
+  const known = [''];
+  for (const x of pieces) { if (x === null) known.push(''); else known[known.length - 1] += x; }
+  if (known.length === 1) return known[0] === text;
+  const last = known.pop();
+  if (!text.startsWith(known[0])) return false;
+  let at = known[0].length;
+  for (const k of known.slice(1)) { const i = text.indexOf(k, at); if (i < 0) return false; at = i + k.length; }
+  return text.length - last.length >= at && text.endsWith(last);
+};
+// Pool #LcVWq9f5Qcqcrrp5: a word is read with its variables filled in, and one the guard cannot read may be the option that
+// runs the pipe (`S=-s; ... | env bash "$S"` ran the fed rows). A word that can only be a file ("$D/x.py") stays a script.
+// Only ever asked of a command fed by an engine run (feedVerdict).
+const STDIN_WORDS = ['-', '/dev/stdin', '/dev/fd/0', '/proc/self/fd/0'];
+function runsStdin(c, ctx) {
   const name = c.name || '';
   const a = c.args || [];
   if (name === 'iex' || name === 'invoke-expression') return !a.length;
@@ -1488,10 +1534,16 @@ function runsStdin(c) {
   const own = shell ? /^-[a-zA-Z]*c/ : win ? /^\/[ckCK]/ : lang === 'py' ? /^-(?:[a-zA-Z]*c|m|V|-version|h|-help)/
     : lang === 'js' ? /^-(?:e|-eval|p|-print|v|-version|h|-help)/ : lang === 'php' ? /^-[rvih]/ : /^-[a-zA-Z0-9]*[eEvh]/;
   for (let i = 0; i < a.length; i += 1) {
-    const L = literal(a[i]);
-    if (L === null) return false;
+    const L = wordValue(a[i], ctx);
+    if (L === null) {
+      if (STDIN_WORDS.some((s) => mayBe(a[i], ctx, s))) return true;
+      const p0 = a[i].parts[0];
+      if (!(p0.t === 'lit' && /^-/.test(p0.v))) return false;
+      if (shell || win) return true;
+      continue;
+    }
     if (L === '-' || L === '/dev/stdin' || (shell && /^-[a-zA-Z]*s[a-zA-Z]*$/.test(L))) return true;
-    if (win && /^-(?:c|command|f|file)$/i.test(L)) return literal(a[i + 1]) === '-';
+    if (win && /^-(?:c|command|f|file)$/i.test(L)) return wordValue(a[i + 1], ctx) === '-';
     if (own.test(L) || !/^-/.test(L)) return false;
     if (takesValue(L, lang, win)) i += 1;
   }
@@ -1589,9 +1641,18 @@ function readsEngineOutputOnly(c, up, ctx) {
   return ENGINE_OUTPUT_XARGS_READERS.has(c.name);
 }
 
+// --print on an engine run, or a word that may be it (pool #LcVWq9f5Qcqcrrp5: `F=--print; node "$E" query ... "$F" | ... |
+// xargs env python -c` ran the rows). The value of a value-taking option is not one.
+const ENGINE_VALUE_OPTS = new Set(['--select', '--filter', '--orderby', '--expand', '--max', '--name']);
+const mayPrint = (up, ctx) => (up.args || []).some((w, i, all) => {
+  const v = wordValue(w, ctx);
+  if (v !== null) return v === '--print';
+  return mayBe(w, ctx, '--print') && !(i && ENGINE_VALUE_OPTS.has(wordValue(all[i - 1], ctx)));
+});
+
 function feedVerdict(c, ctx, pipe) {
   if (c.pos === 0) return null;
-  if ((runsStdin(c) || filterRunsInput(c)) && pipe.some((x) => x.pos < c.pos && runsEngine(x, ctx))) return tag(MSG.runs, 'pipe-feed', c.name);
+  if ((runsStdin(c, ctx) || filterRunsInput(c)) && pipe.some((x) => x.pos < c.pos && runsEngine(x, ctx))) return tag(MSG.runs, 'pipe-feed', c.name);
   const consumer = c.fromStdin || PIPE_READERS.has(c.name);
   if (!consumer) return null;
   const mutating = REMOVE.has(c.name) || MOVE.has(c.name) || WRITE_ARGS.has(c.name) || ['set-content', 'add-content', 'foreach-object', '%', 'foreach'].includes(c.name) || (c.name === 'sed' && /\s-[a-zA-Z]*i/.test(c.src || ''));
@@ -1599,7 +1660,7 @@ function feedVerdict(c, ctx, pipe) {
     // An engine run through a variable path: only what runs something, or xargs fed record data (--print); what changes or
     // removes is stopped below, by the plugin path the variable holds. Handing the path of a saved read to a reader is
     // ordinary work (a week of real calls, 12/15/26).
-    const acts = SP.SHELLS.has(c.name) || (c.fromStdin && (up.args || []).some((w) => literal(w) === '--print'));
+    const acts = SP.SHELLS.has(c.name) || (c.fromStdin && mayPrint(up, ctx));
     if (up.shell !== 'ps' && I.isEngineRun(up.src || '')) {
       // A read verb's output fed only to a plain reader (#6j9RmqMqXvjcM6fr, F-1512).
       if (ENGINE_READ_VERBS.has(engineVerb(up, ctx)) && readsEngineOutputOnly(c, up, ctx)) continue;
@@ -1749,6 +1810,15 @@ const forget = (names, c, ctx) => {
 // value names the store or the plugin, the name is unknown; otherwise the new value stands, as before (`[ -d "$D" ] ||
 // D=/tmp` is ordinary work).
 const mayStand = (c, key, ctx) => !!c.cond && ctx.vars.has(key) && (ctx.vars.get(key) === null || namesProtected(ctx.vars.get(key)));
+// Pool #LcVWq9f5Qcqcrrp5: either value may be the real one (`P=$HOME; false && P=/tmp; cp q "$P/<store>/plans/y"`), so a line
+// with such an assignment is judged again with each (shellVerdict). `ctx.alt.take`: null (as above), 'old' or 'new'.
+function setValue(c, key, ctx, value) {
+  const either = !!c.cond && ctx.vars.has(key) && ctx.alt;
+  if (either) ctx.alt.seen = true;
+  const take = either ? ctx.alt.take : null;
+  if (take === 'old') return;
+  ctx.vars.set(key, take !== 'new' && mayStand(c, key, ctx) ? null : value);
+}
 function applyEffects(c, ctx) {
   for (const a of c.assigns) {
     const standalone = c.kind === 'control' || !c.word;
@@ -1757,13 +1827,16 @@ function applyEffects(c, ctx) {
     // NAME+=value adds to the old value: unknown, never the added part alone (#6j9RmqMqXvjcM6fr, 12/14/26; it was read
     // as NAME=value, so `P=$HOME; P+=/<store>/plans` was judged as a write to /<store>/plans)
     if (a.dynamic || !a.value || a.append) { ctx.vars.set(key, null); continue; }
-    ctx.vars.set(key, mayStand(c, key, ctx) ? null : wordValue(a.value, ctx));
+    const value = wordValue(a.value, ctx);
+    const shape = value === null && !c.cond && a.value.parts ? shapeOf(a.value, ctx) : null;
+    setValue(c, key, ctx, value);
+    if (shape) ctx.vars.shapes.set(key, shape);
   }
   if (c.kind !== 'cmd' || !c.word) return;
   if (['export', 'declare', 'typeset', 'local', 'readonly'].includes(c.name)) {
     for (const w of c.args) {
       const a = SP.splitAssign(w);
-      if (a) { const key = varKey(a.name, c.shell); ctx.vars.set(key, a.append || mayStand(c, key, ctx) ? null : wordValue(a.value, ctx)); } // `export P+=/` too (port review r1 F3)
+      if (a) { const key = varKey(a.name, c.shell); if (a.append) ctx.vars.set(key, null); else setValue(c, key, ctx, wordValue(a.value, ctx)); } // `export P+=/` too (port review r1 F3)
       else {
         // A quoted `export "NAME=..."` is not split, yet Bash sets NAME: unknown (port review r2, 12/21/26). A word the guard
         // cannot read could set any name.
@@ -1857,7 +1930,7 @@ function judge(cmds, ctx, env) {
     const c = cmds[i];
     ctx.shell = c.shell; // how this command's variable names are read (varKey)
     if (c.nested.length) {
-      const r = judge(c.nested, { here: ctx.here, vars: new Map(ctx.vars), loops: ctx.loops }, env);
+      const r = judge(c.nested, { here: ctx.here, vars: new Vars(ctx.vars), loops: ctx.loops, alt: ctx.alt }, env);
       ctx.shell = c.shell;
       if (typeof r === 'string') return r;
       if (r && !ask) ask = r;
@@ -1878,7 +1951,7 @@ function judge(cmds, ctx, env) {
       let carried = false;
       let passAsk = null;
       for (const w of words) {
-        const sub = { ...ctx, vars: new Map(ctx.vars) };
+        const sub = { ...ctx, vars: new Vars(ctx.vars) };
         for (const n of names) sub.vars.set(n, null);
         sub.vars.set(loopKey, w);
         const r2 = judge(rest, sub, env);
@@ -1887,9 +1960,10 @@ function judge(cmds, ctx, env) {
         // A name the guard saw change WITHOUT an assignment (`unset`, advisor round 3) would carry into the next pass
         // at a value no pass was judged with: fall back to judging the loop as on 1.11.53 (variable unknown).
         const keys = new Set([...ctx.vars.keys(), ...sub.vars.keys()]);
-        if (sub.here !== ctx.here || [...keys].some((k) => k !== loopKey && !names.has(k) && sub.vars.get(k) !== ctx.vars.get(k))) carried = true;
+        if (sub.here !== ctx.here || [...keys].some((k) => k !== loopKey && !names.has(k) && (sub.vars.get(k) !== ctx.vars.get(k) || sub.vars.shapes.get(k) !== ctx.vars.shapes.get(k)))) carried = true;
       }
       if (!carried) return ask || passAsk;
+      ctx.vars.shapes.clear();
     }
   }
   return ask;
@@ -1975,7 +2049,7 @@ function shellVerdict(command, cwd = null, shell = 'posix', { ctx = null, depth 
   if (I.targetsDataverse(plain, { shell: true })) return MSG.http;
   const inj = I.shellInjection(textIn);
   if (inj) return `keystroke or click injection (approving is the person's alone) [rule: injection; matched: "${inj.token}" in ${inj.where}]`;
-  if (/dataverse-write(?:\.js)?["']?\s+(?:apply|resolve)\b/i.test(textIn) && PATH_ON_APPLY.test(textIn)) {
+  if (I.APPLY_ANYWHERE.test(textIn) && PATH_ON_APPLY.test(textIn)) {
     return 'changing PATH or node options on the same line as an apply (the engine must run the real Dataverse CLI)';
   }
   if (parseError) {
@@ -1993,7 +2067,18 @@ function shellVerdict(command, cwd = null, shell = 'posix', { ctx = null, depth 
     namesPlugin: I.PLUGIN_IN_TEXT.test(textIn),
   };
   env.protectedNamed = env.namesStore || env.namesPlugin;
-  return judge(cmds, { here, vars: ctx ? new Map(ctx.vars) : new Map(), loops: (ctx && ctx.loops) || { left: LOOP_BUDGET } }, env);
+  const pass = (alt) => judge(cmds, { here, vars: new Vars(ctx && ctx.vars), loops: (ctx && ctx.loops) || { left: LOOP_BUDGET }, alt }, env);
+  if (ctx) return pass(ctx.alt); // part of a line already being judged
+  const alt = { take: null, seen: false };
+  let got = pass(alt);
+  // An assignment that may not run: also judged with the earlier value kept, then with the new one taken. The strictest
+  // answer stands, so this can only stop more than the first pass, never less.
+  for (const take of alt.seen ? ['old', 'new'] : []) {
+    if (typeof got === 'string') return got;
+    const r = pass({ take, seen: true });
+    got = typeof r === 'string' ? r : got || r;
+  }
+  return got;
 }
 
 // ---------- Write / Edit ----------
@@ -2155,10 +2240,11 @@ function approvalVerdict(input, { engine } = {}) {
     if (fix) return { block: `an apply or resolve on another toolkit version folder's engine: this session's skill folder is older than the guard it runs under. Run it again, as its own command, on the guard's own engine: ${fix.line}` };
     return { block: MSG.apply };
   }
-  if (input.agent_id || input.agent_type) return { block: 'an apply from a subagent (the main session runs applies, so the person sees Claude Code\'s prompt)' };
+  const doing = ap.verb === 'window' ? 'opening a Donor App Dev window' : 'an apply';
+  if (input.agent_id || input.agent_type) return { block: `${doing} from a subagent (the main session runs applies, so the person sees Claude Code's prompt)` };
   const mode = input.permission_mode;
   if (!I.ASK_MODES.has(mode)) {
-    return { block: `an apply in a permission mode where Claude Code does not ask the person (this session: "${mode || 'not given'}"). The person switches to a mode that asks (shift+tab), then Claude runs the apply again` };
+    return { block: `${doing} in a permission mode where Claude Code does not ask the person (this session: "${mode || 'not given'}"). The person switches to a mode that asks (shift+tab), then Claude runs the apply again` };
   }
   const other = shellVerdict(command, input.cwd || null, shell);
   if (typeof other === 'string') return { block: other };

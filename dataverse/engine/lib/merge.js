@@ -28,6 +28,7 @@ const severity = require('./severity');
 const { loadTable, label } = require('./meta');
 const { GUID } = require('./contract');
 const { ApplyRefused } = require('./apply');
+const { unanswered, lostText, LOST_STOP, LOST_STOP_TEXT } = require('./cli');
 const { planTooOld, STALE_TEXT, spendPlanFile } = require('./store');
 const closedYear = require('./closedyear');
 const { tooLargeToUndo, fullEntryAt } = require('./log');
@@ -461,6 +462,19 @@ async function recheckPair(dv, plan, p, rels, firstForKeep) {
   return null;
 }
 
+// The fill-ins and the description were worked out from the kept record as `keep_before` holds it (for a second merge into one
+// record, as the first leaves it). Read again right before each send: an edit made while the approval waited, or a merge
+// before it that did not land, stops this one (1.11.61 review round 5). null = as planned, else why.
+function keptMoved(dv, plan, p) {
+  const cols = [...new Set([...p.fill_blank, 'description'])];
+  let keep;
+  try { keep = raw(dv.get(`${plan.table}(${p.keep_id})?$select=${cols.join(',')}`, { strong: true })); } catch (e) {
+    return `the kept record could not be read again just before the merge (${String((e && e.message) || e).slice(0, 160)})`;
+  }
+  const moved = cols.filter((c) => !same(p.keep_before[c], keep[c]));
+  return moved.length ? `the kept record does not hold what this merge was worked out from (${moved.join(', ')}): it was edited since, or the merge before it into this record did not land. Plan it again` : null;
+}
+
 async function readBack(dv, plan, p) {
   const bad = [];
   const dup = raw(dv.get(`${plan.table}(${p.duplicate_id})?$select=merged,_masterid_value,statecode`));
@@ -489,7 +503,7 @@ async function readBack(dv, plan, p) {
 }
 
 async function applyMerge(plan, deps, { id, file, fs }) {
-  const { access, connect, confirm, now = new Date() } = deps;
+  const { access, connect, confirm, now = new Date(), sleep = pause, clock = Date.now } = deps;
   if (planTooOld(plan, now, MAX_AGE_MS)) throw new ApplyRefused(STALE_TEXT, 'stale_plan');
   const dv = connect(plan.host);
   const me = whoAmI(dv);
@@ -501,9 +515,12 @@ async function applyMerge(plan, deps, { id, file, fs }) {
   const standing = [];
   const moved = [];
   const seenKeep = new Set();
+  const cut = new Set(); // kept records with a merge left out: a later one was worked out from what that one leaves
   for (const p of plan.pairs) {
-    const why = await recheckPair(dv, plan, p, rels, !seenKeep.has(p.keep_id));
+    const why = cut.has(p.keep_id) ? `a merge before it into ${p.keep_name} was left out, and this one was worked out from what that one leaves. Plan it again`
+      : await recheckPair(dv, plan, p, rels, !seenKeep.has(p.keep_id));
     seenKeep.add(p.keep_id);
+    if (why) cut.add(p.keep_id);
     if (why) moved.push({ name: `${p.duplicate_name} into ${p.keep_name}`, id: p.duplicate_id, why });
     else standing.push(p);
   }
@@ -524,6 +541,7 @@ async function applyMerge(plan, deps, { id, file, fs }) {
   if (!answer.approved) return { entry: { ...base, outcome: 'cancelled', note: answer.note || null, rows: [] }, outcome: 'cancelled', person: me, dv };
 
   const rows = [];
+  let unanswers = 0;
   for (const p of standing) {
     const T = plan.labels;
     const out = {
@@ -531,6 +549,8 @@ async function applyMerge(plan, deps, { id, file, fs }) {
       keep_before: p.keep_before, duplicate_before: p.duplicate_before, inventory: p.inventory, unreadable: p.unreadable,
       content: p.content, children: p.children, closed_year_children: p.closed_year_children, name_override: p.name_override, changes: [],
     };
+    const stop = unanswers >= LOST_STOP ? `${LOST_STOP_TEXT}, so this one was not sent. Read the records above, then plan it again` : keptMoved(dv, plan, p);
+    if (stop) { rows.push({ ...out, outcome: `not attempted: ${stop}` }); continue; }
     let sent = false;
     try {
       dv.merge({
@@ -543,6 +563,23 @@ async function applyMerge(plan, deps, { id, file, fs }) {
       const bad = await readBack(dv, plan, p);
       out.outcome = bad.length ? `read-back mismatch: ${bad.join('; ')}` : 'written';
     } catch (e) {
+      // No answer to the Merge: the duplicate says whether it landed (one that landed and was logged "failed" could not be
+      // undone from the log).
+      const isMerged = () => {
+        const d = dv.get(`${plan.table}(${p.duplicate_id})?$select=merged,_masterid_value`, { strong: true });
+        return d.merged === true && String(d._masterid_value || '').toLowerCase() === p.keep_id;
+      };
+      const lost = !sent && unanswered(e) ? await landedLater(isMerged, sleep, clock) : null;
+      if (lost === 'landed') {
+        out.note = `${lostText(e)}, but the merge landed (re-read after it)`;
+        try {
+          const bad = await readBack(dv, plan, p);
+          out.outcome = bad.length ? `read-back mismatch: ${bad.join('; ')}` : 'written';
+        } catch (x) { out.outcome = `read-back failed: the merge went through but could not be read back: ${x.message}. Read both records before doing anything else`; }
+      } else if (lost) {
+        unanswers += 1;
+        out.outcome = `failed: ${lostText(e)} and ${lost === 'unread' ? 'the duplicate could not be read again, so it is NOT KNOWN whether the merge landed' : 'the duplicate does not read as merged after 2 minutes. It may still land'}: read both records before running it again (${e.message})`;
+      } else
       // Pool #6j9Rj4C4HjCPM3GJ (a): once the Merge was answered, a failure is the read-back's, never "failed" (Daian 12/11:
       // a DNS failure after the merge landed was logged as not merged).
       out.outcome = sent
@@ -615,7 +652,8 @@ async function planUnmerge(dv, entry, { envs, access }) {
       continue;
     }
     const outcome = String(r.outcome);
-    if (!/^(written$|read-back failed|read-back mismatch)/.test(outcome)) {
+    // One with no answer may have landed since: whether it did is read from the duplicate just below.
+    if (!/^(written$|read-back failed|read-back mismatch|failed: (the request timed out|no answer came back))/.test(outcome)) {
       refused.push({ name: r.name, id: r.id, why: `that merge was logged "${outcome}", so it is not undone from the log; if it may have landed, read both records` });
       continue;
     }
@@ -756,8 +794,26 @@ function standingPairs(pairs, steps) {
   }).filter(Boolean);
 }
 
+// A write with no answer may still have landed (pool #LmH2RmgChJ5mcR34): `look` is asked every 10 s for up to 2 minutes, as
+// lib/apply.js does, and the write is never sent again. 'landed', 'not there' (it may still land), or 'unread' when the
+// last look could not read.
+const LOST_POLL_MS = 10 * 1000;
+const LOST_RECHECK_MS = 2 * 60 * 1000;
+function pause(ms) { Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms); }
+async function landedLater(look, sleep, clock) {
+  const start = clock();
+  let last = 'unread';
+  let final = false;
+  for (let waited = 0; ; waited += LOST_POLL_MS) {
+    try { last = (await look()) ? 'landed' : 'not there'; } catch { last = 'unread'; }
+    if (last === 'landed' || final || waited >= LOST_RECHECK_MS) return last;
+    await sleep(LOST_POLL_MS);
+    if (clock() - start >= LOST_RECHECK_MS) final = true;
+  }
+}
+
 async function applyUnmerge(plan, deps, { id, file, fs }) {
-  const { access, connect, confirm, now = new Date() } = deps;
+  const { access, connect, confirm, now = new Date(), sleep = pause, clock = Date.now } = deps;
   if (planTooOld(plan, now, MAX_AGE_MS)) throw new ApplyRefused(STALE_TEXT, 'stale_plan');
   const dv = connect(plan.host);
   const me = whoAmI(dv);
@@ -841,10 +897,24 @@ async function applyUnmerge(plan, deps, { id, file, fs }) {
   // checked before any write. A move after the first on that record looks at it again: the earlier one changed its version.
   // Only after one that was accepted: when it failed, for whatever reason, the next is not sent, so a refused first move
   // never leaves the record half moved (1.11.61 review, both rounds).
+  // Does the record hold what this step wrote?
+  const holds = (conn, s, opts) => {
+    const cols = s.kind === 'child' ? [`_${s.k.attr}_value`] : Object.keys(s.body);
+    const back = conn.get(`${s.set}(${s.id})?$select=${cols.join(',')}`, opts);
+    return s.kind === 'child'
+      ? String(back[`_${s.k.attr}_value`] || '').toLowerCase() === s.p.duplicate_id
+      : Object.entries(s.body).every(([c, v]) => same(back[c], v));
+  };
   const childMoved = new Map(); // "set|id" of a moved record a move was already sent for -> whether it was accepted
+  let unanswers = 0;
   for (const s of steps.sort((a, b) => order[a.kind] - order[b.kind])) {
     const name = s.kind === 'child' ? `${s.k.singular} back to ${s.p.duplicate_name}` : s.kind === 'reactivate' ? `reactivate ${s.p.duplicate_name}` : `restore fields on ${s.p.keep_name}`;
     const out = { name, id: s.id, step: s.kind, set: s.set, body: s.body };
+    if (unanswers >= LOST_STOP) {
+      if (s.kind === 'restore') landed.set(s.id, false);
+      rows.push({ ...out, outcome: `not attempted: ${LOST_STOP_TEXT}, so this was not sent. Undo the merge again to pick up what is left` });
+      continue;
+    }
     if (s.kind !== 'reactivate' && !notBack.has(s.p) && !lookedAgain.has(s.p)) lookAgain(s.p);
     if (notBack.has(s.p)) {
       if (s.kind === 'restore') landed.set(s.id, false);
@@ -883,16 +953,17 @@ async function applyUnmerge(plan, deps, { id, file, fs }) {
       dv.update(s.set, s.id, s.body, etag);
       sent = true;
       if (s.kind === 'child') childMoved.set(`${s.set}|${s.id}`, true);
-      const cols = s.kind === 'child' ? [`_${s.k.attr}_value`] : Object.keys(s.body);
-      const backRow = dv.get(`${s.set}(${s.id})?$select=${cols.join(',')}`);
-      const ok = s.kind === 'child'
-        ? String(backRow[`_${s.k.attr}_value`] || '').toLowerCase() === s.p.duplicate_id
-        : Object.entries(s.body).every(([c, v]) => same(backRow[c], v));
+      const ok = holds(dv, s);
       out.outcome = ok ? 'written' : 'read-back mismatch';
       if (s.kind === 'child' && !ok) childMoved.set(`${s.set}|${s.id}`, false); // it did not stay where it was moved
     } catch (e) {
+      const lost = !sent && unanswered(e) ? await landedLater(() => holds(dv, s, { strong: true }), sleep, clock) : null;
+      if (lost && lost !== 'landed') unanswers += 1;
+      if (s.kind === 'child' && lost === 'landed') childMoved.set(`${s.set}|${s.id}`, true);
+      if (lost === 'landed') Object.assign(out, { outcome: 'written', note: `${lostText(e)}, but the change landed (re-read after it)` });
+      else if (lost) out.outcome = `failed: ${lostText(e)} and ${lost === 'unread' ? 'the record could not be read again, so it is NOT KNOWN whether the change landed' : 'the change was not there after 2 minutes. It may still land'}: read the record before undoing again (${e.message})`;
       // As for the merge itself (pool #6j9Rj4C4HjCPM3GJ): once the update was answered, a failure is the read-back's.
-      out.outcome = sent ? `read-back failed: the write went through but could not be read back: ${e.message}` : `failed: ${e.message}`;
+      else out.outcome = sent ? `read-back failed: the write went through but could not be read back: ${e.message}` : `failed: ${e.message}`;
     }
     if (s.kind === 'restore') landed.set(s.id, out.outcome === 'written');
     if (s.kind === 'reactivate' && out.outcome !== 'written') notBack.set(s.p, 'was not read back active (see its own line)');

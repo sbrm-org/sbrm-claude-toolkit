@@ -66,11 +66,12 @@ function resolveCli(env = process.env) {
 }
 
 class DataverseError extends Error {
-  constructor(message, { status, code } = {}) {
+  constructor(message, { status, code, lost = false } = {}) {
     super(message);
     this.name = 'DataverseError';
     this.code = code || null;
     this.status = status || null;
+    this.lost = lost; // no answer Dataverse gave: the request may have landed (unanswered, below)
   }
 }
 
@@ -119,14 +120,14 @@ function request(cli, host, apiPath, { method = 'GET', headers = [], bodyFile = 
   if (r.error) throw launchError(cli.binary, r.error);
   const txt = (r.stdout || '').trim();
   if (!txt) {
-    if (r.status !== 0) throw new DataverseError(`${method} ${apiPath} failed (exit ${r.status}): ${(r.stderr || '').slice(0, 400)}`);
+    if (r.status !== 0) throw new DataverseError(`${method} ${apiPath} failed (exit ${r.status}): ${(r.stderr || '').slice(0, 400)}`, { lost: true });
     return {};
   }
   let got;
   try {
     got = JSON.parse(txt);
   } catch {
-    throw new DataverseError(nonJsonText(method, apiPath, txt));
+    throw new DataverseError(nonJsonText(method, apiPath, txt), { lost: true });
   }
   if (got && typeof got === 'object' && got.error && typeof got.error === 'object') {
     throw new DataverseError(`${method} ${apiPath}: ${got.error.message || JSON.stringify(got.error)}`, { code: got.error.code });
@@ -139,6 +140,29 @@ function request(cli, host, apiPath, { method = 'GET', headers = [], bodyFile = 
 // either way (schema creates 10/7, a gift update 10/21).
 function isTimeout(e) {
   return /timed? ?out|TaskCanceled|HttpClient\.Timeout/i.test(String(e && e.message));
+}
+
+// No answer Dataverse gave: a timeout, a dropped connection, an answer that is not one (pool #LXjJP5jhV6qFjFfH). A write may
+// have landed, so its caller reads again before it says either way, and never sends it twice.
+function unanswered(e) {
+  return isTimeout(e) || Boolean(e && e.lost === true);
+}
+const lostText = (e) => (isTimeout(e) ? 'the request timed out on this computer' : 'no answer came back for the request');
+// A logged outcome of such a write that was never seen to land: it is not known, so an undo never says it "did not land".
+const notKnown = (outcome) => /^failed: .*(?:timed out on this computer|no answer came back).*(?:may still land|not known|may have been created)/is.test(String(outcome));
+const notKnownText = (outcome, what) => `it is not known whether that change landed (${outcome}), so nothing is undone from it. Read ${what} first; if the change is there, change it back with a new job.`;
+// Each write with no answer is waited on for up to 2 minutes, so after this many in one apply the rest are not sent.
+const LOST_STOP = 3;
+const LOST_STOP_TEXT = `${LOST_STOP} requests in this change got no answer`;
+
+// A create answered with "you may not read record X" (R-1576, R-1646; pool #LpQ8gjRcgQQf36wj): the four seen had landed,
+// only the answer showing the new row was refused. Returns X, or null when this is another refusal or X is a record the
+// body links to (then it is that record that cannot be read, and the create did fail).
+function writtenUnseen(e, body = {}) {
+  const m = /does not have ReadAccess right\(s\) for record with id ([0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12})/i.exec(String(e && e.message));
+  if (!m) return null;
+  const id = m[1].toLowerCase();
+  return Object.values(body).some((v) => typeof v === 'string' && v.toLowerCase().includes(id)) ? null : id;
 }
 
 const FORMATTED = 'Prefer: odata.include-annotations="OData.Community.Display.V1.FormattedValue"';
@@ -202,4 +226,4 @@ function readConnection(host, cli = resolveCli()) {
   };
 }
 
-module.exports = { resolveCli, readConnection, request, getMany, cliPath, launchError, isTimeout, DataverseError, FORMATTED, platformDir, nonJsonText };
+module.exports = { resolveCli, readConnection, request, getMany, cliPath, launchError, isTimeout, unanswered, lostText, notKnown, notKnownText, LOST_STOP, LOST_STOP_TEXT, writtenUnseen, DataverseError, FORMATTED, platformDir, nonJsonText };

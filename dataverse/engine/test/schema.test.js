@@ -583,7 +583,7 @@ test('apply: a retry that times out is reconciled like any timeout (it landed: w
   dv.columnTimeoutLands = { sbrm_schematest: 1 };
   const r = await apply(p, dv);
   assert.equal(r.outcome, 'applied', JSON.stringify(r.rows.map((x) => x.outcome)));
-  assert.ok(r.rows.some((x) => /the retry timed out on this computer, but it landed/.test(x.note || '')));
+  assert.ok(r.rows.some((x) => /on the retry the request timed out on this computer, but it landed/.test(x.note || '')));
 });
 
 test('apply: the LAST retry is re-read too (it landed while answering the error: written)', async () => {
@@ -1169,6 +1169,16 @@ test('re-verify 4: unpublished table or column LABEL edits on a published table 
   const unread = fakeSchemaDv();
   unread.labelsUnreadable = true;
   assert.match(schemaSummary(await plan(unread, col())), /publishing sbrm_widget may also publish unpublished edits to its table or column labels \(they could not be checked\)/);
+  // A pending RENAME or description of a form or view is a draft too, its layout unchanged (1.11.61).
+  for (const over of [{ draftName: 'Renamed view' }, { draftDescription: 'New words' }]) {
+    const dv3 = fakeSchemaDv();
+    const { form, view } = { form: dv3.data.forms.find((x) => x.objecttypecode === 'sbrm_widget'), view: dv3.data.views.find((x) => x.returnedtypecode === 'sbrm_widget') };
+    for (const [noun, x] of [['form', form], ['view', view]]) {
+      for (const k of Object.keys(over)) x[k] = over[k];
+      assert.match(schemaSummary(await plan(dv3, col())), new RegExp(`publishing sbrm_widget also publishes unpublished edits to: ${noun} ${over.draftName || x.name}`));
+      for (const k of Object.keys(over)) delete x[k];
+    }
+  }
   // A label draft left after the plan grows the change.
   const dv2 = fakeSchemaDv();
   const p2 = await plan(dv2, col());
@@ -1254,7 +1264,7 @@ test('r3-5: a delete or create that times out is re-read: landed = written, stil
   dv2.timeoutOn = (c) => (/\/Attributes$/.test(c.path) ? 'lost' : null);
   sleeps = [];
   const r2 = await apply(p2, dv2);
-  assert.match(r2.rows[0].outcome, /^failed: the request timed out on this computer and has not shown up in 2 minutes\. It may still land: make a new plan/);
+  assert.match(r2.rows[0].outcome, /^failed: the request timed out on this computer and it has not shown up in 2 minutes\. It may still land: make a new plan/);
   assert.equal(sleeps.reduce((a, b) => a + b, 0), 2 * 60 * 1000);
 });
 
@@ -1385,6 +1395,24 @@ function forged(dv, { table = 'sbrm_widget', column = 'sbrm_code', solution = 'S
 }
 const revertOf = (dv, entry, ctx = {}) => planSchemaRevert(dv, entry, { envs: ENVS, access: ACCESS, ...ctx });
 
+test('undoing a table change is refused for good when someone has unpublished edits on the table', async () => {
+  const dv = fakeSchemaDv();
+  const done = await apply(await plan(dv, job({ columns: [{ action: 'update', table: 'sbrm_widget', column: 'sbrm_code', set: { display: 'Short code' } }] })), dv);
+  assert.equal(done.outcome, 'applied', JSON.stringify(done.rows));
+  dv.data.views.find((x) => x.returnedtypecode === 'sbrm_widget').draftDescription = 'New words';
+  const now = async (d, entry) => ({ ...await revertOf(d, roundTrip(entry)), created: new Date().toISOString() });
+  const rp = await now(dv, done.entry);
+  assert.match(schemaSummary(rp), /publishing sbrm_widget also publishes unpublished edits to: view /);
+  assert.equal((await apply(rp, dv)).outcome, 'applied', 'approved with the edits named, it goes through');
+  // one left after the undo was planned still stops it
+  const dv2 = fakeSchemaDv();
+  const d2 = await apply(await plan(dv2, job({ columns: [{ action: 'update', table: 'sbrm_widget', column: 'sbrm_code', set: { display: 'Short code' } }] })), dv2);
+  const rp2 = await now(dv2, d2.entry);
+  assert.deepEqual(rp2.severity.irreversible, []);
+  dv2.data.views.find((x) => x.returnedtypecode === 'sbrm_widget').draftDescription = 'New words';
+  assert.equal((await refused(apply(rp2, dv2), ApplyRefused)).code, 'severity_grew');
+});
+
 test('r4: a forged revert of a MANAGED column is refused for everyone, admin included', async () => {
   const dv = fakeSchemaDv();
   const e = await refused(revertOf(dv, forged(dv, { table: 'contact', column: 'fullname' })));
@@ -1464,4 +1492,68 @@ test('r4: apply holds every plan to the same rules: the plan\'s own solution onl
   assert.equal(e2.code, 'not_permitted');
   assert.match(e2.message, /fullname is managed/);
   assert.ok(!dv2.calls.some((c) => c.method === 'PUT'));
+});
+
+test('apply: a table or column create whose answer is lost to a dropped connection is read again: landed = written (pool #LXjJP5jhV6qFjFfH)', async () => {
+  const { DataverseError: E } = require('../lib/cli');
+  const dv = fakeSchemaDv();
+  const p = await plan(dv, BUILD());
+  const real = dv.metadata;
+  const hit = new Set();
+  dv.metadata = (method, path_, ...rest) => {
+    const r = real.call(dv, method, path_, ...rest);
+    const kind = /^EntityDefinitions$/.test(path_) ? 'table' : /Attributes$/.test(path_) ? 'column' : null;
+    if (kind && !hit.has(kind)) { hit.add(kind); throw new E(`${method} ${path_} failed (exit 1): connection reset`, { lost: true }); }
+    return r;
+  };
+  const r = await apply(p, dv);
+  assert.deepEqual([...hit], ['table', 'column']);
+  assert.equal(r.outcome, 'applied', JSON.stringify(r.rows.map((x) => x.outcome)));
+  assert.ok(r.rows.some((x) => /no answer came back for the request, but the table landed/.test(x.note || '')));
+  assert.ok(r.rows.some((x) => /no answer came back for the request, but it landed/.test(x.note || '')));
+});
+
+test('apply: a column create whose answer is lost is never sent again, even when its error reads like "not ready yet"', async () => {
+  const { DataverseError: E } = require('../lib/cli');
+  const dv = fakeSchemaDv();
+  const p = await plan(dv, BUILD());
+  const real = dv.metadata;
+  let hit = false;
+  let sends = 0;
+  dv.metadata = (method, path_, body, ...rest) => {
+    const note = /Attributes$/.test(path_) && body && body.SchemaName === 'sbrm_Note';
+    if (note) sends += 1;
+    if (note && !hit) { hit = true; throw new E('POST failed (exit 1): An unexpected error occurred', { lost: true }); } // it did not land
+    return real.call(dv, method, path_, body, ...rest);
+  };
+  const r = await apply(p, dv);
+  assert.equal(sends, 1);
+  assert.match(r.rows.find((x) => /sbrm_note/.test(x.name)).outcome, /^failed: no answer came back for the request and it has not shown up in 2 minutes/);
+});
+
+// ---- 1.11.61 review round 5 ----
+test('apply: a create with no answer whose re-reads fail is NOT KNOWN, never "has not shown up"', async () => {
+  const { DataverseError: E } = require('../lib/cli');
+  for (const kind of [/^EntityDefinitions$/, /Attributes$/]) {
+    const dv = fakeSchemaDv();
+    const p = await plan(dv, BUILD());
+    const real = dv.metadata;
+    const get = dv.get;
+    let blind = false;
+    dv.get = (...a) => { if (blind) throw new E('getaddrinfo ENOTFOUND'); return get.apply(dv, a); };
+    dv.metadata = (m, path_, ...rest) => { const r = real.call(dv, m, path_, ...rest); if (kind.test(path_)) { blind = true; throw new E('connection reset', { lost: true }); } return r; };
+    const r = await apply(p, dv);
+    const bad = r.rows.find((x) => /^failed/.test(x.outcome));
+    assert.match(bad.outcome, /could not be read again, so it is NOT KNOWN whether it landed/);
+  }
+});
+
+test('apply: a publish with no answer is not known, never "failed"', async () => {
+  const { DataverseError: E } = require('../lib/cli');
+  const dv = fakeSchemaDv();
+  const p = await plan(dv, BUILD());
+  dv.publish = () => { throw new E('connection reset', { lost: true }); };
+  const r = await apply(p, dv);
+  assert.equal(r.outcome, 'applied with problems');
+  assert.match(JSON.stringify(r.entry || r), /NOT KNOWN whether it was published: no answer came back/);
 });

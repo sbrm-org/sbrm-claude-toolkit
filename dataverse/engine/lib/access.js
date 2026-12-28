@@ -41,7 +41,7 @@ const TOOLKIT_SETS = new Set([...LOG_TABLES, ACCESS_SET]);
 // the snapshot check, the "runs as" line and publish). A records job is refused on every one of them, at
 // every level; app changes go through kind "component" / "schema", which check all of that.
 const APP_DEFINITION_SETS = new Set([
-  'workflows', 'systemforms', 'savedqueries', 'sitemaps', 'appmodules', 'appmodulecomponents', 'appactions',
+  'workflows', 'systemforms', 'savedqueries', 'sitemaps', 'appmodules', 'appmodulecomponents', 'appactions', 'appactionrules',
   'connectionreferences', 'connectors', 'environmentvariabledefinitions', 'environmentvariablevalues',
   'solutions', 'solutioncomponents', 'publishers', 'webresourceset', 'customapis', 'customapirequestparameters',
   'customapiresponseproperties', 'pluginassemblies', 'plugintypes', 'sdkmessageprocessingsteps',

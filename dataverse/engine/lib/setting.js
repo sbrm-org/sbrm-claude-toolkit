@@ -23,7 +23,7 @@ const { whoAmI, accessFor, PlanRefused } = require('./resolve');
 const { resolveAccess } = require('./access');
 const { ApplyRefused } = require('./apply');
 const { planTooOld, STALE_TEXT, spendPlanFile } = require('./store');
-const { DataverseError, isTimeout } = require('./cli');
+const { DataverseError, unanswered, lostText, notKnown, notKnownText } = require('./cli');
 const { GUID } = require('./contract');
 const { atLeast } = require('./levels');
 const severity = require('./severity');
@@ -368,11 +368,12 @@ async function applySetting(plan, deps, { id, file, fs }) {
     row.after = { value: same ? plan.after.value : '(not shown: the value read back is not the one written)' };
     row.outcome = same ? 'written' : 'read-back mismatch: the value read back is not the one written (neither is shown here); read the setting before doing anything else';
   } catch (e) {
-    // A timeout may still have landed (lib/cli.js), so it is read again, the same yes-or-no way (final review, 12/21).
+    // A write with no answer may still have landed (lib/cli.js), so it is read again, the same yes-or-no way (final review, 12/21).
     let landed = null;
-    if (!wrote && isTimeout(e)) { try { landed = readsAsWritten(); } catch { landed = null; } }
+    if (!wrote && unanswered(e)) { try { landed = readsAsWritten(); } catch { landed = null; } }
     if (landed === true) { row.outcome = 'written'; row.after = { value: plan.after.value }; }
-    else if (landed === false) row.outcome = `failed: the write timed out and the setting does not hold the value written, so it did not land (or something else changed it); read it before doing anything else: ${e.message}`;
+    else if (landed === false) row.outcome = `failed: ${lostText(e)} and the setting does not hold the value written. It may still land; read it before doing anything else: ${e.message}`;
+    else if (!wrote && unanswered(e)) row.outcome = `failed: ${lostText(e)} and the setting could not be read again, so it is NOT KNOWN whether the change landed; read it before doing anything else: ${e.message}`;
     else if (!wrote && e && e.code === '0x80060882') row.outcome = 'failed: the setting changed between the check and the write; nothing was written to it';
     else row.outcome = wrote ? `read-back failed: the write went through but could not be read back: ${e.message}. Read it before doing anything else` : `failed: ${e.message}`;
     if (landed !== true) row.after = null;
@@ -395,6 +396,7 @@ async function planSettingRevert(dv, entry, ctx) {
   // Sent and answered, but never read back: refused, and never called "did not land" (1.11.55, as kind appuser).
   if (row && /^read-back mismatch/.test(String(row.outcome))) throw new PlanRefused(['that change read back differently from what was written, so nothing is undone from it (from 1.11.58 the log keeps only whether it matched). Read the setting, then change it back with a new job.'], 'nothing_to_undo');
   if (row && /^read-back failed/.test(String(row.outcome))) throw new PlanRefused([`that change went through but could not be read back when it was made, so nothing is undone from it (${row.outcome}). Read the setting, then change it back with a new job.`], 'nothing_to_undo');
+  if (row && notKnown(row.outcome)) throw new PlanRefused([notKnownText(row.outcome, 'the setting')], 'nothing_to_undo');
   if (!row || !obj(row.after) || !/^written/.test(String(row.outcome))) {
     throw new PlanRefused([`that change did not land (${row ? row.outcome : 'no row'}); there is nothing to undo`], 'nothing_to_undo');
   }

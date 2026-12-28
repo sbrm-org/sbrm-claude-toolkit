@@ -197,8 +197,9 @@ function writeConnection(host, cli = resolveCli(), { approval = null, flowWriter
       return request(cli, host, apiPath, { method: 'GET', headers: [...(formatted ? [FORMATTED] : []), ...(strong ? ['Consistency: Strong'] : [])] });
     },
     // A new record. `solution` (a new view, form, sitemap or flow) puts it in that unmanaged solution.
-    create(set, body, { solution } = {}) {
-      return send('POST', set, body, ['Prefer: return=representation', ...solutionHeader(solution)]);
+    // `quiet` asks for no copy of the new row back: a person who may create it but not read it is then not refused.
+    create(set, body, { solution, quiet = false } = {}) {
+      return send('POST', set, body, [...(quiet ? [] : ['Prefer: return=representation']), ...solutionHeader(solution)]);
     },
     // `via: 'flowwriter'` (11/23/26): a cloud flow's PATCH sent as the flow writer; returns a Promise then.
     update(set, id, body, etag, { via } = {}) {
