@@ -818,9 +818,9 @@ async function whoamiFlowWriter(run, deps, env, envs, access) {
       // The SAME lookup plan and apply use (build-out 11/30/26; C2 review round 3 F8; build-out review F20): one
       // application user, enabled, not the person, and its roles held directly and through teams.
       if (u && uid) {
-        const { isDevCopy } = require('./lib/access');
+        const { isDevCopy, teamRolesOf } = require('./lib/access');
         try {
-          const t = require('./lib/component').flowWriterTarget(dv, resolveAccess(access, dv, env), env, whoAmI(dv), envs[env].name, String(fw.clientId).toLowerCase(), isDevCopy(envs, env));
+          const t = require('./lib/component').flowWriterTarget(dv, resolveAccess(access, dv, env), env, whoAmI(dv), envs[env].name, String(fw.clientId).toLowerCase(), isDevCopy(envs, env), teamRolesOf(envs, env));
           console.log(t.why ? `  !! Plan and apply would refuse: ${t.why}` : `  Security roles (direct and through teams): ${t.roles.join(', ')}; plan and apply accept them`);
         } catch (e) {
           console.log(`  Security roles: could not be checked (${String(e && e.message).slice(0, 160)}); plan and apply refuse until they can be`);

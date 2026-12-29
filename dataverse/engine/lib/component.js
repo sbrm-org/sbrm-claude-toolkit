@@ -28,7 +28,7 @@
 
 const crypto = require('crypto');
 const { whoAmI, accessFor, PlanRefused } = require('./resolve');
-const { resolveAccess, serviceAccounts, flowWriters, isDevCopy, flowWriterRoles, flowWriterRoleProblem, roleLabel, TOOLKIT_SETS } = require('./access');
+const { resolveAccess, serviceAccounts, flowWriters, isDevCopy, teamRolesOf, flowWriterRoles, flowWriterRoleProblem, roleLabel, TOOLKIT_SETS } = require('./access');
 const { ApplyRefused } = require('./apply');
 const { canonical, planTooOld, STALE_TEXT, spendPlanFile } = require('./store');
 const { entryText } = require('./log');
@@ -1865,9 +1865,9 @@ function actAsTarget(dv, flow, service, me, appName, people = null) {
 // the application user with that client id, read live, must be one enabled user who is not the person. `clientId` is
 // the client id THIS computer's flow writer settings name (null: none), which must be the same app. READS ONLY.
 // Its ROLES are read too (C2 review 11/30 round 3 F8, the code check): never System Administrator, System Customizer
-// only in a dev copy (`dev`), never no role at all (lib/access.js flowWriterRoleProblem).
+// only in a dev copy (`dev`), never no role at all; `teamRoles` = teamRolesOf (lib/access.js flowWriterRoleProblem).
 // Returns { writer: { id, name, client_id }, roles } or { why }.
-function flowWriterTarget(dv, accessList, env, me, appName, clientId, dev = false) {
+function flowWriterTarget(dv, accessList, env, me, appName, clientId, dev = false, teamRoles = null) {
   const ids = flowWriters(accessList, env);
   if (!ids.length) return { why: `the ${appName} has no flow writer listed (a Dataverse Write Access row with level "flowwriter" naming the SBRM Toolkit Flow Writer app's client id), so nothing can be sent as it. Ask Dylan.` };
   if (ids.length > 1) return { why: `the ${appName}'s Write Access list names more than one flow writer (${ids.join(', ')}); it names one or none. Ask Dylan.` };
@@ -1893,17 +1893,17 @@ function flowWriterTarget(dv, accessList, env, me, appName, clientId, dev = fals
   try { roles = flowWriterRoles(dv, id); } catch (e) {
     return { why: `the security roles of ${name}, the flow writer's application user in the ${appName}, could not be read (${String(e && e.message).slice(0, 120)}), so nothing is sent as it` };
   }
-  const roleWhy = flowWriterRoleProblem(roles, { dev, appName });
+  const roleWhy = flowWriterRoleProblem(roles, { dev, appName, teamRoles });
   if (roleWhy) return { why: roleWhy };
   return { writer: { id, name, client_id: cid }, roles: roles.map(roleLabel) };
 }
 
 // Both identities a flow_writer write needs, worked out from live reads (plan, apply, and again after the approval).
 // Returns { act: { via, writer, runs_as } } or { why }.
-function flowWriterRoute(dv, flow, accessList, env, me, appName, clientId, dev = false) {
+function flowWriterRoute(dv, flow, accessList, env, me, appName, clientId, dev = false, teamRoles = null) {
   const o = actAsTarget(dv, flow, serviceAccounts(accessList, env), me, appName, accessList && accessList.people);
   if (o.why) return o;
-  const w = flowWriterTarget(dv, accessList, env, me, appName, clientId, dev);
+  const w = flowWriterTarget(dv, accessList, env, me, appName, clientId, dev, teamRoles);
   if (w.why) return w;
   return { act: { via: ACT_AS, writer: w.writer, runs_as: o.act } };
 }
@@ -2473,7 +2473,7 @@ async function planCore(dv, job, { envs, access, warnRows = severity.DEFAULT_WAR
       throw new PlanRefused([`only an existing cloud flow's update, on or off is sent as the flow writer${live && set === 'workflows' ? ` ('${live.name}' is category ${live.category})` : ''}`], 'invalid_job');
     }
     const cid = typeof flowWriterClientId === 'function' ? flowWriterClientId() : flowWriterClientId;
-    const t = flowWriterRoute(dv, flow, accessList, job.env, identity, envInfo.name, cid, isDevCopy(envs, job.env));
+    const t = flowWriterRoute(dv, flow, accessList, job.env, identity, envInfo.name, cid, isDevCopy(envs, job.env), teamRolesOf(envs, job.env));
     if (t.why) throw new PlanRefused([t.why], 'not_permitted');
     actAs = t.act;
     facts.act_as = asText(actAs);
@@ -3002,7 +3002,7 @@ function actAsNow(dv, plan, flow, me, access, waited, envs = null) {
   const when = waited ? ' (changed while the approval was waiting)' : '';
   if (!atLeast(acc.level, 'admin')) throw new ApplyRefused(`sending a flow change as the flow writer takes admin access; you have ${acc.level}${when}. Nothing was written.`, 'access_revoked');
   const cid = typeof dv.flowWriterClientId === 'function' ? dv.flowWriterClientId() : null;
-  const t = flowWriterRoute(dv, flow, accessList, plan.env, me, plan.app, cid, isDevCopy(envs, plan.env));
+  const t = flowWriterRoute(dv, flow, accessList, plan.env, me, plan.app, cid, isDevCopy(envs, plan.env), teamRolesOf(envs, plan.env));
   if (t.why) throw new ApplyRefused(`${t.why.replace(/\.$/, '')}${when}. Nothing was written.`, 'not_permitted');
   const p = plan.act_as;
   if (t.act.runs_as.id !== String(p.runs_as.id).toLowerCase() || t.act.runs_as.object_id !== String(p.runs_as.object_id).toLowerCase()) {

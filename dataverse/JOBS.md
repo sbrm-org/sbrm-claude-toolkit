@@ -193,7 +193,8 @@ It prints the `snapshot_hash` and saves the current definition to `~/.sbrm-datav
   the setup (one fixed read as the app) and prints the verdict plan and apply would reach on the app user's security
   roles. Those roles (held directly or through a team) are read at plan and again at apply: never System
   Administrator anywhere; in a dev copy (Donor App Dev) anything else passes, System Customizer included; in every
-  other app EVERY role must be SBRM's own (unmanaged, named "#_ ..."); a refusal names the role and the team. `doctor`
+  other app EVERY role must be SBRM's own (unmanaged, named "#_ ..."), except, in the Default environment, the three
+  Microsoft Project roles every user there gets through the built-in team (by id, `envs.json`, 1.11.63); a refusal names the role and the team. `doctor`
   shows an admin one "Flow writer" line per app that lists one, and the certificate's days left (a note from 30
   days, a failure in the last 7).
 

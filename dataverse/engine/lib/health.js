@@ -10,7 +10,7 @@
 
 const path = require('path');
 const { whoAmI, accessFor } = require('./resolve');
-const { resolveAccess, flowWriters, isDevCopy } = require('./access');
+const { resolveAccess, flowWriters, isDevCopy, teamRolesOf } = require('./access');
 const { atLeast, PLAIN } = require('./levels');
 
 // What a person's OWN Dataverse role must hold for `develop` to work (DESIGN.md §10g): the toolkit level
@@ -176,7 +176,7 @@ function doctor(deps) {
             // Guarded like every other live read here (build-out review F17): a read that throws is one failed line,
             // never the end of the health check.
             let t;
-            try { t = deps.flowWriter.target(dv, list, env, me, info.name, st.client, isDevCopy(deps.allEnvs || deps.envs, env)); } catch (e) {
+            try { t = deps.flowWriter.target(dv, list, env, me, info.name, st.client, isDevCopy(deps.allEnvs || deps.envs, env), teamRolesOf(deps.allEnvs || deps.envs, env)); } catch (e) {
               t = { why: `the flow writer could not be checked in the ${info.name} (${String(e && e.message).slice(0, 160)})` };
             }
             if (t.why) add(`Flow writer: ${info.name}`, 'fail', t.why, 'tell Dylan; nothing is sent as the flow writer in this app until it is fixed');
