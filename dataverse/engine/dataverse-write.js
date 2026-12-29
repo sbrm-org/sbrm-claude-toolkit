@@ -47,6 +47,7 @@ const devWindow = require('./lib/window');
 const { readJobText } = require('./lib/jsonkeys');
 const { planRevert, findEntry } = require('./lib/revert');
 const { readEntries } = require('./lib/log');
+const appsLib = require('./lib/apps');
 const events = require('./lib/events');
 const blocks = require('./lib/blocks');
 const levels = require('./lib/levels');
@@ -520,6 +521,10 @@ function readLocal(id) {
   return null;
 }
 
+// Opt-in apps this computer does not use, so nobody looked there (1.11.62).
+const notUsed = (envs) => Object.keys(envs).filter((k) => !appsLib.inUse(k));
+const notSearched = (envs, id) => notUsed(envs).map((k) => `Not searched, because this computer does not use it: the ${envs[k].name}. If the change was made there: revert ${id} ${k}.`);
+
 // The env a plan wrote to: the local log on this machine first, then each env's log table.
 function locate(run, deps, id, envs) {
   const local = readLocal(id);
@@ -530,7 +535,9 @@ function locate(run, deps, id, envs) {
   // is only true when every app was read.
   let refused = null;
   const unread = [];
+  const not = notSearched(envs, id);
   for (const env of Object.keys(envs)) {
+    if (!appsLib.inUse(env)) continue; // opt-in, not used here (1.11.62): said below, whatever the answer
     let entry = null;
     try { entry = findEntry(connect(run, deps, 'read', envs[env].host), id); } catch (e) {
       if (e instanceof PlanRefused) refused = refused || e;
@@ -540,14 +547,14 @@ function locate(run, deps, id, envs) {
     if (entry) return { env, entry };
   }
   if (!unread.length) {
-    if (refused) throw refused;
+    if (refused) throw not.length ? new PlanRefused([...refused.reasons, ...not], refused.code) : refused;
     return null;
   }
   const apps = `these apps could not be read: ${unread.map((u) => `the ${envs[u.env].name} (${u.why})`).join('; ')}.`;
   const named = `If the change was made in one of them, name the app: ${unread.map((u) => `revert ${id} ${u.env}`).join(', or ')}.`;
   // A refused row does not hide the apps nobody could look in: both are said (1.11.55 C1 review F8).
-  if (refused) throw new PlanRefused([...refused.reasons, `Also, ${apps}`, named], refused.code);
-  throw new Refusal('undo_app_unread', 'the undo', [`no applied entry for plan ${id} was found, but ${apps}`, named]);
+  if (refused) throw new PlanRefused([...refused.reasons, `Also, ${apps}`, named, ...not], refused.code);
+  throw new Refusal('undo_app_unread', 'the undo', [`no applied entry for plan ${id} was found, but ${apps}`, named, ...not]);
 }
 
 // Undo of an app change: the module plans it from the log entry (DESIGN.md §10e).
@@ -570,7 +577,7 @@ function cmdRevert(run, deps, id, envArg) {
   if (envArg && !envs[envArg]) throw new Refusal('usage', 'the undo', [`unknown env "${envArg}"; one of: ${Object.keys(envs).join(', ')}`], { exitCode: 2 });
   refuseIfExposed([storeExposure()]);
   const found = envArg ? { env: envArg } : locate(run, deps, id, envs);
-  if (!found) throw new Refusal('nothing_to_undo', 'the undo', [`no applied entry for plan ${id} in any environment's log or this machine's local log`]);
+  if (!found) throw new Refusal('nothing_to_undo', 'the undo', [`no applied entry for plan ${id} in any environment's log or this machine's local log`, ...notSearched(envs, id)]);
   run.env = found.env;
   const dv = connect(run, deps, 'read', envs[found.env].host);
   // The Dataverse row is the record of what happened; this machine's local copy covers a row
@@ -1083,12 +1090,13 @@ function cmdDoctor(run, deps, args = []) {
   const dvs = {};
   const conn = (env) => dvs[env] || (dvs[env] = connect(run, deps, 'read', envs[env].host));
   // Apps this machine has written to (its local log): a no-answer there is a failure, not "fine".
-  const used = [...new Set(recentLocal(1000).map((e) => e.env).filter((x) => envs[x]))];
+  const used = [...new Set([...recentLocal(1000).map((e) => e.env), ...appsLib.used()].filter((x) => envs[x]))];
   // A machine that chose its apps (lib/apps.js, 1.11.1) is checked in those apps only, plus any it has
   // written to or that --apps names: each app checked is a sign-in, and on a Mac every one can pop up.
-  const chosen = require('./lib/apps').read();
+  const chosen = appsLib.read();
   if (chosen && !apps) apps = chosen.filter((a) => envs[a]);
-  const checkEnvs = chosen ? Object.fromEntries(Object.entries(envs).filter(([k]) => chosen.includes(k) || used.includes(k) || (apps || []).includes(k))) : envs;
+  const checkEnvs = Object.fromEntries(Object.entries(envs).filter(([k]) => (apps || []).includes(k)
+    || (appsLib.optIn(k) ? appsLib.inUse(k) : !chosen || chosen.includes(k) || used.includes(k))));
   const result = health.doctor({
     envs: checkEnvs, access, apps, cli: deps.cli, connect: conn, io: deps.io(), pin: toolkitConfig().cli_version || null, guard: deps.guard,
     toolkit: deps.toolkitStatus || null,
@@ -1135,8 +1143,10 @@ function reportEnv(envs, opt) {
     const e = readLocal(opt.plan);
     if (e && envs[e.env]) return e.env;
   }
-  const latest = recentLocal(1)[0];
-  return latest && envs[latest.env] ? latest.env : Object.keys(envs)[0];
+  const latest = recentLocal(50).find((e) => envs[e.env] && appsLib.inUse(e.env));
+  if (latest) return latest.env;
+  const keys = Object.keys(envs).filter((k) => appsLib.inUse(k));
+  return keys.find((k) => appsLib.opens(k)) || keys[0];
 }
 
 function recentLocal(n) {
@@ -1193,7 +1203,7 @@ function reportBlock(run, deps, id, words, opt) {
     return 0;
   }
   const { envs } = config();
-  const env = b.env && envs[b.env] ? b.env : reportEnv(envs, opt);
+  const env = b.env && envs[b.env] && appsLib.inUse(b.env) ? b.env : reportEnv(envs, opt);
   run.env = env;
   const said = words || '(Claude gave no description)';
   const context = [
@@ -1238,7 +1248,7 @@ function cmdReport(run, deps, args) {
   return 0;
 }
 
-const LETTER_ENV = { D: 'donorapp', H: 'hgs', R: 'recovery', S: 'soberliving', F: 'fedev' };
+const LETTER_ENV = { D: 'donorapp', H: 'hgs', R: 'recovery', S: 'soberliving', F: 'fedev', E: 'default' };
 
 // One environment's Write Log and events, in review's shape (createdby resolved to email + name).
 function readEnvRows(dv, env, since) {
@@ -1279,7 +1289,10 @@ function cmdReview(run, deps, args) {
   const evs = [];
   const checkins = [];
   const notes = [];
+  const skipped = notUsed(envs);
+  const left = skipped.map((k) => `the ${envs[k].name}`).join(', ');
   for (const [env, info] of Object.entries(envs)) {
+    if (skipped.includes(env)) continue;
     try {
       const dv = connect(run, deps, 'read', info.host);
       if (!run.env) run.env = env;
@@ -1300,36 +1313,40 @@ function cmdReview(run, deps, args) {
   try { main = deps.fetchMain ? deps.fetchMain(ck.release_url) : null; } catch (e) { main = { error: e.message }; }
   const s = review.summarize({ now, days, access: mergeAccessLists(lists), logs, events: evs, people, toolkit: blocks.toolkitVersion(),
     checkins, main, machineDays: ck.checkin_machine_days, pendingDays: ck.checkin_pending_days });
-  if (opt.brief) console.log(review.brief(s) + (notes.length ? ` (${notes.length} app(s) could not be read)` : ''));
+  if (opt.brief) console.log(review.brief(s) + (notes.length ? ` (${notes.length} app(s) could not be read)` : '') + (left ? ` (not read, not used on this computer: ${left})` : ''));
   else {
     console.log('\n' + review.render(s, { generatedBy: run.person ? run.person.fullname : null }));
     for (const n of notes) console.log(`\n!! ${n}`);
+    if (left) console.log(`\nNot read, because this computer does not use it: ${left}.`);
     console.log('');
   }
-  return notes.length === Object.keys(envs).length ? 1 : 0;
+  return notes.length === Object.keys(envs).length - skipped.length ? 1 : 0;
 }
 
 // `apps` shows, `apps donorapp,fedev` sets, `apps all` clears which apps this machine opens a read
 // connection to (lib/apps.js, 1.11.1). Narrows reads only; grants nothing. Takes effect at the next start.
 function cmdApps(run, deps, args) {
   const { envs } = config();
-  const appsLib = require('./lib/apps');
   const arg = (args[0] || '').trim();
+  const optIn = (a) => appsLib.optIn(a);
+  const added = () => appsLib.used().filter((a) => envs[a]).map((a) => ` The ${envs[a].name} is in use here too: it has no read connection, is part of the health check, an undo and the review, and is read with \`get ${a} ...\`.`).join('');
   if (!arg) {
     const now = appsLib.read();
-    console.log(`\nRead connections on this machine: ${now ? now.map((a) => envs[a] ? envs[a].name : a).join(', ') : 'every app'}.\n`);
+    console.log(`\nRead connections on this machine: ${now ? now.filter((a) => !optIn(a)).map((a) => envs[a] ? envs[a].name : a).join(', ') || 'none' : 'every app'}.${added()}\n`);
     return 0;
   }
   if (arg === 'all') {
     appsLib.clear();
-    console.log('\nThis machine will connect to every app. Quit Claude Code completely and reopen it for this to take effect.\n');
+    console.log(`\nThis machine will connect to every app.${added()} Quit Claude Code completely and reopen it for this to take effect.\n`);
     return 0;
   }
   const list = [...new Set(arg.split(',').map((s) => s.trim()).filter(Boolean))];
   const unknown = list.filter((a) => !envs[a]);
   if (!list.length || unknown.length) throw new Refusal('usage', 'apps', [`apps <keys separated by commas> | all; one or more of: ${Object.keys(envs).join(', ')}${unknown.length ? ` (unknown: ${unknown.join(', ')})` : ''}`], { exitCode: 2, nothing: 'changed' });
-  appsLib.write(list);
-  console.log(`\nThis machine will connect to: ${list.map((a) => envs[a].name).join(', ')}. The other apps' connections stay switched off (nothing signs in to them).`
+  const { off, kept } = appsLib.choose(list);
+  const said = [...off.map((a) => ` The ${envs[a].name} is no longer in use on this computer: the health check, an undo and the review leave it out.`),
+    ...kept.map(([a, n]) => ` The ${envs[a].name} stays in use here: ${n} record${n === 1 ? ' still waits' : 's still wait'} to be sent there. Run \`doctor\`, then this again.`)].join('');
+  console.log(`\nThis machine will connect to: ${list.filter((a) => !optIn(a)).map((a) => envs[a].name).join(', ') || 'no app'}.${said || added()} The other apps' connections stay switched off (nothing signs in to them).`
     + '\nQuit Claude Code completely and reopen it for this to take effect.\n');
   return 0;
 }
@@ -1340,7 +1357,7 @@ const RESOLUTIONS = ['fixed', 'not a bug', 'access granted', "won't fix"];
 // ticket per number, all taken as the command starts (as runBatch does for plans). Same limits the guard
 // asks under: at most 20, none twice, one app. One number behaves exactly as before.
 const RESOLVE_MAX = 20;
-const NUMBER_RE = /^[DHRSF]-\d{4,}$/;
+const NUMBER_RE = /^[DHRSFE]-\d{4,}$/;
 
 function cmdResolve(run, deps, args) {
   const { pos, opt } = options(args, ['fixed-in']);
@@ -1348,7 +1365,7 @@ function cmdResolve(run, deps, args) {
   while (numbers.length < pos.length && NUMBER_RE.test(String(pos[numbers.length]).toUpperCase())) numbers.push(String(pos[numbers.length]).toUpperCase());
   const [resolution, ...rest] = pos.slice(numbers.length);
   const note = rest.join(' ').trim();
-  const okResolution = RESOLUTIONS.includes(resolution) || /^duplicate of [DHRSF]-\d{4,}$/i.test(String(resolution || ''));
+  const okResolution = RESOLUTIONS.includes(resolution) || /^duplicate of [DHRSFE]-\d{4,}$/i.test(String(resolution || ''));
   const oneApp = new Set(numbers.map((x) => x[0])).size === 1;
   if (!numbers.length || numbers.length > RESOLVE_MAX || new Set(numbers).size !== numbers.length || !oneApp || !okResolution || !note) {
     throw new Refusal('usage', 'resolve', [`resolve <number> [<number> ...] <resolution> "<note>" [--fixed-in <version>]; number like D-1003 (at most ${RESOLVE_MAX}, none twice, all from one app); resolution one of: ${RESOLUTIONS.join(', ')}, "duplicate of D-1001"`], { exitCode: 2 });
@@ -1542,14 +1559,14 @@ function finish(run, deps) {
   if (run.connected && run.env && events.pendingFor(run.env).length) {
     try {
       const { envs } = config();
-      if (envs[run.env]) sent = events.flush(deps.eventConnection(envs[run.env].host), run.env);
+      if (envs[run.env] && appsLib.inUse(run.env)) sent = events.flush(deps.eventConnection(envs[run.env].host), run.env);
     } catch (e) {
       sent = { sent: 0, left: 1, error: e.message };
     }
   }
   if (run.events.length && !run.reported) {
     // A skipped file (it failed on its own while later ones sent) may be this run's own event: not landed.
-    const own = new Set(run.events.map((e) => `${e.env}--${e.event_id}.json`));
+    const own = new Set(run.events.map(events.pendingName));
     const landed = sent && !sent.error && !(sent.skipped || []).some((f) => own.has(f)) && !(sent.parked || []).some((f) => own.has(f));
     console.log(landed
       ? "(Recorded for Dylan's review.)"

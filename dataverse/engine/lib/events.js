@@ -116,7 +116,7 @@ function record(run, { kind, code, headline, words = null, detail = null, env = 
     ...(extra || {}),
   };
   fs.appendFileSync(path.join(store.dir('events'), 'events.jsonl'), JSON.stringify(e) + '\n', 'utf8');
-  fs.writeFileSync(path.join(pendingDir(), `${e.env}--${e.event_id}.json`), JSON.stringify(e), 'utf8');
+  fs.writeFileSync(path.join(pendingDir(), pendingName(e)), JSON.stringify(e), 'utf8');
   run.events.push(e);
   return e;
 }
@@ -164,6 +164,8 @@ function eventConnection(host, cli = resolveCli(), { timeoutMs = 300000 } = {}) 
   };
 }
 
+const pendingName = (e) => `${require('./apps').queueFor(e.env)}--${e.event_id}.json`;
+
 function pendingFor(env) {
   return fs.readdirSync(pendingDir())
     .filter((f) => f.endsWith('.json') && (f.startsWith(`${env}--`) || f.startsWith('machine--')))
@@ -205,6 +207,8 @@ function retrySpent(f, m) {
   if (!m.retried || m.clean) return !!m.retried;
   try { return !holdsRefused(asRecorded(readParked(f))); } catch { return true; }
 }
+// Set aside and still owed its one more try: what an app is kept in use for (lib/apps.js `choose`).
+const parkedWaiting = (env) => fs.readdirSync(parkedDir()).filter((f) => f.startsWith(`${env}--`) && f.endsWith('.json') && !retrySpent(f, readMeta(f) || {})).length;
 const ownedBy = (f, env) =>f.endsWith('.json') && (f.startsWith(`${env}--`) || f.startsWith('machine--'));
 function retryParked(conn, env, now) {
   const tried = [];
@@ -299,6 +303,6 @@ function parkedCount() {
 }
 
 module.exports = {
-  newRun, record, flush, rowFor, eventConnection, isSignal, pendingFor, pendingCount, parkedCount, parkedList, versions,
+  newRun, record, flush, rowFor, eventConnection, isSignal, parkedWaiting, pendingFor, pendingName, pendingCount, parkedCount, parkedList, versions,
   SIGNAL, EVENT_SET, ENGINE_VERSION, PARK_AFTER, RETRY_PARKED_AFTER_MS,
 };

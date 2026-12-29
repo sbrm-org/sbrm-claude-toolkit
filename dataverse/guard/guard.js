@@ -887,7 +887,7 @@ function approvalCommand(command, engine = ownEngine()) {
   // 20, none twice, and all from one app (each app keeps its own event table, so one run reaches one app).
   const words = rest.replace(/--fixed-in\s+\S+\s*/i, '').trim().split(/\s+/);
   const nums = [];
-  while (nums.length < words.length && /^[DHRSF]-\d{4,}$/i.test(words[nums.length])) nums.push(words[nums.length].toUpperCase());
+  while (nums.length < words.length && /^[DHRSFE]-\d{4,}$/i.test(words[nums.length])) nums.push(words[nums.length].toUpperCase());
   if (!nums.length || nums.length === words.length || nums.length > 20 || new Set(nums).size !== nums.length) return null;
   if (new Set(nums.map((x) => x[0])).size !== 1) return null;
   return { verb, keys: nums.map((x) => `resolve-${x}`) };

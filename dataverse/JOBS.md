@@ -6,7 +6,8 @@ reads everything live, and refuses (never repairs) anything not exactly right. S
 
 - `contract`: `"sbrm-dv-job/1"`
 - `kind`: `rows`, `merge`, `schema`, `component`, `setting`, `role`, `appuser`, `securityrole`, `duperule` or `command`
-- `env`: the app's key (`donorapp`, `fedev` = Donor App Dev, `hgs`, `recovery`, `soberliving`)
+- `env`: the app's key (`donorapp`, `fedev` = Donor App Dev, `hgs`, `recovery`, `soberliving`, and `default` = the Default
+  environment, where flows that belong to no one app live; toolkit admins only)
 - `source`: `"claude-session"` (or the script that made it)
 - `reason`: one plain sentence on why, one line, at most 500 characters
 - `intent`: what you say the job does; the engine checks it against the job and refuses the plan on any

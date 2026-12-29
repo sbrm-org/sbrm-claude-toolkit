@@ -3,6 +3,16 @@
 One line per release from 1.11.5. Earlier releases are described in their pull requests and squash commits
 (`git log -- dataverse hooks`).
 
+- **1.11.62** (staged 2026-12-29: the Default environment, asked for by Dylan 12/29/26)
+  - **The Default environment is the sixth app** (`default`, #6j4Wm9hr444Cj6hr): flows that belong to no one app live there, and
+    the toolkit could not reach them. Same rules as every live app: the access list, the plan, the prompt, the Write Log.
+    Its event numbers start with E, known to the engine, the approval ticket and the guard. Dylan is its only admin at first.
+  - **Nothing new for staff**: it is not in `.mcp.json` (`get default ...` reads it), and it is marked `opt_in`: a health check, an
+    undo that names no app, the review and the event queue leave it alone on a computer that does not use it, and say so where
+    it matters. A computer uses it once `apps` lists it or an apply is logged for it there. Found by blind review: without this
+    an undo or a health check could sign in there, and a blocked call naming it would have sat unsent and failed every later check.
+  - Its three toolkit tables were brought in by hand from the Sober Living app's (the toolkit cannot write to an app that has no
+    access list yet), and checked column by column against them.
 - **1.11.61** (staged 2026-12-28: the weekly pool, and the Donor App Dev window, the one thing here that loosens the guard)
   - **An update of a flow that is on lands when the platform's own trigger registration got in its way** (D-3770, D-3774, pool
     #L3Rj9WQwwHVW3G5v): on 12/21, 10 of 25 definition updates of flows with a Dataverse trigger came back PARTLY WRITTEN. Power

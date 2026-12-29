@@ -26,7 +26,7 @@ test('signed in or not, read from real `auth list` output (gap 1: fail fast, nev
 test('an unknown environment fails fast and names the real ones', () => {
   const r = run(['nowhere']);
   assert.equal(r.status, 1);
-  assert.match(r.stderr, /unknown environment "nowhere"; one of: donorapp, hgs, recovery, soberliving, fedev/);
+  assert.match(r.stderr, /unknown environment "nowhere"; one of: donorapp, hgs, recovery, soberliving, fedev, default/);
 });
 
 test('a missing CLI fails fast with the setup pointer (never hangs)', () => {

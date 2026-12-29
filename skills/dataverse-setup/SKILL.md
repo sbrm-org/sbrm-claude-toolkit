@@ -50,7 +50,8 @@ privileges for, not only the one they work in most. Every app's connection signs
 and an app without a SAVED sign-in opens a browser sign-in every time (found 10/8 on a Mac: four at
 each start, never saved), so each recorded app gets a saved sign-in below, and only apps they have no
 role in stay switched off. It grants nothing and narrows reads only; `apps
-all` undoes it; running setup again changes it. Then run `doctor`: it checks exactly those apps, and that
+all` undoes it; running setup again changes it. A sixth key, `default` (the Default environment), is for toolkit
+admins only: leave it out for everyone else. It has no connection and needs no saved sign-in. Then run `doctor`: it checks exactly those apps, and that
 each has a SAVED sign-in on this machine.
 It prints one line per check, `ok` / `FAIL` / `--`, and under every FAIL a `fix:` line
 that says exactly what to do. Read it to the person in plain words, not as a list of codes. Then do the

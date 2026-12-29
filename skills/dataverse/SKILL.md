@@ -278,6 +278,9 @@ on its own. Never ask the person to run or paste a command.
   included, and a role does not bring it back. After the apply, ask them to open the app and look. No publish is
   needed, but a page that already had the list open can show the old bar for a few minutes: look again before calling
   it a failure. Undo shows it again (the rows stay).
+- **The Default environment** (`default`, from 1.11.62): where flows that belong to no one app live (the conference room
+  sign, alerts). Toolkit admins only; `whoami default --as flowwriter` says whether the flow writer is set up there. It has no read connection of its own: read it with `get default ...`. A flow there can
+  be read or changed only once it is in a solution; adding one is done by hand in Power Automate, so ask the person first.
 - **Sending a flow change as the flow writer** (`"act_as": "flow_writer"` on a flow update, on or off; admin; set up
   in all four production apps and the Donor App Dev since 12/4/26): Power Automate lets only the owner of a flow's connections
   save or turn on such a flow, so the one write goes with the "SBRM Toolkit Flow Writer" app's own sign-in, on SBRM
