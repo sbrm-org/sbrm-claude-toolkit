@@ -217,7 +217,7 @@ function doctor(deps) {
       const saved = deps.profiles.map((u) => String(u).toLowerCase().replace(/\/+$/, ''));
       for (const env of deps.chosen) {
         const info = deps.envs[env];
-        if (!info) continue;
+        if (!info || info.opt_in) continue; // an opt-in app has no connection that signs in at start
         if (saved.includes(info.host.toLowerCase().replace(/\/+$/, ''))) add(`Saved sign-in: ${info.name}`, 'ok', 'kept on this machine');
         else add(`Saved sign-in: ${info.name}`, 'fail', `no saved sign-in for the ${info.name} on this machine, so its connection signs in again at every start`, SIGN_IN(info.host));
       }

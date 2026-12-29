@@ -364,6 +364,7 @@ function writeEntry(given, dv) {
   const text = entryText(entry);
   const local = fileFor(store.dir('log'), entry.person.email);
   if (!appendVerified(local, text)) throw new Error(`the local log did not read back: ${local}`);
+  require('./apps').markUsed(entry.env);
   const rows = rowsFor(entry, fitRows(entry, text));
   const row = rows[0];
   let flushed = 0;

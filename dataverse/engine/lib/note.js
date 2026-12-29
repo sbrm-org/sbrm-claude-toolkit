@@ -58,7 +58,7 @@ function note({ id, time = new Date(), kind, code, signal, env = 'machine', head
     ...(extra || {}),
   };
   fs.appendFileSync(path.join(store.dir('events'), 'events.jsonl'), JSON.stringify(e) + '\n', 'utf8');
-  fs.writeFileSync(path.join(store.dir(path.join('events', 'pending')), `${e.env}--${e.event_id}.json`), JSON.stringify(e), 'utf8');
+  fs.writeFileSync(path.join(store.dir(path.join('events', 'pending')), `${require('./apps').queueFor(e.env)}--${e.event_id}.json`), JSON.stringify(e), 'utf8');
   return e;
 }
 

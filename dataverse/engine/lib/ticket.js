@@ -29,7 +29,7 @@ const store = require('./store');
 // guard lets through, which is the same residual as before. An approval that comes later is refused, and the
 // apply is simply run again.
 const TTL_MS = 10 * 60 * 1000;
-const KEY = /^(?:\d{8}-\d{6}-[0-9a-f]{8}|resolve-[DHRSF]-\d{4,}|window-fedev)$/;
+const KEY = /^(?:\d{8}-\d{6}-[0-9a-f]{8}|resolve-[DHRSFE]-\d{4,}|window-fedev)$/;
 const WINDOW_KEY = 'window-fedev';
 const WINDOW_ID = /^W-\d{8}-\d{6}-[0-9a-f]{8}$/;
 const mayName = (key, w) => store.PLAN_ID.test(String(key)) && WINDOW_ID.test(String(w)); // only a plan's ticket names a window
