@@ -141,6 +141,16 @@ const BROAD_ROLES = [
 ];
 // A dev copy is an environment ANOTHER one names as its `dev` (review F4: naming itself does not count).
 const isDevCopy = (envs, key) => Object.entries(envs || {}).some(([k, e]) => k !== key && e && typeof e === 'object' && e.dev === key);
+// Microsoft roles accepted on the flow writer in ONE environment (envs.json `flow_writer_team_roles`, 1.11.63, Dylan
+// 12/29/26): in Default every user is put in one built-in team that holds them, and nobody can be taken out of it.
+// Exact ids, held through exactly that team. null (nothing accepted) when the environment lists none or lists it wrongly.
+function teamRolesOf(envs, key) {
+  const e = envs && Object.prototype.hasOwnProperty.call(envs, key) ? envs[key] : null;
+  const t = e && e.flow_writer_team_roles;
+  const id = (v) => typeof v === 'string' && ROLE_ID.test(v);
+  if (!t || !id(t.team) || !Array.isArray(t.roles) || !t.roles.every(id)) return null;
+  return { team: t.team.toLowerCase(), roles: t.roles.map((r) => r.toLowerCase()) };
+}
 const ROLE_ID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 // One page, whole or not at all.
 function roleRows(dv, path, what) {
@@ -152,20 +162,20 @@ function roleRows(dv, path, what) {
 // The application user's roles: held DIRECTLY and through every TEAM it is in (review F13/F19: a role held through a
 // team counts the same). Read whole or not at all, and every row must carry its id, its name and whether it is
 // managed (review F3/F12: a row missing them is an unreadable answer, never "a role that is not broad").
-// Throws when anything cannot be read. Returns [{ id, name, managed, template, via }] (via: the team's name, or null).
+// Throws when anything cannot be read. Returns [{ id, name, managed, template, via, via_id }] (the team's name and id, or null).
 function flowWriterRoles(dv, userId) {
   const COLS = 'roleid,name,ismanaged,_roletemplateid_value';
-  const norm = (r, via) => {
+  const norm = (r, via, viaId = null) => {
     const id = String((r && r.roleid) || '').toLowerCase();
     const name = String((r && r.name) || '').trim();
     if (!ROLE_ID.test(id) || !name || typeof r.ismanaged !== 'boolean') throw new Error('a role came back without its id, its name or whether it is managed');
-    return { id, name, managed: r.ismanaged, template: r._roletemplateid_value ? String(r._roletemplateid_value).toLowerCase() : null, via };
+    return { id, name, managed: r.ismanaged, template: r._roletemplateid_value ? String(r._roletemplateid_value).toLowerCase() : null, via, via_id: viaId };
   };
   const out = roleRows(dv, `systemusers(${userId})/systemuserroles_association?$select=${COLS}`, 'role').map((r) => norm(r, null));
   for (const t of roleRows(dv, `systemusers(${userId})/teammembership_association?$select=teamid,name`, 'team')) {
     const tid = String((t && t.teamid) || '').toLowerCase();
     if (!ROLE_ID.test(tid)) throw new Error('a team came back without its id');
-    for (const r of roleRows(dv, `teams(${tid})/teamroles_association?$select=${COLS}`, 'team role')) out.push(norm(r, String(t.name || tid)));
+    for (const r of roleRows(dv, `teams(${tid})/teamroles_association?$select=${COLS}`, 'team role')) out.push(norm(r, String(t.name || tid), tid));
   }
   return out.sort((a, b) => a.name.localeCompare(b.name) || String(a.via || '').localeCompare(String(b.via || '')));
 }
@@ -175,8 +185,8 @@ const roleLabel = (r) => `${r.name}${r.via ? ` (through the team ${r.via})` : ''
 //   - System Administrator (by template id or name): refused everywhere.
 //   - outside a dev copy: EVERY role must be SBRM's own (unmanaged and named "#_ ..."), so Microsoft's System Customizer,
 //     any other Microsoft role, and a role copied under another name are all refused (review F7/F21: an allow-list, not
-//     a list of two names). What an SBRM role's privileges are is not judged here (flow_writer/PLAN.md, the narrow role).
-function flowWriterRoleProblem(roles, { dev = false, appName = 'this app' } = {}) {
+//     a list of two names), except the roles `teamRoles` accepts, and at least one is SBRM's own. What an SBRM role's privileges are is not judged here (flow_writer/PLAN.md, the narrow role).
+function flowWriterRoleProblem(roles, { dev = false, appName = 'this app', teamRoles = null } = {}) {
   if (!Array.isArray(roles) || !roles.length) return `the flow writer's application user holds no security role in the ${appName}, so nothing can be written as it. Ask Dylan.`;
   const broad = (r) => BROAD_ROLES.find((b) => r.template === b.template || String(r.name).trim().toLowerCase() === b.name.toLowerCase());
   for (const r of roles) {
@@ -184,7 +194,10 @@ function flowWriterRoleProblem(roles, { dev = false, appName = 'this app' } = {}
     if (b && !b.dev_ok) return `the flow writer's application user holds ${b.name}${r.via ? ` (through the team ${r.via})` : ''} in the ${appName}; the flow writer never holds it. Nothing is sent as it. Ask Dylan.`;
   }
   if (dev) return null;
-  for (const r of roles) {
+  const accepted = (r) => !!teamRoles && !broad(r) && r.managed === true && !!r.via_id && r.via_id === teamRoles.team && teamRoles.roles.includes(r.id);
+  const judged = roles.filter((r) => !accepted(r));
+  if (!judged.length) return `the flow writer's application user holds none of SBRM's own roles in the ${appName}, so nothing can be written as it. Ask Dylan.`;
+  for (const r of judged) {
     const b = broad(r);
     if (b || r.managed !== false || !/^#_ \S/.test(String(r.name))) {
       return `the flow writer's application user holds ${b ? b.name : `'${r.name}'`}${r.via ? ` (through the team ${r.via})` : ''} in the ${appName}; outside a dev copy it holds only SBRM's own roles (unmanaged, named "#_ ..."). Nothing is sent as it. Ask Dylan.`;
@@ -193,4 +206,4 @@ function flowWriterRoleProblem(roles, { dev = false, appName = 'this app' } = {}
   return null;
 }
 
-module.exports = { readAccess, resolveAccess, mergeAccessLists, serviceAccounts, flowWriters, isDevCopy, flowWriterRoles, flowWriterRoleProblem, roleLabel, FLOW_WRITER_ROLE, BROAD_ROLES, SERVICE_LEVEL, FLOWWRITER_LEVEL, FLOWWRITER_COLUMN, ACCESS_SET, TOOLKIT_SETS, LOG_TABLES, APP_DEFINITION_SETS };
+module.exports = { readAccess, resolveAccess, mergeAccessLists, serviceAccounts, flowWriters, isDevCopy, teamRolesOf, flowWriterRoles, flowWriterRoleProblem, roleLabel, FLOW_WRITER_ROLE, BROAD_ROLES, SERVICE_LEVEL, FLOWWRITER_LEVEL, FLOWWRITER_COLUMN, ACCESS_SET, TOOLKIT_SETS, LOG_TABLES, APP_DEFINITION_SETS };

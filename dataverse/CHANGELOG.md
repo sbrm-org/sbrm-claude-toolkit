@@ -3,6 +3,13 @@
 One line per release from 1.11.5. Earlier releases are described in their pull requests and squash commits
 (`git log -- dataverse hooks`).
 
+- **1.11.63** (staged 2026-12-29: one exception for the flow writer in the Default environment, Dylan's yes 12/29/26)
+  - **This loosens a check, in one place.** Outside a dev copy the flow writer may hold only SBRM's own roles, held directly or
+    through a team. In Default every user is put in one built-in team that holds three Microsoft roles (Project Common, Project
+    User, Roadmap User), so the check always refused. Those three are now accepted there: by id, only as Microsoft's own roles,
+    only through that one team (`envs.json` `flow_writer_team_roles`). Measured 12/29: they give no reach over other people's flows.
+  - Still refused, there and everywhere: one of them held directly or through another team, any other role, System
+    Administrator, System Customizer, and an app user that holds none of SBRM's own roles. The other apps are unchanged.
 - **1.11.62** (staged 2026-12-29: the Default environment, asked for by Dylan 12/29/26)
   - **The Default environment is the sixth app** (`default`, #6j4Wm9hr444Cj6hr): flows that belong to no one app live there, and
     the toolkit could not reach them. Same rules as every live app: the access list, the plan, the prompt, the Write Log.

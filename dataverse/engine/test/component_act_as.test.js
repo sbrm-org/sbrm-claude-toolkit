@@ -811,3 +811,74 @@ test('build-out: the flow writer\'s roles: never System Administrator; System Cu
     assert.equal(res.rows[0].outcome, 'written');
   }
 });
+
+// ---- 1.11.63 (Dylan 12/29/26): in the Default environment every user is in a built-in team that holds three Microsoft roles ----
+
+test('team roles: only the listed Microsoft roles, only through the listed team, only in the environment that lists them', async () => {
+  const NARROW = { roleid: 'f1000000-0000-4000-8000-00000000f001', name: '#_ toolkit Flow Writer', ismanaged: false, _roletemplateid_value: null };
+  const PC = { roleid: 'f1000000-0000-4000-8000-00000000f011', name: 'Project Common', ismanaged: true, _roletemplateid_value: null };
+  const PU = { roleid: 'f1000000-0000-4000-8000-00000000f012', name: 'Project User', ismanaged: true, _roletemplateid_value: null };
+  const SA = { roleid: 'f1000000-0000-4000-8000-00000000f003', name: 'System Administrator', ismanaged: true, _roletemplateid_value: '627090ff-40a3-4053-8790-584edc5be201' };
+  const SC = { roleid: 'f1000000-0000-4000-8000-00000000f002', name: 'System Customizer', ismanaged: true, _roletemplateid_value: '119f245c-3cc8-4b62-b31c-d1a046ced15d' };
+  const TEAM = 'f2000000-0000-4000-8000-00000000f009';
+  const via = (roles, teamid = TEAM) => [{ teamid, name: 'org-team', roles }];
+  const listed = (roles, team = TEAM) => ({ ...ENVS, donorapp: { ...ENVS.donorapp, dev: undefined }, fedev: { ...ENVS.fedev, flow_writer_team_roles: { team, roles } } });
+  const OK = listed([PC.roleid, PU.roleid]);
+  const planWith = async (rows, teams, envs = OK) => { const dv = dvAs('admin'); dv.flowWriterRoleRows = rows; dv.flowWriterTeams = teams; return { dv, plan: await C.planComponent(dv, valid(stateJob(dv, 'on')), ctx({ envs })) }; };
+  const no = (rows, teams, re, envs) => refused(planWith(rows, teams, envs).then((x) => x.plan), re);
+  // accepted: plan and apply
+  {
+    const { dv, plan } = await planWith([NARROW], via([PC, PU]));
+    const { res } = await applied(plan, dv, { envs: OK });
+    assert.equal(res.rows[0].outcome, 'written');
+  }
+  // an id written in capitals in the list is the same id
+  assert.equal((await planWith([NARROW], via([PC]), listed([PC.roleid.toUpperCase()], TEAM.toUpperCase()))).plan.mode, 'on');
+  // another environment's list does not count here
+  await no([NARROW], via([PC]), /holds 'Project Common' \(through the team org-team\)/, { ...OK, fedev: { ...ENVS.fedev }, donorapp: OK.fedev });
+  // held DIRECTLY, or through another team: refused
+  await no([NARROW, PC], via([PC]), /holds 'Project Common' in the Donor App Dev; outside a dev copy/);
+  await no([NARROW], via([PC], 'f2000000-0000-4000-8000-00000000f010'), /holds 'Project Common' \(through the team org-team\)/);
+  // another role through the same team, whatever its name: refused
+  await no([NARROW], via([PC, { ...PC, roleid: 'f1000000-0000-4000-8000-00000000f099' }]), /holds 'Project Common' \(through the team org-team\)/);
+  // a listed id that is not a Microsoft (managed) role is not the role that was judged: refused
+  await no([NARROW], via([{ ...PC, ismanaged: false }]), /holds 'Project Common' \(through the team org-team\)/);
+  // the two broad roles are never accepted, listed or not
+  await no([NARROW], via([SA]), /holds System Administrator \(through the team org-team\)/, listed([SA.roleid]));
+  await no([NARROW], via([SC]), /holds System Customizer \(through the team org-team\)/, listed([SC.roleid]));
+  // the team's roles alone are not a flow writer's role
+  await no([], via([PC, PU]), /holds none of SBRM's own roles in the Donor App Dev/);
+  // a malformed list accepts nothing
+  for (const bad of [[], 'x', { team: TEAM }, { roles: [PC.roleid] }, { team: TEAM, roles: PC.roleid }, { team: null, roles: [PC.roleid] },
+    { team: TEAM, roles: [PC.roleid, null] }, { team: TEAM, roles: [[PC.roleid]] }, { team: TEAM, roles: [PC.roleid, 'Project User'] }]) {
+    await no([NARROW], via([PC]), /holds 'Project Common'/, { ...OK, fedev: { ...ENVS.fedev, flow_writer_team_roles: bad } });
+  }
+  // apply reads the list again: with no environment list handed over, nothing is accepted
+  {
+    const { dv, plan } = await planWith([NARROW], via([PC]));
+    await refused(applied(plan, dv), /holds 'Project Common' \(through the team org-team\)/, 'ApplyRefused');
+    assert.deepEqual(nonGets(dv), [], 'nothing was written');
+  }
+  // a role the team gains while the approval waits is caught
+  {
+    const { dv, plan } = await planWith([NARROW], via([PC]));
+    await refused(applied(plan, dv, { envs: OK, confirm: () => { dv.flowWriterTeams = via([PC, SC]); return { approved: true }; } }), /holds System Customizer \(through the team org-team\)[\s\S]*changed while the approval was waiting/, 'ApplyRefused');
+    assert.deepEqual(nonGets(dv), [], 'nothing was written');
+  }
+});
+
+test('team roles: the shipped list is the Default environment alone, its one team and the three roles judged 12/29/26', () => {
+  const real = JSON.parse(require('fs').readFileSync(require('path').join(__dirname, '..', '..', 'envs.json'), 'utf8'));
+  assert.deepEqual(Object.keys(real).filter((k) => real[k] && real[k].flow_writer_team_roles), ['default']);
+  assert.deepEqual(real.default.flow_writer_team_roles, { team: 'f250dd40-2fb5-eb11-8236-000d3a58b327',
+    roles: ['44a6710f-2435-eb11-a813-000d3a33232a', 'ef0ed153-f56c-e911-a818-000d3a1cac04', '5df27bcd-39f7-4d0e-9bf0-b17c3fb23a77'] });
+});
+
+test('team roles: whoami and the health check hand the list over, so they say what plan and apply would', () => {
+  const src = (f) => require('fs').readFileSync(require('path').join(__dirname, '..', f), 'utf8');
+  for (const [f, call, arg] of [['dataverse-write.js', 'flowWriterTarget(', 'envs, env'], ['lib/health.js', 'deps.flowWriter.target(', 'deps.allEnvs || deps.envs, env'],
+    ['lib/component.js', 'flowWriterRoute(dv, flow, accessList, job.env', 'envs, job.env'], ['lib/component.js', 'flowWriterRoute(dv, flow, accessList, plan.env', 'envs, plan.env']]) {
+    const line = src(f).split('\n').find((l) => l.includes(call) && l.includes('isDevCopy('));
+    assert.ok(String(line).includes(`isDevCopy(${arg}), teamRolesOf(${arg}))`), `${f}: ${call}`);
+  }
+});
