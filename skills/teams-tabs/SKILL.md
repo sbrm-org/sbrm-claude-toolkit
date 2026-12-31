@@ -34,6 +34,11 @@ The sign-in is kept on their machine (`~/.sbrm-teams/`) and renews itself. `logo
 - `tabs "<team>" "<channel>"`: every tab in a channel: name, tab id, the app, and where it points.
 - `apps "<team>"`: the apps installed in a team.
 
+**Archived teams and channels are left alone.** `teams`, `channels` and `tabs` mark them ARCHIVED, and every change in one
+is refused. They are read-only and nobody keeps them up to date, so never list an old tab in one as something to fix, never
+ask anyone to change it, and never suggest unarchiving a channel just to change a tab. When you look for tabs to clean up,
+skip them.
+
 A team or channel is given by its exact name (capitals do not matter) or its id. If two have the same name, the
 command says so and lists the ids: use the id.
 
@@ -68,4 +73,5 @@ How to change something:
 - "The tab Teams made is NOT the one asked for": Teams put in a different tab from the same app. Remove it with the
   `remove-tab` line it prints. For the SBRM Wiki, check the version with `apps "<team>"`: older than 1.5.1 needs
   `update-app` first, then add the tab again.
+- "... is archived": nothing was changed and nothing needs to be. Leave it.
 - Anything else: show the person the error text as printed, and suggest they send it to Dylan.

@@ -17,7 +17,8 @@
 //
 // <team> and <channel> are an id or the exact display name (case does not matter; two matches are refused).
 // Writes (install-app, update-app, add-tab, rename-tab, remove-tab) are asked about on Claude Code's prompt by ask.sh, and
-// each one reads back what it changed. remove-tab prints and saves the tab's settings first, so it can be re-added.
+// each one reads back what it changed. A change in an ARCHIVED team or channel is refused before anything is sent: it is
+// read-only, and archived channels are not kept up to date (Dylan Gross, 12/31/26). remove-tab prints and saves the tab's settings first, so it can be re-added.
 // The sign-in token lives in ~/.sbrm-teams/ (owner-only). Node 18+, nothing to install.
 
 const fs = require('fs');
@@ -177,12 +178,22 @@ function pick(items, wanted, kind) {
 }
 
 async function team(wanted) {
-  if (GUIDISH.test(wanted)) return graph('GET', `/teams/${wanted}?$select=id,displayName`);
-  return pick(await list('/me/joinedTeams?$select=id,displayName'), wanted, 'team');
+  if (GUIDISH.test(wanted)) return graph('GET', `/teams/${wanted}?$select=id,displayName,isArchived`);
+  return pick(await list('/me/joinedTeams?$select=id,displayName,isArchived'), wanted, 'team');
 }
 
 async function channel(t, wanted) {
-  return pick(await list(`/teams/${t.id}/channels?$select=id,displayName`), wanted, 'channel');
+  return pick(await list(`/teams/${t.id}/channels?$select=id,displayName,isArchived`), wanted, 'channel');
+}
+
+// ---------- archived ----------
+
+const mark = (x) => (x.isArchived ? '\tARCHIVED (read-only, leave it as it is)' : '');
+
+// Called by every change before its first write. Teams answers these with a bare 403 that reads like missing rights.
+function refuseArchived(t, c) {
+  const what = t.isArchived ? `The team ${t.displayName}` : c && c.isArchived ? `The channel ${t.displayName} / ${c.displayName}` : null;
+  if (what) throw new UserError(`${what} is archived, so it is read-only. Nothing was changed. Leave it as it is: archived channels are not kept up to date.`);
 }
 
 // ---------- the SBRM Wiki preset ----------
@@ -266,18 +277,18 @@ const COMMANDS = {
     console.log(`${me.displayName} (${me.userPrincipalName})`);
   },
   async teams() {
-    for (const t of await list('/me/joinedTeams?$select=id,displayName')) console.log(`${t.displayName}\t${t.id}`);
+    for (const t of await list('/me/joinedTeams?$select=id,displayName,isArchived')) console.log(`${t.displayName}\t${t.id}${mark(t)}`);
   },
   async channels(args) {
     need(args, 1, 'channels <team>');
     const t = await team(args[0]);
-    for (const c of await list(`/teams/${t.id}/channels?$select=id,displayName`)) console.log(`${c.displayName}\t${c.id}`);
+    for (const c of await list(`/teams/${t.id}/channels?$select=id,displayName,isArchived`)) console.log(`${c.displayName}\t${c.id}${mark(c)}`);
   },
   async tabs(args) {
     need(args, 2, 'tabs <team> <channel>');
     const t = await team(args[0]);
     const c = await channel(t, args[1]);
-    console.log(`${t.displayName} / ${c.displayName}:`);
+    console.log(`${t.displayName} / ${c.displayName}:${mark(t) || mark(c)}`);
     for (const tab of await list(`/teams/${t.id}/channels/${c.id}/tabs?$expand=teamsApp`)) showTab(tab);
   },
   async apps(args) {
@@ -288,6 +299,7 @@ const COMMANDS = {
   async 'install-app'(args) {
     need(args, 2, 'install-app <team> <catalog app id>');
     const t = await team(args[0]);
+    refuseArchived(t);
     const done = await ensureApp(t, args[1]);
     console.log(done ? `Installed ${args[1]} in ${t.displayName} (read back).` : `Already installed in ${t.displayName}; nothing changed.`);
   },
@@ -295,6 +307,7 @@ const COMMANDS = {
   async 'update-app'(args) {
     need(args, 2, 'update-app <team> <catalog app id>');
     const t = await team(args[0]);
+    refuseArchived(t);
     const find = async () => (await installedApps(t)).find((a) => a.teamsApp && a.teamsApp.id === args[1]);
     const before = await find();
     if (!before) throw new UserError(`${args[1]} is not installed in ${t.displayName}; use install-app.`);
@@ -323,6 +336,7 @@ const COMMANDS = {
     }
     const t = await team(pos[0]);
     const c = await channel(t, pos[1]);
+    refuseArchived(t, c);
     if (await ensureApp(t, spec.appId)) console.log(`Installed app ${spec.appId} in ${t.displayName} first (a tab needs it).`);
     const made = await graph('POST', `/teams/${t.id}/channels/${c.id}/tabs`, {
       displayName: spec.name,
@@ -344,6 +358,7 @@ const COMMANDS = {
     need(args, 4, 'rename-tab <team> <channel> <tab id> "<new name>"');
     const t = await team(args[0]);
     const c = await channel(t, args[1]);
+    refuseArchived(t, c);
     const url = `/teams/${t.id}/channels/${c.id}/tabs/${args[2]}`;
     const before = await graph('GET', url);
     await graph('PATCH', url, { displayName: args[3] });
@@ -355,6 +370,7 @@ const COMMANDS = {
     need(args, 3, 'remove-tab <team> <channel> <tab id>');
     const t = await team(args[0]);
     const c = await channel(t, args[1]);
+    refuseArchived(t, c);
     const url = `/teams/${t.id}/channels/${c.id}/tabs/${args[2]}`;
     const tab = await graph('GET', `${url}?$expand=teamsApp`);
     const saved = `removed/${new Date().toISOString().replace(/[:.]/g, '-')}_${tab.id}.json`;
@@ -372,7 +388,7 @@ async function main(argv) {
   const [verb, ...args] = argv;
   const run = COMMANDS[verb];
   if (!run) {
-    console.log(fs.readFileSync(__filename, 'utf8').split('\n').slice(2, 20).map((l) => l.replace(/^\/\/ ?/, '')).join('\n'));
+    console.log(fs.readFileSync(__filename, 'utf8').split('\n').slice(2, 22).map((l) => l.replace(/^\/\/ ?/, '')).join('\n'));
     return verb ? 2 : 0;
   }
   await run(args);

@@ -3,6 +3,10 @@
 One line per release from 1.11.5. Earlier releases are described in their pull requests and squash commits
 (`git log -- dataverse hooks`).
 
+- **1.11.65** (staged 2026-12-31: the Teams tabs tool leaves archived channels alone, asked for by Dylan 12/31/26)
+  - `teams`, `channels` and `tabs` mark an archived team or channel, and every change in one is refused before anything is sent.
+    Teams' own refusal is a bare 403 that reads like missing rights; it had us ask someone to fix a tab in a channel archived since 2023.
+  - The skill tells Claude not to raise old tabs in archived channels. Nothing under `dataverse/` changes but this file.
 - **1.11.64** (staged 2026-12-31: the Teams tabs tool, outside the Dataverse path; nothing under `dataverse/` changes but this file)
   - **New: `teams-tabs/` and the `teams-tabs` skill.** Lists, adds, renames and removes Teams channel tabs, and installs or updates
     the app a tab needs, through Microsoft Graph as the signed-in person. Only people Dylan has assigned can sign in.
