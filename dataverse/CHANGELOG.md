@@ -3,6 +3,11 @@
 One line per release from 1.11.5. Earlier releases are described in their pull requests and squash commits
 (`git log -- dataverse hooks`).
 
+- **1.11.64** (staged 2026-12-31: the Teams tabs tool, outside the Dataverse path; nothing under `dataverse/` changes but this file)
+  - **New: `teams-tabs/` and the `teams-tabs` skill.** Lists, adds, renames and removes Teams channel tabs, and installs or updates
+    the app a tab needs, through Microsoft Graph as the signed-in person. Only people Dylan has assigned can sign in.
+  - **A second PreToolUse hook**, `teams-tabs/ask.sh`, beside the Dataverse guard: a command that would change a tab is answered with
+    Claude Code's "ask"; everything else passes in silence. The guard's own entry is unchanged.
 - **1.11.63** (staged 2026-12-29: one exception for the flow writer in the Default environment, Dylan's yes 12/29/26)
   - **This loosens a check, in one place.** Outside a dev copy the flow writer may hold only SBRM's own roles, held directly or
     through a team. In Default every user is put in one built-in team that holds three Microsoft roles (Project Common, Project
