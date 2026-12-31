@@ -1,0 +1,17 @@
+{
+  "_about": "Public values for the Teams tabs tool (none of these is a secret). The Entra app 'SBRM Teams Tabs' is a public client with delegated permissions and 'Assignment required' on: only people Dylan assigns can sign in, and Graph holds each person to the tab rights they already have in Teams. wiki: the SBRM Wiki Teams app's org-catalog id and the wiki's address, for add-tab --wiki.",
+  "tenant": "51209416-b22d-4366-87a3-9d852170b10f",
+  "client_id": "c283a861-8c02-4d80-97e4-47e22a2cba2c",
+  "scopes": [
+    "TeamsTab.ReadWriteForTeam",
+    "TeamsAppInstallation.ReadWriteForTeam",
+    "Team.ReadBasic.All",
+    "Channel.ReadBasic.All",
+    "User.Read",
+    "offline_access"
+  ],
+  "wiki": {
+    "app_id": "0044e0e2-a22a-4971-af0e-20154dee691c",
+    "base_url": "https://wiki.sbrmapps.com"
+  }
+}
